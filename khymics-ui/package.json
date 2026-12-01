@@ -1,0 +1,115 @@
+{
+  "name": "khymics",
+  "productName": "Khymics",
+  "version": "1.0.0",
+  "description": "Khymics — Android ARM64 IL2CPP Decompiler Workbench (macOS & Windows)",
+  "author": "Khymics",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev:web": "vite",
+    "build:web": "tsc -b && vite build",
+    "build:host": "dotnet build ../Khymics.Host/Khymics.Host.csproj -c Release",
+    "build": "npm run build:host && npm run build:web",
+    "prestart": "node -e \"const fs=require('fs'),cp=require('child_process');if(!fs.existsSync('dist/index.html')){cp.execSync('npm run build:web',{stdio:'inherit'});}\"",
+    "start": "electron .",
+    "dev": "node electron/dev-launcher.cjs",
+    "pack:mac": "npm run build:web && electron-builder --mac dmg --arm64",
+    "pack:win": "npm run build:web && electron-builder --win nsis --x64",
+    "pack:all": "npm run build:web && electron-builder --mac dmg --arm64 --win nsis --x64"
+  },
+  "dependencies": {
+    "@monaco-editor/react": "^4.7.0",
+    "lucide-react": "^0.511.0",
+    "monaco-editor": "^0.52.2",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "electron": "^35.2.1",
+    "electron-builder": "^26.18.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.4.6"
+  },
+  "build": {
+    "appId": "com.khymics.decompiler",
+    "productName": "Khymics",
+    "copyright": "Copyright © Khymics",
+    "afterPack": "electron/after-pack.cjs",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/main.cjs",
+      "electron/preload.cjs",
+      "assets/khymics-icon.png",
+      "assets/khymics-icon.ico",
+      "assets/khymics-icon.icns",
+      "package.json"
+    ],
+    "asar": true,
+    "mac": {
+      "icon": "assets/khymics-icon.icns",
+      "category": "public.app-category.developer-tools",
+      "identity": null,
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "extraResources": [
+        {
+          "from": "build-stage/host-osx-arm64",
+          "to": "host"
+        },
+        {
+          "from": "build-stage/profiles",
+          "to": "profiles"
+        }
+      ]
+    },
+    "dmg": {
+      "title": "Khymics",
+      "icon": "assets/khymics-icon.icns",
+      "artifactName": "Khymics-${version}-mac-${arch}.${ext}"
+    },
+    "win": {
+      "icon": "assets/khymics-icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "extraResources": [
+        {
+          "from": "build-stage/host-win-x64",
+          "to": "host"
+        },
+        {
+          "from": "build-stage/profiles",
+          "to": "profiles"
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Khymics",
+      "installerIcon": "assets/khymics-icon.ico",
+      "uninstallerIcon": "assets/khymics-icon.ico",
+      "artifactName": "Khymics-${version}-win-${arch}-Setup.${ext}"
+    }
+  }
+}

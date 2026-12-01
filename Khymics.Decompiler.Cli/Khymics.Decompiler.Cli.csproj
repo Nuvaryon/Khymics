@@ -1,0 +1,19 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\Khymics.Decompiler\Khymics.Decompiler.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 托管堆硬上限（物理内存的四成；一次导出常驻 1–1.6 GB）：某个方法在某一趟里爆量时进程以内存不足退出，不把整台机器拖死。 -->
+    <RuntimeHostConfigurationOption Include="System.GC.HeapHardLimitPercent" Value="40" />
+  </ItemGroup>
+
+</Project>

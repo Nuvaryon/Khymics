@@ -1,0 +1,19 @@
+# .NET build artifacts
+bin/
+obj/
+*.user
+*.suo
+*.cache
+.vs/
+
+# Node / Electron / UI artifacts
+khymics-ui/node_modules/
+khymics-ui/dist/
+khymics-ui/build-stage/
+khymics-ui/release/
+*.tsbuildinfo
+
+# OS / Logs
+.DS_Store
+Thumbs.db
+*.log
