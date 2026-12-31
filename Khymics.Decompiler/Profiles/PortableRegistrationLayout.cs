@@ -1,12 +1,13 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
+using Khymics.Decompiler.Model;
 
 namespace Khymics.Decompiler.Profiles;
 
 /// <summary>
-/// AArch64 LP64 下根据画像里的 C++ 字段列表推结构布局。没有 Clang 探针时用它补
-/// <c>compiled_layouts</c>；有探针实测值的类型不会被覆盖。结果本身不是事实，
-/// 调用方仍必须用目标 binary 的 registration 指针图验收。
+/// 根据画像里的 C++ 字段列表推结构布局（支持 LP64 / LLP64 / ILP32 及各目标 ABI 对齐规则）。
+/// 没有 Clang 探针时用它补 <c>compiled_layouts</c>；同一数据模型下有探针实测值的类型不会被覆盖，
+/// 切换数据模型时自动从源码结构重算。结果本身不是事实，调用方仍必须用目标 binary 的 registration 指针图验收。
 /// </summary>
 public static class PortableRegistrationLayout
 {
@@ -24,8 +25,64 @@ public static class PortableRegistrationLayout
     public static SourceProfileBundle Attach(SourceProfileBundle profile)
     {
         ArgumentNullException.ThrowIfNull(profile);
-        var structs = profile.Registration.Structs
-            .Concat(profile.Layout.Structs)
+        return AttachCore(profile, SpecForProfile(profile), preserveNullDataModel: true);
+    }
+
+    public static SourceProfileBundle Attach(SourceProfileBundle profile, TargetDataModel dataModel)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        return AttachCore(profile, SpecForDataModel(dataModel), preserveNullDataModel: false);
+    }
+
+    public static SourceProfileBundle Attach(SourceProfileBundle profile, TargetAbiSpec abiSpec)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        ArgumentNullException.ThrowIfNull(abiSpec);
+        return AttachCore(profile, abiSpec, preserveNullDataModel: false);
+    }
+
+    internal static bool MatchesAbi(SourceProfileBundle profile, TargetAbiSpec abiSpec)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        ArgumentNullException.ThrowIfNull(abiSpec);
+        var profileModel = profile.DataModel ?? TargetDataModel.LP64;
+        if (profileModel != abiSpec.DataModel)
+        {
+            return false;
+        }
+
+        return abiSpec.DataModel != TargetDataModel.ILP32
+            || (profile.Int64AlignmentBytes == abiSpec.Int64AlignmentBytes
+                && profile.DoubleAlignmentBytes == abiSpec.DoubleAlignmentBytes);
+    }
+
+    private static TargetAbiSpec SpecForProfile(SourceProfileBundle profile)
+    {
+        var effectiveModel = profile.DataModel ?? TargetDataModel.LP64;
+        if (effectiveModel == TargetDataModel.ILP32
+            && profile.Int64AlignmentBytes == 4
+            && profile.DoubleAlignmentBytes == 4)
+        {
+            return TargetAbiSpec.From(TargetAbi.X86_Cdecl);
+        }
+
+        return SpecForDataModel(effectiveModel);
+    }
+
+    private static TargetAbiSpec SpecForDataModel(TargetDataModel dataModel) => dataModel switch
+    {
+        TargetDataModel.ILP32 => TargetAbiSpec.From(TargetAbi.Aapcs32),
+        TargetDataModel.LLP64 => TargetAbiSpec.From(TargetAbi.Win64),
+        _ => TargetAbiSpec.Aapcs64
+    };
+
+    private static SourceProfileBundle AttachCore(
+        SourceProfileBundle profile,
+        TargetAbiSpec abiSpec,
+        bool preserveNullDataModel)
+    {
+        var structs = (profile.Registration?.Structs ?? [])
+            .Concat(profile.Layout?.Structs ?? [])
             .Where(item => item.Name.Length > 0)
             .GroupBy(item => item.Name, StringComparer.Ordinal)
             .ToDictionary(
@@ -34,9 +91,10 @@ public static class PortableRegistrationLayout
                     .OrderByDescending(item => item.Fields.Count)
                     .First(),
                 StringComparer.Ordinal);
-        var layouts = new Dictionary<string, ClangTypeLayout>(
-            profile.CompiledLayouts,
-            StringComparer.Ordinal);
+        var canReuseExisting = MatchesAbi(profile, abiSpec);
+        var layouts = canReuseExisting
+            ? new Dictionary<string, ClangTypeLayout>(profile.CompiledLayouts, StringComparer.Ordinal)
+            : new Dictionary<string, ClangTypeLayout>(StringComparer.Ordinal);
         var alignments = new Dictionary<string, ulong>(StringComparer.Ordinal);
         var visiting = new HashSet<string>(StringComparer.Ordinal);
 
@@ -53,7 +111,7 @@ public static class PortableRegistrationLayout
                 // 探针已有布局但尚未记录最大成员对齐：优先由字段定义计算真实对齐，而非按 size 臆测。
                 if (structs.TryGetValue(name, out var existingStruct) && visiting.Add(name))
                 {
-                    var okAlign = TryLayout(existingStruct, TryEnsure, out _, out alignment);
+                    var okAlign = TryLayout(existingStruct, TryEnsure, abiSpec, out _, out alignment);
                     visiting.Remove(name);
                     if (okAlign)
                     {
@@ -73,7 +131,7 @@ public static class PortableRegistrationLayout
                 return false;
             }
 
-            var ok = TryLayout(structure, TryEnsure, out layout, out alignment);
+            var ok = TryLayout(structure, TryEnsure, abiSpec, out layout, out alignment);
             visiting.Remove(name);
             if (ok)
             {
@@ -91,9 +149,13 @@ public static class PortableRegistrationLayout
             _ = TryEnsure(name, out _, out _);
         }
 
+        var keepNullProvenance = preserveNullDataModel && profile.DataModel is null;
         return SourceProfileJson.WithContentHash(profile with
         {
-            CompiledLayouts = layouts
+            CompiledLayouts = layouts,
+            DataModel = keepNullProvenance ? null : abiSpec.DataModel,
+            Int64AlignmentBytes = keepNullProvenance ? null : abiSpec.Int64AlignmentBytes,
+            DoubleAlignmentBytes = keepNullProvenance ? null : abiSpec.DoubleAlignmentBytes
         });
     }
 
@@ -104,6 +166,7 @@ public static class PortableRegistrationLayout
     private static bool TryLayout(
         CppStructProfile structure,
         TryEnsureLayout tryEnsure,
+        TargetAbiSpec abiSpec,
         out ClangTypeLayout layout,
         out ulong maximumAlignment)
     {
@@ -140,7 +203,7 @@ public static class PortableRegistrationLayout
                     index++;
                 }
 
-                if (!TryLayoutUnion(members, tryEnsure, offset, fields, out offset, out var align))
+                if (!TryLayoutUnion(members, tryEnsure, abiSpec, offset, fields, out offset, out var align))
                 {
                     layout = default!;
                     return false;
@@ -161,7 +224,7 @@ public static class PortableRegistrationLayout
                     index++;
                 }
 
-                if (!TryLayoutBitfields(packed, offset, fields, out offset, out var align))
+                if (!TryLayoutBitfields(packed, abiSpec, offset, fields, out offset, out var align))
                 {
                     layout = default!;
                     return false;
@@ -171,7 +234,7 @@ public static class PortableRegistrationLayout
                 continue;
             }
 
-            if (!TryStorage(field, tryEnsure, out var size, out var alignment))
+            if (!TryStorage(field, tryEnsure, abiSpec, out var size, out var alignment))
             {
                 layout = default!;
                 return false;
@@ -191,6 +254,7 @@ public static class PortableRegistrationLayout
     private static bool TryLayoutUnion(
         List<CppFieldProfile> members,
         TryEnsureLayout tryEnsure,
+        TargetAbiSpec abiSpec,
         ulong offset,
         Dictionary<string, ulong> fields,
         out ulong next,
@@ -202,7 +266,7 @@ public static class PortableRegistrationLayout
         {
             if (member.BitWidth is > 0)
             {
-                if (!TryPrimitive(member.Type, out var unit, out var unitAlign))
+                if (!TryPrimitive(member.Type, abiSpec, out var unit, out var unitAlign))
                 {
                     next = 0;
                     return false;
@@ -214,7 +278,7 @@ public static class PortableRegistrationLayout
                 continue;
             }
 
-            if (!TryStorage(member, tryEnsure, out var memberSize, out var memberAlign))
+            if (!TryStorage(member, tryEnsure, abiSpec, out var memberSize, out var memberAlign))
             {
                 next = 0;
                 return false;
@@ -237,6 +301,7 @@ public static class PortableRegistrationLayout
 
     private static bool TryLayoutBitfields(
         List<CppFieldProfile> packed,
+        TargetAbiSpec abiSpec,
         ulong offset,
         Dictionary<string, ulong> fields,
         out ulong next,
@@ -247,7 +312,7 @@ public static class PortableRegistrationLayout
         foreach (var field in packed)
         {
             if (field.BitWidth is not { } width || width < 0
-                || !TryPrimitive(field.Type, out var unit, out var unitAlign))
+                || !TryPrimitive(field.Type, abiSpec, out var unit, out var unitAlign))
             {
                 next = offset;
                 return false;
@@ -286,6 +351,7 @@ public static class PortableRegistrationLayout
     private static bool TryStorage(
         CppFieldProfile field,
         TryEnsureLayout tryEnsure,
+        TargetAbiSpec abiSpec,
         out ulong size,
         out ulong alignment)
     {
@@ -295,7 +361,7 @@ public static class PortableRegistrationLayout
                 field.Name,
                 string.Empty,
                 nested.Select((item, index) => item with { Ordinal = index }).ToList());
-            if (!TryLayout(synthetic, tryEnsure, out var nestedLayout, out var nestedAlignment))
+            if (!TryLayout(synthetic, tryEnsure, abiSpec, out var nestedLayout, out var nestedAlignment))
             {
                 size = alignment = 0;
                 return false;
@@ -310,7 +376,7 @@ public static class PortableRegistrationLayout
                 {
                     if (member.BitWidth is > 0)
                     {
-                        if (!TryPrimitive(member.Type, out var unit, out var unitAlign))
+                        if (!TryPrimitive(member.Type, abiSpec, out var unit, out var unitAlign))
                         {
                             size = alignment = 0;
                             return false;
@@ -321,7 +387,7 @@ public static class PortableRegistrationLayout
                         continue;
                     }
 
-                    if (!TryStorage(member, tryEnsure, out var memberSize, out var memberAlign))
+                    if (!TryStorage(member, tryEnsure, abiSpec, out var memberSize, out var memberAlign))
                     {
                         size = alignment = 0;
                         return false;
@@ -340,7 +406,7 @@ public static class PortableRegistrationLayout
                 alignment = nestedAlignment;
             }
         }
-        else if (!TryPrimitive(field.Type, out size, out alignment)
+        else if (!TryPrimitive(field.Type, abiSpec, out size, out alignment)
                  && !TryNamedStruct(field.Type, tryEnsure, out size, out alignment))
         {
             size = alignment = 0;
@@ -387,7 +453,7 @@ public static class PortableRegistrationLayout
         return size > 0 || layout.Fields.Count > 0;
     }
 
-    private static bool TryPrimitive(string type, out ulong size, out ulong alignment)
+    private static bool TryPrimitive(string type, TargetAbiSpec abiSpec, out ulong size, out ulong alignment)
     {
         ulong explicitAlign = 0;
         var stripped = AlignMacro.Replace(type, match =>
@@ -402,23 +468,37 @@ public static class PortableRegistrationLayout
         });
 
         var cleaned = StripQualifiers(stripped);
+        var ptrSize = (ulong)abiSpec.PointerSize;
         if (cleaned.Contains('*', StringComparison.Ordinal)
             || cleaned is "size_t" or "ssize_t" or "ptrdiff_t" or "intptr_t" or "uintptr_t"
                 or "il2cpp_array_size_t" or "Il2CppMethodPointer" or "InvokerMethod" or "Il2CppGCHandle"
             || cleaned.EndsWith("Handle", StringComparison.Ordinal))
         {
+            size = ptrSize;
+            alignment = Math.Max(ptrSize, explicitAlign);
+            return true;
+        }
+
+        if (cleaned is "long" or "unsigned long" or "signed long" or "long int" or "unsigned long int")
+        {
+            size = (ulong)abiSpec.LongSizeBytes;
+            alignment = Math.Max(size, explicitAlign);
+            return true;
+        }
+
+        if (cleaned is "double")
+        {
             size = 8;
-            alignment = Math.Max(8UL, explicitAlign);
+            alignment = Math.Max((ulong)abiSpec.DoubleAlignmentBytes, explicitAlign);
             return true;
         }
 
         if (cleaned is "int64_t" or "uint64_t" or "int64" or "uint64"
-            or "double" or "long" or "unsigned long" or "signed long"
             or "long long" or "unsigned long long" or "signed long long"
-            or "long int" or "unsigned long int" or "long long int" or "unsigned long long int")
+            or "long long int" or "unsigned long long int")
         {
             size = 8;
-            alignment = Math.Max(8UL, explicitAlign);
+            alignment = Math.Max((ulong)abiSpec.Int64AlignmentBytes, explicitAlign);
             return true;
         }
 

@@ -30,6 +30,42 @@ public static class SemanticInvariantVerifier
     {
         ArgumentNullException.ThrowIfNull(method);
         var issues = ImmutableArray.CreateBuilder<SemanticInvariantIssue>();
+        if (maxExpressionDepth > 0)
+        {
+            var depth = SemanticExpressionWalk.MaxDepth(method);
+            if (depth > maxExpressionDepth)
+            {
+                issues.Add(new SemanticInvariantIssue(
+                    "SEM003",
+                    DiagnosticSeverity.Error,
+                    $"表达式最大嵌套深度 {depth} 超过上限 {maxExpressionDepth}。"));
+                return new SemanticInvariantReport(issues.ToImmutable());
+            }
+        }
+
+        var localTypes = new Dictionary<int, TypeConstraint>();
+        var conflictedLocals = new HashSet<int>();
+        VerifyMethodScope(
+            method,
+            scopeBucket: 0,
+            enclosingBuckets: new HashSet<int>(),
+            localTypes,
+            conflictedLocals,
+            issues,
+            parentReadLocals: null);
+
+        return new SemanticInvariantReport(issues.ToImmutable());
+    }
+
+    private static void VerifyMethodScope(
+        SemanticMethod method,
+        int scopeBucket,
+        IReadOnlySet<int> enclosingBuckets,
+        Dictionary<int, TypeConstraint> localTypes,
+        HashSet<int> conflictedLocals,
+        ImmutableArray<SemanticInvariantIssue>.Builder issues,
+        Dictionary<int, int>? parentReadLocals)
+    {
         var blockIds = new HashSet<int>();
         foreach (var block in method.Blocks)
         {
@@ -54,21 +90,6 @@ public static class SemanticInvariantVerifier
 
         var definedLocals = new HashSet<int>();
         var readLocals = new Dictionary<int, int>();
-        var localTypes = new Dictionary<int, TypeConstraint>();
-        var conflictedLocals = new HashSet<int>();
-
-        if (maxExpressionDepth > 0)
-        {
-            var depth = SemanticExpressionWalk.MaxDepth(method);
-            if (depth > maxExpressionDepth)
-            {
-                issues.Add(new SemanticInvariantIssue(
-                    "SEM003",
-                    DiagnosticSeverity.Error,
-                    $"表达式最大嵌套深度 {depth} 超过上限 {maxExpressionDepth}。"));
-                return new SemanticInvariantReport(issues.ToImmutable());
-            }
-        }
 
         foreach (var block in method.Blocks)
         {
@@ -124,84 +145,199 @@ public static class SemanticInvariantVerifier
                         break;
                 }
 
-                foreach (var expr in SemanticExpressionWalk.All(statement))
-                {
-                    switch (expr)
+                VerifyStatementInScope(
+                    statement,
+                    block.Id,
+                    scopeBucket,
+                    enclosingBuckets,
+                    definedLocals,
+                    readLocals,
+                    localTypes,
+                    conflictedLocals,
+                    issues);
+            }
+        }
+
+        FinalizeScopeReads(scopeBucket, enclosingBuckets, definedLocals, readLocals, issues, parentReadLocals);
+    }
+
+    private static void VerifyStatementsScope(
+        ImmutableArray<SemanticStatement> statements,
+        int defaultBlockId,
+        int scopeBucket,
+        IReadOnlySet<int> enclosingBuckets,
+        Dictionary<int, TypeConstraint> localTypes,
+        HashSet<int> conflictedLocals,
+        ImmutableArray<SemanticInvariantIssue>.Builder issues,
+        Dictionary<int, int>? parentReadLocals)
+    {
+        var definedLocals = new HashSet<int>();
+        var readLocals = new Dictionary<int, int>();
+
+        foreach (var statement in statements)
+        {
+            VerifyStatementInScope(
+                statement,
+                defaultBlockId,
+                scopeBucket,
+                enclosingBuckets,
+                definedLocals,
+                readLocals,
+                localTypes,
+                conflictedLocals,
+                issues);
+        }
+
+        FinalizeScopeReads(scopeBucket, enclosingBuckets, definedLocals, readLocals, issues, parentReadLocals);
+    }
+
+    private static void VerifyStatementInScope(
+        SemanticStatement statement,
+        int blockId,
+        int scopeBucket,
+        IReadOnlySet<int> enclosingBuckets,
+        HashSet<int> definedLocals,
+        Dictionary<int, int> readLocals,
+        Dictionary<int, TypeConstraint> localTypes,
+        HashSet<int> conflictedLocals,
+        ImmutableArray<SemanticInvariantIssue>.Builder issues)
+    {
+        foreach (var expr in SemanticExpressionWalk.Evaluated(statement))
+        {
+            switch (expr)
+            {
+                case SemanticExpression.AddressOf { Target: SemanticExpression.Local addrLocal }:
+                    definedLocals.Add(addrLocal.Id);
+                    break;
+                case SemanticExpression.Call call:
+                    if (call.StructureReturn is SemanticExpression.Local callSret)
                     {
-                        case SemanticExpression.AddressOf { Target: SemanticExpression.Local addrLocal }:
-                            definedLocals.Add(addrLocal.Id);
-                            break;
-                        case SemanticExpression.Call call:
-                            if (call.StructureReturn is SemanticExpression.Local callSret)
-                            {
-                                definedLocals.Add(callSret.Id);
-                            }
+                        definedLocals.Add(callSret.Id);
+                    }
 
-                            if (!call.ParameterTypes.IsDefaultOrEmpty)
-                            {
-                                var count = Math.Min(call.Arguments.Length, call.ParameterTypes.Length);
-                                for (var i = 0; i < count; i++)
-                                {
-                                    if (call.ParameterTypes[i] is TypeConstraint.ManagedByRef { Direction: not ByRefDirection.In }
-                                        && call.Arguments[i] is SemanticExpression.Local byRefArg)
-                                    {
-                                        definedLocals.Add(byRefArg.Id);
-                                    }
-                                }
-                            }
-
-                            break;
-                        case SemanticExpression.NewObject created when !created.ParameterTypes.IsDefaultOrEmpty:
+                    if (!call.ParameterTypes.IsDefaultOrEmpty)
+                    {
+                        var count = Math.Min(call.Arguments.Length, call.ParameterTypes.Length);
+                        for (var i = 0; i < count; i++)
                         {
-                            var count = Math.Min(created.Arguments.Length, created.ParameterTypes.Length);
-                            for (var i = 0; i < count; i++)
+                            if (call.ParameterTypes[i] is TypeConstraint.ManagedByRef { Direction: not ByRefDirection.In }
+                                && call.Arguments[i] is SemanticExpression.Local byRefArg)
                             {
-                                if (created.ParameterTypes[i] is TypeConstraint.ManagedByRef { Direction: not ByRefDirection.In }
-                                    && created.Arguments[i] is SemanticExpression.Local byRefArg)
-                                {
-                                    definedLocals.Add(byRefArg.Id);
-                                }
+                                definedLocals.Add(byRefArg.Id);
                             }
-
-                            break;
                         }
-                        case SemanticExpression.RuntimeIntrinsic { StructureReturn: SemanticExpression.Local intrinsicSret }:
-                            definedLocals.Add(intrinsicSret.Id);
-                            break;
                     }
-                }
 
-                if (statement is SemanticStatement.Assign { Target: SemanticExpression.Local targetLocal })
+                    break;
+                case SemanticExpression.NewObject created when !created.ParameterTypes.IsDefaultOrEmpty:
                 {
-                    definedLocals.Add(targetLocal.Id);
-                    RecordLocalType(targetLocal, localTypes, conflictedLocals, issues, block.Id);
-                    foreach (var expr in SemanticExpressionWalk.Evaluated(
-                        ((SemanticStatement.Assign)statement).Value))
+                    var count = Math.Min(created.Arguments.Length, created.ParameterTypes.Length);
+                    for (var i = 0; i < count; i++)
                     {
-                        if (expr is SemanticExpression.Local readLocal)
+                        if (created.ParameterTypes[i] is TypeConstraint.ManagedByRef { Direction: not ByRefDirection.In }
+                            && created.Arguments[i] is SemanticExpression.Local byRefArg)
                         {
-                            readLocals.TryAdd(readLocal.Id, block.Id);
-                            RecordLocalType(readLocal, localTypes, conflictedLocals, issues, block.Id);
+                            definedLocals.Add(byRefArg.Id);
                         }
                     }
 
-                    continue;
+                    break;
                 }
-
-                foreach (var expr in SemanticExpressionWalk.Evaluated(statement))
+                case SemanticExpression.RuntimeIntrinsic { StructureReturn: SemanticExpression.Local intrinsicSret }:
+                    definedLocals.Add(intrinsicSret.Id);
+                    break;
+                case SemanticExpression.Lambda lambda:
                 {
-                    if (expr is SemanticExpression.Local readLocal)
+                    System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
+                    var childEnclosing = new HashSet<int>(enclosingBuckets);
+                    if (scopeBucket >= 0)
                     {
-                        readLocals.TryAdd(readLocal.Id, block.Id);
-                        RecordLocalType(readLocal, localTypes, conflictedLocals, issues, block.Id);
+                        childEnclosing.Add(scopeBucket);
                     }
+
+                    if (lambda.Graph is { } graph)
+                    {
+                        var lambdaBucket = SemanticLocalRenumbering.InferOwnBucket(graph, childEnclosing);
+                        VerifyMethodScope(
+                            graph,
+                            lambdaBucket,
+                            childEnclosing,
+                            localTypes,
+                            conflictedLocals,
+                            issues,
+                            readLocals);
+                    }
+                    else if (!lambda.Body.IsDefaultOrEmpty)
+                    {
+                        var lambdaBucket = InferBodyBucket(lambda.Body, childEnclosing);
+                        VerifyStatementsScope(
+                            lambda.Body,
+                            blockId,
+                            lambdaBucket,
+                            childEnclosing,
+                            localTypes,
+                            conflictedLocals,
+                            issues,
+                            readLocals);
+                    }
+
+                    break;
                 }
             }
         }
 
+        if (statement is SemanticStatement.Assign { Target: SemanticExpression.Local targetLocal })
+        {
+            definedLocals.Add(targetLocal.Id);
+            RecordLocalType(targetLocal, localTypes, conflictedLocals, issues, blockId);
+            foreach (var expr in SemanticExpressionWalk.Evaluated(
+                ((SemanticStatement.Assign)statement).Value))
+            {
+                if (expr is SemanticExpression.Local readLocal)
+                {
+                    readLocals.TryAdd(readLocal.Id, blockId);
+                    RecordLocalType(readLocal, localTypes, conflictedLocals, issues, blockId);
+                }
+            }
+
+            return;
+        }
+
+        foreach (var expr in SemanticExpressionWalk.Evaluated(statement))
+        {
+            if (expr is SemanticExpression.Local readLocal)
+            {
+                readLocals.TryAdd(readLocal.Id, blockId);
+                RecordLocalType(readLocal, localTypes, conflictedLocals, issues, blockId);
+            }
+        }
+    }
+
+    private static void FinalizeScopeReads(
+        int scopeBucket,
+        IReadOnlySet<int> enclosingBuckets,
+        HashSet<int> definedLocals,
+        Dictionary<int, int> readLocals,
+        ImmutableArray<SemanticInvariantIssue>.Builder issues,
+        Dictionary<int, int>? parentReadLocals)
+    {
         foreach (var (localId, blockId) in readLocals)
         {
-            if (SemanticLocalRenumbering.Bucket(localId) == 0 && !definedLocals.Contains(localId))
+            if (definedLocals.Contains(localId))
+            {
+                continue;
+            }
+
+            var bucket = SemanticLocalRenumbering.Bucket(localId);
+            if (enclosingBuckets.Contains(bucket))
+            {
+                parentReadLocals?.TryAdd(localId, blockId);
+                continue;
+            }
+
+            var belongsToCurrentScope = bucket == scopeBucket
+                || (scopeBucket < 0 && bucket >= SemanticLocalRenumbering.MinBucket);
+            if (belongsToCurrentScope)
             {
                 issues.Add(new SemanticInvariantIssue(
                     "SEM001",
@@ -211,8 +347,46 @@ public static class SemanticInvariantVerifier
                     LocalId: localId));
             }
         }
+    }
 
-        return new SemanticInvariantReport(issues.ToImmutable());
+    private static int InferBodyBucket(
+        ImmutableArray<SemanticStatement> body,
+        IReadOnlySet<int> enclosingBuckets)
+    {
+        var own = -1;
+        foreach (var statement in body)
+        {
+            if (statement is SemanticStatement.Assign { Target: SemanticExpression.Local { Id: >= SemanticLocalRenumbering.NestedBase } local })
+            {
+                var bucket = SemanticLocalRenumbering.Bucket(local.Id);
+                if (!enclosingBuckets.Contains(bucket) && bucket > own)
+                {
+                    own = bucket;
+                }
+            }
+        }
+
+        if (own >= 0)
+        {
+            return own;
+        }
+
+        foreach (var statement in body)
+        {
+            foreach (var expr in SemanticExpressionWalk.Evaluated(statement))
+            {
+                if (expr is SemanticExpression.Local { Id: >= SemanticLocalRenumbering.NestedBase } local)
+                {
+                    var bucket = SemanticLocalRenumbering.Bucket(local.Id);
+                    if (!enclosingBuckets.Contains(bucket) && bucket > own)
+                    {
+                        own = bucket;
+                    }
+                }
+            }
+        }
+
+        return own;
     }
 
     private static void RecordLocalType(

@@ -2,55 +2,66 @@ using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using Khymics.Decompiler.Binary;
 using Khymics.Decompiler.Disassembly;
+using Khymics.Decompiler.Ir;
+using Khymics.Decompiler.Model;
 using Khymics.Decompiler.Semantics;
 
 namespace Khymics.Decompiler.Pipeline;
 
 /// <summary>
-/// 按机器码判被调函数入口上哪几个传参寄存器（x0–x8、v0–v7）的值会被用到。
+/// 按机器码判被调函数入口上哪几个传参寄存器（如 AAPCS64 <c>x0–x8</c>/<c>v0–v7</c>、AAPCS32 <c>r0–r3</c>/<c>s0–s15</c>、
+/// x64 <c>rdi/rsi/rdx/rcx/r8/r9</c>/<c>xmm0–xmm7</c> 等）的值会被用到。
 ///
 /// 从入口顺着控制流往下走，带着「到这里还原封不动的入口寄存器」这个集合：指令读到其中哪颗，哪颗就是被用了；写掉的从集合里拿走；
 /// 条件分支两边都走，汇合处取并集。集合空了，或者剩下的都已经算读了，这条路就不用再走。
-/// <c>bl</c> 按 AAPCS64 办：被调方读哪几颗看它自己的入口（递归），回来之后调用方保存的寄存器都不作数了，只有被它原样带回的返回寄存器还算原值；
-/// <c>b</c> 接着往目标走（尾调用也一样——那边读的就是这边传的）。<c>blr</c> / <c>br</c>、不认识的编码、读不到的地址：剩下的全算读。
-/// 走到 <c>ret</c> 时还原封不动的返回寄存器记成「原样带回」——调用方读结果时那就是它传进去的值。
-///
-/// 只解码寄存器读写（<see cref="Arm64RegisterAccess"/>），不看 Unity 版本；导入函数（PLT 桩是一次间接跳转，看不出来）按名字查平台定死的原型，
-/// 别的函数名一概不认。指令看多了就说判不出。
+/// AArch64 走快速解码路径；ARM32 / x64 经 <see cref="IMachineAnalysisBackend"/> 与 <see cref="TargetAbiDescriptor"/> 走通用扫描路径，
+/// 底层读取统一经 <see cref="IBinaryImage"/>（兼容 ELF / PE / Mach-O）。
 /// </summary>
 internal sealed class ElfEntryRegisterUse(
-    ElfImage image,
+    IBinaryImage image,
     Func<ulong, string?>? importName = null,
     int maximumInstructions = 1024,
     IInstructionDecoder? decoder = null,
     Func<ulong, (uint General, uint Vector)?>? signatureBound = null,
-    Func<ulong, ulong, (uint General, uint Vector)?>? indirectTargetBound = null) : IEntryRegisterUse
+    Func<ulong, ulong, (uint General, uint Vector)?>? indirectTargetBound = null,
+    IMachineAnalysisBackend? backend = null,
+    IUnwindReader? unwindReader = null) : IEntryRegisterUse
 {
-    /// <summary>导入函数的名字取镜像自己的 PLT 重定位。</summary>
-    /// <param name="decoder">解跳转表用的完整解码器（见 <see cref="JumpTableTargets"/>）；没有就把 <c>br</c> 一律当成目标不明。</param>
-    /// <param name="signatureBound">可选的托管签名传参寄存器上界（<see cref="ManagedEntryRegisterBound"/>），用于截断间接调用导致的保守污染。</param>
-    /// <param name="indirectTargetBound">可选的内联委托等间接尾调用（<c>br</c>）目标签名寄存器掩码，避免把不读浮点的委托尾调误判为读取全部未覆写向量寄存器。</param>
+    /// <summary>导入函数的名字取镜像自己的多格式导入桩 / GOT 表。</summary>
     public static ElfEntryRegisterUse ForImage(
-        ElfImage image,
+        IBinaryImage image,
         IInstructionDecoder? decoder = null,
         Func<ulong, (uint General, uint Vector)?>? signatureBound = null,
-        Func<ulong, ulong, (uint General, uint Vector)?>? indirectTargetBound = null)
+        Func<ulong, ulong, (uint General, uint Vector)?>? indirectTargetBound = null,
+        IMachineAnalysisBackend? backend = null,
+        IUnwindReader? unwindReader = null)
     {
-        var imports = ElfPltSymbols.FromImage(image);
-        return new ElfEntryRegisterUse(image, imports.GetValueOrDefault, decoder: decoder, signatureBound: signatureBound, indirectTargetBound: indirectTargetBound);
+        ArgumentNullException.ThrowIfNull(image);
+        var resolver = new PltImportedSymbolResolver(image);
+        return new ElfEntryRegisterUse(
+            image,
+            address => resolver.TryGetName(address, out var name) ? name : null,
+            decoder: decoder,
+            signatureBound: signatureBound,
+            indirectTargetBound: indirectTargetBound,
+            backend: backend,
+            unwindReader: unwindReader);
     }
 
-    private const uint Generals = 0x1FF;
-    private const uint Vectors = 0xFF;
-    private const uint ReturnGenerals = 0x3;
-    private const uint ReturnVectors = 0xF;
+    private const uint Arm64Generals = 0x1FF;
+    private const uint Arm64Vectors = 0xFF;
+    private const uint Arm64ReturnGenerals = 0x3;
+    private const uint Arm64ReturnVectors = 0xF;
     private const int VectorShift = 16;
-    private const uint Everything = Generals | Vectors << VectorShift;
+    private const uint Everything = Arm64Generals | Arm64Vectors << VectorShift;
 
     /// <summary>只为护住调用栈：一条「入口寄存器还没死就又调下去」的链长不到这个数。</summary>
     private const int MaximumDepth = 64;
 
-    private readonly ElfImage _image = image ?? throw new ArgumentNullException(nameof(image));
+    private readonly IBinaryImage _image = image ?? throw new ArgumentNullException(nameof(image));
+    private readonly IMachineAnalysisBackend? _backend = backend;
+    private readonly IUnwindReader? _unwindReader = unwindReader;
+    private readonly ConcurrentDictionary<ulong, DecodedInstruction?> _genericInstructions = new();
 
     /// <summary>直接问到的入口的答案。</summary>
     private readonly ConcurrentDictionary<ulong, EntryRegisterUse?> _answers = new();
@@ -106,11 +117,13 @@ internal sealed class ElfEntryRegisterUse(
             why?.Add(active.Contains(entry) ? $"递归@0x{entry:X}" : $"太深@0x{entry:X}");
             truncated = true;
             return signatureBound?.Invoke(entry) is { } bounded
-                ? new EntryRegisterUse(bounded.General & Generals, bounded.Vector & Vectors, 0, 0, ReturnGenerals, ReturnVectors)
+                ? new EntryRegisterUse(bounded.General & 0xFFFFu, bounded.Vector & 0xFFFFu, 0, 0, Arm64ReturnGenerals, Arm64ReturnVectors)
                 : null;
         }
 
-        var use = Scan(entry, active, out truncated, why);
+        var use = _image.Architecture == BinaryArchitecture.AArch64
+            ? Scan(entry, active, out truncated, why)
+            : ScanGeneric(entry, active, out truncated, why);
         active.Remove(entry);
         if (!truncated)
         {
@@ -128,6 +141,9 @@ internal sealed class ElfEntryRegisterUse(
         uint written = 0;
         var count = 0;
         var seen = new Dictionary<ulong, uint>();
+        // 当前栈帧内各条调用边共享同一个祖先集合与深度，可以复用遇环或超深的答案。
+        // 离开本帧就丢弃，不能把依赖截断位置的结果放入跨入口的 _settled。
+        Dictionary<ulong, EntryRegisterUse?>? contextual = null;
         var pending = new Stack<(ulong Address, uint Intact)>();
         pending.Push((entry, Everything));
         while (pending.TryPop(out var path))
@@ -148,7 +164,7 @@ internal sealed class ElfEntryRegisterUse(
                 {
                     why?.Add($"指令太多@0x{entry:X}");
                     return signatureBound?.Invoke(entry) is { } bounded
-                        ? new EntryRegisterUse(bounded.General & Generals, bounded.Vector & Vectors, 0, 0, ReturnGenerals, ReturnVectors)
+                        ? new EntryRegisterUse(bounded.General & Arm64Generals, bounded.Vector & Arm64Vectors, 0, 0, Arm64ReturnGenerals, Arm64ReturnVectors)
                         : null;
                 }
 
@@ -186,8 +202,16 @@ internal sealed class ElfEntryRegisterUse(
 
                 if (access.Flow is Arm64RegisterFlow.Jump or Arm64RegisterFlow.Call)
                 {
-                    var known = Use(access.Target, active, out var cut, why);
-                    truncated |= cut;
+                    if (contextual is null || !contextual.TryGetValue(access.Target, out var known))
+                    {
+                        known = Use(access.Target, active, out var cut, why);
+                        if (cut)
+                        {
+                            truncated = true;
+                            (contextual ??= [])[access.Target] = known;
+                        }
+                    }
+
                     if (known is not { } callee)
                     {
                         why?.Add($"被调方判不出@0x{address:X}");
@@ -224,6 +248,13 @@ internal sealed class ElfEntryRegisterUse(
                 {
                     read |= intact & Pack(targetMask.General, targetMask.Vector);
                 }
+                else if (access.Flow == Arm64RegisterFlow.IndirectCall && indirectTargetBound?.Invoke(entry, address) is { } callMask)
+                {
+                    // 已知目标签名的间接虚/委托调用（blr）：最多读取其签名的传参寄存器；AAPCS64 下全部传参寄存器
+                    // x0–x8 / v0–v7 皆为 caller-saved，多态间接调用后不可能再保留入口原值（intact 归零）。
+                    read |= intact & Pack(callMask.General, callMask.Vector);
+                    written |= Pack(Arm64ReturnGenerals, Arm64ReturnVectors);
+                }
                 else if (access.Flow != Arm64RegisterFlow.Trap)
                 {
                     why?.Add($"间接@0x{address:X}");
@@ -241,15 +272,482 @@ internal sealed class ElfEntryRegisterUse(
 
         returned &= ~read;
         return new EntryRegisterUse(
-            read & Generals,
-            read >> VectorShift & Vectors,
-            returned & ReturnGenerals,
-            returned >> VectorShift & ReturnVectors,
-            written & ReturnGenerals,
-            written >> VectorShift & ReturnVectors);
+            read & Arm64Generals,
+            read >> VectorShift & Arm64Vectors,
+            returned & Arm64ReturnGenerals,
+            returned >> VectorShift & Arm64ReturnVectors,
+            written & Arm64ReturnGenerals,
+            written >> VectorShift & Arm64ReturnVectors);
     }
 
-    private static uint Pack(uint general, uint vector) => general & Generals | (vector & Vectors) << VectorShift;
+    private static uint Pack(uint general, uint vector) => general & Arm64Generals | (vector & Arm64Vectors) << VectorShift;
+
+    private static uint PackGeneric(uint general, uint vector) => (general & 0xFFFFu) | ((vector & 0xFFFFu) << VectorShift);
+
+    private EntryRegisterUse? ScanGeneric(ulong entry, HashSet<ulong> active, out bool truncated, List<string>? why)
+    {
+        truncated = false;
+        var createdBackend = false;
+        var activeBackend = _backend;
+        if (activeBackend is null)
+        {
+            var abiDefault = TargetAbiSpec.From(_image.Format, _image.Architecture, _image.IsLittleEndian).Abi;
+            activeBackend = MachineAnalysisBackendRegistry.TryCreate(_image.Architecture, abiDefault);
+            createdBackend = activeBackend is not null;
+        }
+
+        var effectiveDecoder = decoder ?? activeBackend?.Decoder;
+        var flowClassifier = activeBackend?.FlowClassifier ?? MachineAnalysisBackendRegistry.TryGetFlowClassifier(_image.Architecture);
+        if (effectiveDecoder is null || flowClassifier is null)
+        {
+            if (createdBackend)
+            {
+                activeBackend?.Dispose();
+            }
+
+            why?.Add($"未注册架构后端:{_image.Architecture}");
+            return signatureBound?.Invoke(entry) is { } bounded
+                ? new EntryRegisterUse(bounded.General & 0xFFFFu, bounded.Vector & 0xFFFFu, 0, 0)
+                : null;
+        }
+
+        try
+        {
+            var abiSpec = TargetAbiSpec.From(_image.Format, _image.Architecture, _image.IsLittleEndian);
+            var abiDesc = TargetAbiDescriptor.For(abiSpec.Abi);
+
+            var genMaskAll = abiSpec.IntArgumentRegisters.Count == 0
+                ? 0u
+                : (1u << Math.Min(16, abiSpec.IntArgumentRegisters.Count)) - 1u;
+            if (!string.IsNullOrEmpty(abiSpec.IndirectReturnRegister) && abiDesc.IndirectReturnInputIndex is >= 0 and < 16)
+            {
+                genMaskAll |= 1u << abiDesc.IndirectReturnInputIndex;
+            }
+
+            var vecMaskAll = abiSpec.FloatArgumentRegisters.Count == 0
+                ? 0u
+                : (1u << Math.Min(16, abiSpec.FloatArgumentRegisters.Count)) - 1u;
+            var allTracked = PackGeneric(genMaskAll, vecMaskAll);
+            if (allTracked == 0)
+            {
+                return new EntryRegisterUse(0, 0, 0, 0);
+            }
+
+            uint callerSavedGen = 0;
+            uint callerSavedVec = 0;
+            foreach (var regInfo in abiDesc.CallerSavedRegisters)
+            {
+                var bit = MapRegisterBit(regInfo.CanonicalName, abiSpec, abiDesc, out var isVec);
+                if (bit is >= 0 and < 16)
+                {
+                    if (isVec) callerSavedVec |= 1u << bit;
+                    else callerSavedGen |= 1u << bit;
+                }
+            }
+
+            var retGenMask = 0u;
+            var retVecMask = 0u;
+            foreach (var retName in new[] { abiSpec.IntReturnRegister, abiSpec.SecondIntReturnRegister, abiSpec.FloatReturnRegister })
+            {
+                if (string.IsNullOrEmpty(retName))
+                {
+                    continue;
+                }
+
+                var bit = MapRegisterBit(retName, abiSpec, abiDesc, out var isVec);
+                if (bit is >= 0 and < 16)
+                {
+                    if (isVec) retVecMask |= 1u << bit;
+                    else retGenMask |= 1u << bit;
+                }
+            }
+
+            uint read = 0;
+            uint returned = 0;
+            uint written = 0;
+            var count = 0;
+            var seen = new Dictionary<ulong, uint>();
+            var pending = new Stack<(ulong Address, uint Intact)>();
+            pending.Push((entry, allTracked));
+            while (pending.TryPop(out var path))
+            {
+                var (address, intact) = path;
+                while (true)
+                {
+                    seen.TryGetValue(address, out var before);
+                    intact &= ~(before | read);
+                    if (intact == 0)
+                    {
+                        break;
+                    }
+
+                    seen[address] = before | intact;
+                    if (++count > maximumInstructions)
+                    {
+                        why?.Add($"指令太多@0x{entry:X}");
+                        return signatureBound?.Invoke(entry) is { } bounded
+                            ? new EntryRegisterUse(bounded.General & genMaskAll, bounded.Vector & vecMaskAll, 0, 0, retGenMask, retVecMask)
+                            : null;
+                    }
+
+                    if (DecodeAt(effectiveDecoder, address) is not { } instruction)
+                    {
+                        why?.Add($"不认识@0x{address:X}");
+                        read |= intact;
+                        break;
+                    }
+
+                    var flow = flowClassifier.Classify(instruction);
+                    var (genRead, vecRead, genWrite, vecWrite) = ClassifyGenericInstruction(instruction, flow, abiSpec, abiDesc);
+                    read |= intact & PackGeneric(genRead, vecRead);
+                    intact &= ~PackGeneric(genWrite, vecWrite);
+                    written |= PackGeneric(genWrite, vecWrite);
+
+                    if (flow == MachineFlowKind.Normal)
+                    {
+                        address = instruction.NextAddress;
+                        continue;
+                    }
+
+                    if (flow == MachineFlowKind.Conditional)
+                    {
+                        if ((flowClassifier.GetTarget(instruction) ?? instruction.BranchTarget) is { } target)
+                        {
+                            pending.Push((target, intact));
+                        }
+                        else
+                        {
+                            read |= intact;
+                            break;
+                        }
+
+                        address = instruction.NextAddress;
+                        continue;
+                    }
+
+                    if (flow == MachineFlowKind.DirectBranch
+                        && (flowClassifier.GetTarget(instruction) ?? instruction.BranchTarget) is { } jumpTarget
+                        && importName?.Invoke(jumpTarget) is null
+                        && (jumpTarget == entry || signatureBound?.Invoke(jumpTarget) is null))
+                    {
+                        address = jumpTarget;
+                        continue;
+                    }
+
+                    if (flow is MachineFlowKind.DirectBranch or MachineFlowKind.DirectCall
+                        && (flowClassifier.GetTarget(instruction) ?? instruction.BranchTarget) is { } callTarget)
+                    {
+                        var known = Use(callTarget, active, out var cut, why);
+                        truncated |= cut;
+                        if (known is not { } callee)
+                        {
+                            why?.Add($"被调方判不出@0x{address:X}");
+                            read |= intact;
+                            break;
+                        }
+
+                        read |= intact & PackGeneric(callee.General, callee.Vector);
+                        intact &= PackGeneric(callee.ReturnedGeneral, callee.ReturnedVector)
+                            | ~PackGeneric(callerSavedGen, callerSavedVec);
+                        written |= PackGeneric(callee.WrittenGeneral, callee.WrittenVector);
+                        if (flow == MachineFlowKind.DirectCall)
+                        {
+                            address = instruction.NextAddress;
+                            continue;
+                        }
+
+                        returned |= intact;
+                        break;
+                    }
+
+                    if (flow == MachineFlowKind.Return)
+                    {
+                        returned |= intact;
+                    }
+                    else if (flow is MachineFlowKind.IndirectBranch or MachineFlowKind.IndirectCall
+                        && indirectTargetBound?.Invoke(entry, address) is { } targetMask)
+                    {
+                        read |= intact & PackGeneric(targetMask.General, targetMask.Vector);
+                        if (flow == MachineFlowKind.IndirectCall)
+                        {
+                            intact &= ~PackGeneric(callerSavedGen, callerSavedVec);
+                            written |= PackGeneric(retGenMask, retVecMask);
+                            if (intact != 0)
+                            {
+                                address = instruction.NextAddress;
+                                continue;
+                            }
+                        }
+                    }
+                    else if (flow != MachineFlowKind.Trap)
+                    {
+                        why?.Add($"间接@0x{address:X}");
+                        read |= intact;
+                    }
+
+                    break;
+                }
+            }
+
+            if (signatureBound?.Invoke(entry) is { } entryBound)
+            {
+                read &= PackGeneric(entryBound.General, entryBound.Vector);
+            }
+
+            returned &= ~read;
+            return new EntryRegisterUse(
+                read & genMaskAll,
+                (read >> VectorShift) & vecMaskAll,
+                returned & retGenMask,
+                (returned >> VectorShift) & retVecMask,
+                written & retGenMask,
+                (written >> VectorShift) & retVecMask);
+        }
+        finally
+        {
+            if (createdBackend)
+            {
+                activeBackend?.Dispose();
+            }
+        }
+    }
+
+    private DecodedInstruction? DecodeAt(IInstructionDecoder effectiveDecoder, ulong address)
+    {
+        if (_genericInstructions.TryGetValue(address, out var cached))
+        {
+            return cached;
+        }
+
+        ReadOnlyMemory<byte> slice = ReadOnlyMemory<byte>.Empty;
+        foreach (var len in new[] { 16, 8, 4, 2 })
+        {
+            try
+            {
+                slice = _image.ReadBytes(address, len);
+                if (slice.Length > 0)
+                {
+                    break;
+                }
+            }
+            catch (Exception ex) when (ex is InvalidDataException or ArgumentOutOfRangeException or ArgumentException or OverflowException)
+            {
+            }
+        }
+
+        if (slice.IsEmpty)
+        {
+            return _genericInstructions.GetOrAdd(address, (DecodedInstruction?)null);
+        }
+
+        var decoded = effectiveDecoder.Decode(slice.Span, address, maxInstructions: 1);
+        var insn = decoded.Instructions.Length > 0 && decoded.Instructions[0].Address == address
+            ? decoded.Instructions[0]
+            : null;
+        return _genericInstructions.GetOrAdd(address, insn);
+    }
+
+    private static (uint GenRead, uint VecRead, uint GenWrite, uint VecWrite) ClassifyGenericInstruction(
+        DecodedInstruction instruction,
+        MachineFlowKind flow,
+        TargetAbiSpec abiSpec,
+        TargetAbiDescriptor abiDesc)
+    {
+        uint genRead = 0, vecRead = 0, genWrite = 0, vecWrite = 0;
+
+        void MarkRead(Register? reg)
+        {
+            if (reg is null) return;
+            var bit = MapRegisterBit(reg.CanonicalName, abiSpec, abiDesc, out var isVec);
+            if (bit is >= 0 and < 16)
+            {
+                if (isVec) vecRead |= 1u << bit;
+                else genRead |= 1u << bit;
+            }
+        }
+
+        void MarkWrite(Register? reg)
+        {
+            if (reg is null) return;
+            var bit = MapRegisterBit(reg.CanonicalName, abiSpec, abiDesc, out var isVec);
+            if (bit is >= 0 and < 16)
+            {
+                if (isVec) vecWrite |= 1u << bit;
+                else genWrite |= 1u << bit;
+            }
+        }
+
+        var mnem = instruction.NormalizedMnemonic;
+        var isCompare = mnem is "cmp" or "cmn" or "tst" or "teq" or "test" or "ucomiss" or "ucomisd" or "comiss" or "comisd";
+        var isStore = mnem.StartsWith("str", StringComparison.Ordinal)
+            || mnem.StartsWith("stm", StringComparison.Ordinal)
+            || mnem.StartsWith("vst", StringComparison.Ordinal)
+            || mnem == "push";
+
+        if (flow != MachineFlowKind.Normal || isCompare)
+        {
+            foreach (var op in instruction.Operands)
+            {
+                MarkRead(op.Register);
+                if (op.Memory is { } mem)
+                {
+                    MarkRead(mem.Base);
+                    MarkRead(mem.Index);
+                }
+
+                foreach (var item in op.RegisterList)
+                {
+                    MarkRead(item);
+                }
+            }
+
+            if (mnem is "pop" or "ldm" or "ldmia" or "ldmib" or "ldmda" or "ldmdb")
+            {
+                foreach (var op in instruction.Operands)
+                {
+                    MarkWrite(op.Register);
+                    foreach (var item in op.RegisterList)
+                    {
+                        MarkWrite(item);
+                    }
+                }
+            }
+
+            return (genRead, vecRead, genWrite, vecWrite);
+        }
+
+        if (isStore)
+        {
+            foreach (var op in instruction.Operands)
+            {
+                MarkRead(op.Register);
+                if (op.Memory is { } mem)
+                {
+                    MarkRead(mem.Base);
+                    MarkRead(mem.Index);
+                    if (mem.WriteBack || mem.PostIndexed)
+                    {
+                        MarkWrite(mem.Base);
+                    }
+                }
+
+                foreach (var item in op.RegisterList)
+                {
+                    MarkRead(item);
+                }
+            }
+
+            return (genRead, vecRead, genWrite, vecWrite);
+        }
+
+        // X64 two-operand memory write: `mov [mem], reg` / `add [mem], reg` -> op[0] is Memory, rest are sources
+        if (instruction.Operands.Length > 0 && instruction.Operands[0].Kind == OperandKind.Memory)
+        {
+            foreach (var op in instruction.Operands)
+            {
+                MarkRead(op.Register);
+                if (op.Memory is { } mem)
+                {
+                    MarkRead(mem.Base);
+                    MarkRead(mem.Index);
+                }
+            }
+
+            return (genRead, vecRead, genWrite, vecWrite);
+        }
+
+        // General data-processing / load: op[0] is destination (plus optional op[1] for ldm/ldrd), remaining operands are sources
+        var isTwoOperandRmw = abiSpec.Abi.Architecture == TargetArchitecture.X64
+            && instruction.Operands.Length >= 2
+            && instruction.Operands[0].Kind == OperandKind.Register
+            && !(mnem is "mov" or "movabs" or "movzx" or "movsx" or "movsxd" or "lea" or "pop"
+                or "movss" or "movsd" or "movaps" or "movups" or "movd" or "movq" or "cvtsi2ss" or "cvtsi2sd"
+                || mnem.StartsWith("set", StringComparison.Ordinal))
+            && !(mnem is "xor" or "pxor" or "xorps" or "xorpd"
+                && instruction.Operands[1].Kind == OperandKind.Register
+                && string.Equals(instruction.Operands[0].Register?.CanonicalName, instruction.Operands[1].Register?.CanonicalName, StringComparison.OrdinalIgnoreCase));
+
+        for (var i = 0; i < instruction.Operands.Length; i++)
+        {
+            var op = instruction.Operands[i];
+            if (i == 0 && op.Kind == OperandKind.Register)
+            {
+                if (isTwoOperandRmw)
+                {
+                    MarkRead(op.Register);
+                }
+
+                MarkWrite(op.Register);
+                continue;
+            }
+
+            if (i == 0 && op.Kind == OperandKind.RegisterList)
+            {
+                foreach (var item in op.RegisterList)
+                {
+                    MarkWrite(item);
+                }
+
+                continue;
+            }
+
+            MarkRead(op.Register);
+            if (op.Memory is { } mem)
+            {
+                MarkRead(mem.Base);
+                MarkRead(mem.Index);
+                if (mem.WriteBack || mem.PostIndexed)
+                {
+                    MarkWrite(mem.Base);
+                }
+            }
+
+            foreach (var item in op.RegisterList)
+            {
+                if (mnem is "ldm" or "ldmia" or "ldmib" or "ldmda" or "ldmdb")
+                {
+                    MarkWrite(item);
+                }
+                else
+                {
+                    MarkRead(item);
+                }
+            }
+        }
+
+        return (genRead, vecRead, genWrite, vecWrite);
+    }
+
+    private static int MapRegisterBit(string registerName, TargetAbiSpec abiSpec, TargetAbiDescriptor abiDesc, out bool isVector)
+    {
+        isVector = false;
+        var canonical = abiDesc.CanonicalArgumentRegister(registerName) ?? registerName;
+        for (var i = 0; i < abiSpec.IntArgumentRegisters.Count && i < 16; i++)
+        {
+            if (string.Equals(abiSpec.IntArgumentRegisters[i], canonical, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        if (!string.IsNullOrEmpty(abiSpec.IndirectReturnRegister)
+            && string.Equals(abiSpec.IndirectReturnRegister, canonical, StringComparison.OrdinalIgnoreCase)
+            && abiDesc.IndirectReturnInputIndex is >= 0 and < 16)
+        {
+            return abiDesc.IndirectReturnInputIndex;
+        }
+
+        for (var i = 0; i < abiSpec.FloatArgumentRegisters.Count && i < 16; i++)
+        {
+            if (string.Equals(abiSpec.FloatArgumentRegisters[i], canonical, StringComparison.OrdinalIgnoreCase))
+            {
+                isVector = true;
+                return i;
+            }
+        }
+
+        return -1;
+    }
 
     /// <summary>解跳转表时往回看的指令条数：<c>cmp / b.hi / adrp / add / adr / ldrb / add / br</c> 八条，中间常夹几条别的。</summary>
     private const int JumpTableWindow = 24;
@@ -295,7 +793,7 @@ internal sealed class ElfEntryRegisterUse(
     /// </summary>
     private static EntryRegisterUse? ImportUse(string name)
     {
-        if (s_importArguments.TryGetValue(name, out var count))
+        if (NativeImportSignatures.TryGet(name, out var count))
         {
             return new EntryRegisterUse((1u << count.General) - 1, (1u << count.Vector) - 1, 0, 0);
         }
@@ -311,33 +809,4 @@ internal sealed class ElfEntryRegisterUse(
         return null;
     }
 
-    private static readonly Dictionary<string, (int General, int Vector)> s_importArguments = ImportArguments();
-
-    private static Dictionary<string, (int General, int Vector)> ImportArguments()
-    {
-        var table = new Dictionary<string, (int, int)>(StringComparer.Ordinal);
-        void Add(int general, int vector, string names)
-        {
-            foreach (var name in names.Split(' ', StringSplitOptions.RemoveEmptyEntries))
-            {
-                table[name] = (general, vector);
-            }
-        }
-
-        Add(0, 0, "abort __cxa_end_catch __cxa_rethrow __stack_chk_fail __cxa_pure_virtual _ZSt9terminatev pthread_self sched_yield __errno getpid getpagesize");
-        Add(1, 0, "free malloc strlen wcslen strdup _Znwm _Znam _ZdlPv _ZdaPv __cxa_allocate_exception __cxa_free_exception __cxa_begin_catch _Unwind_Resume");
-        Add(1, 0, "__cxa_guard_acquire __cxa_guard_release __cxa_guard_abort pthread_mutex_lock pthread_mutex_unlock pthread_mutex_trylock pthread_mutex_destroy");
-        Add(1, 0, "pthread_getspecific pthread_cond_signal pthread_cond_broadcast pthread_cond_destroy pthread_key_delete pthread_detach");
-        Add(1, 0, "pthread_rwlock_rdlock pthread_rwlock_wrlock pthread_rwlock_unlock sem_post sem_wait usleep time exit getenv");
-        Add(2, 0, "strcmp strcpy strchr strrchr strstr calloc realloc memalign pthread_setspecific pthread_equal pthread_cond_wait pthread_mutex_init pthread_cond_init");
-        Add(2, 0, "pthread_key_create pthread_once pthread_join pthread_kill clock_gettime gettimeofday nanosleep");
-        Add(3, 0, "memcpy memmove memset memcmp memchr strncmp strncpy strlcpy wmemcpy wmemmove wmemset wmemcmp __cxa_throw __cxa_atexit pthread_cond_timedwait posix_memalign");
-        Add(4, 0, "qsort");
-        Add(5, 0, "bsearch");
-        Add(0, 1, "acos acosf asin atan atanf cos cosf exp exp2f expf log log10 log10f log2 logb logf sin sinf tan tanf");
-        Add(0, 2, "atan2 atan2f fmod fmodf pow powf hypot");
-        Add(1, 1, "ldexpf scalbn modf");
-        Add(2, 1, "sincos sincosf");
-        return table;
-    }
 }

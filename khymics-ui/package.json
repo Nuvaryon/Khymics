@@ -1,7 +1,7 @@
 {
   "name": "khymics",
   "productName": "Khymics",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Khymics — Android ARM64 IL2CPP Decompiler Workbench (macOS & Windows)",
   "author": "Khymics",
   "main": "electron/main.cjs",

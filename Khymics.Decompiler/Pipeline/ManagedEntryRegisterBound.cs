@@ -29,10 +29,28 @@ internal sealed class ManagedEntryRegisterBound(
     IAbiLayoutClassifier abi,
     IInstanceFieldLookup fields,
     HelperAddressBindingTable? helperBindings = null,
-    ElfImage? image = null,
+    IBinaryImage? image = null,
     IDelegateSignatureLookup? delegateSignatures = null,
-    long? delegateInvokeImplOffset = null)
+    long? delegateInvokeImplOffset = null,
+    TargetAbiSpec? targetAbi = null,
+    IAbiClassifier? abiClassifier = null,
+    IVirtualDispatchResolver? virtualDispatch = null)
 {
+    private readonly TargetAbiSpec _abiSpec = targetAbi
+        ?? abi.AbiClassifier?.AbiSpec
+        ?? abi.AbiDescriptor.Abi.ToSpec();
+
+    private readonly TargetAbiDescriptor _abiDescriptor = targetAbi is not null
+        ? TargetAbiDescriptor.For(targetAbi.Abi)
+        : abi.AbiDescriptor;
+
+    private readonly IAbiClassifier _abiClassifier = abiClassifier
+        ?? abi.AbiClassifier
+        ?? MachineAnalysisBackendRegistry.TryCreate(
+            (targetAbi ?? abi.AbiDescriptor.Abi.ToSpec()).Abi.Architecture,
+            (targetAbi ?? abi.AbiDescriptor.Abi.ToSpec()).Abi)?.GetAbiClassifier((targetAbi ?? abi.AbiDescriptor.Abi.ToSpec()).Abi)
+        ?? Aapcs64Abi.Instance;
+
     private readonly Dictionary<ulong, ScriptMethodRecord[]> _records = records
         .Where(record => record.Address != 0)
         .GroupBy(record => record.Address)
@@ -53,9 +71,10 @@ internal sealed class ManagedEntryRegisterBound(
         _stackSizeCache.GetOrAdd(entry, ComputeIncomingStackSize);
 
     /// <summary>
-    /// 识别被调托管方法内的内联委托间接尾调用（<c>ldr xT, [xDel, #invoke_impl]; ...; br xT</c>）：
-    /// 沿唯一支配定值链将 <c>xDel</c> 回溯至入口形参寄存器的字段路径并查出委托类型 <c>D</c>，
-    /// 返回 <c>D.Invoke(target, args..., MethodInfo*)</c> 在 AAPCS64 下的精确寄存器掩码（如 <c>Action</c> 不读任何 <c>v0–v7</c>）。
+    /// 识别被调托管方法内的内联委托间接调用/尾调用（<c>ldr xT, [xDel, #invoke_impl]; br/blr xT</c>）
+    /// 与直接 vtable 虚调用/尾调用（<c>ldr xK, [xObj, #0]; ldr/ldp xT, [xK, #(vtable + slot*16)]; blr/br xT</c>）：
+    /// 沿唯一支配定值链将目标指针回溯至入口形参寄存器的字段路径并查出目标方法签名，
+    /// 返回目标在 AAPCS64 下的精确寄存器掩码（如无浮点参的虚属性/委托不读任何 <c>v0–v7</c>）。
     /// 无法 100% 证明支配/类型唯一时返回 <see langword="null"/>。
     /// </summary>
     public (uint General, uint Vector)? TryDelegateIndirectBound(ulong entry, ulong branchAddress) =>
@@ -89,7 +108,7 @@ internal sealed class ManagedEntryRegisterBound(
                     && parameter.Location.StackOffset is { } stackOffset)
                 {
                     var slotBytes = parameter.Location.Kind == Aapcs64LocationKind.IndirectStack
-                        ? 8
+                        ? _abiSpec.PointerSize
                         : parameter.Location.Size;
                     var end = checked(stackOffset + slotBytes);
                     if (end > maxBytes)
@@ -105,16 +124,18 @@ internal sealed class ManagedEntryRegisterBound(
 
     private (uint General, uint Vector)? ComputeDelegateIndirectBound(ulong entry, ulong branchAddress)
     {
-        if (image is null
-            || delegateSignatures is null
-            || delegateInvokeImplOffset is not { } invokeImplOffset
+        var canDelegate = delegateSignatures is not null && delegateInvokeImplOffset is not null;
+        var canVirtual = virtualDispatch?.DispatchLayout is { Vtable: > 0 };
+        if (_abiSpec.Abi.Architecture != TargetArchitecture.Arm64
+            || image is null
+            || (!canDelegate && !canVirtual)
             || branchAddress <= entry
-            || branchAddress - entry > 256
+            || branchAddress - entry > 512
             || (branchAddress - entry) % 4 != 0
             || !_records.TryGetValue(entry, out var candidates)
             || candidates.Length == 0
             || !image.TryReadUInt32(branchAddress, out var brWord)
-            || (brWord & 0xFFFFFC1F) != 0xD61F0000)
+            || ((brWord & 0xFFFFFC1F) != 0xD61F0000 && (brWord & 0xFFFFFC1F) != 0xD63F0000))
         {
             return null;
         }
@@ -206,12 +227,13 @@ internal sealed class ManagedEntryRegisterBound(
             return false;
         }
 
-        // 从 br xTarget 沿着严格支配的 64 位寄存器加载链（ldr x_k, [x_prev, #off] / mov）回溯至入口形参寄存器。
+        // 从 br/blr xTarget 沿着严格支配的 64 位寄存器加载链（ldr / ldp / add #imm / mov）回溯至入口形参寄存器。
         var offsetsReversed = new List<long>();
         var curReg = targetReg;
         var useIndex = insnCount;
         var entryParamReg = -1;
-        for (var hop = 0; hop < 8; hop++)
+        var pendingAddOffset = 0L;
+        for (var hop = 0; hop < 10; hop++)
         {
             var defIndex = -1;
             var regBit = 1u << curReg;
@@ -226,7 +248,7 @@ internal sealed class ManagedEntryRegisterBound(
 
             if (defIndex < 0)
             {
-                if (curReg > 7 || !DominatesAndUntouched(-1, useIndex, curReg))
+                if (curReg > 7 || pendingAddOffset != 0 || !DominatesAndUntouched(-1, useIndex, curReg))
                 {
                     return null;
                 }
@@ -250,8 +272,49 @@ internal sealed class ManagedEntryRegisterBound(
                     return null;
                 }
 
-                var off = (long)((defWord >> 10) & 0xFFF) * 8L;
+                var off = (long)((defWord >> 10) & 0xFFF) * 8L + pendingAddOffset;
+                pendingAddOffset = 0;
                 offsetsReversed.Add(off);
+                curReg = rn;
+                useIndex = defIndex;
+                continue;
+            }
+
+            // LDP Xt1, Xt2, [Xn, #simm7*8]（有符号偏移，非写回；常用于一次读取 VirtualInvokeData {methodPtr, method}）
+            if ((defWord & 0xFFC00000) == 0xA9400000)
+            {
+                var rt1 = (int)(defWord & 0x1F);
+                var rt2 = (int)((defWord >> 10) & 0x1F);
+                var rn = (int)((defWord >> 5) & 0x1F);
+                if (rn < 31 && (rt1 == curReg || rt2 == curReg))
+                {
+                    var imm7 = (int)((defWord >> 15) & 0x7F);
+                    if (imm7 >= 64)
+                    {
+                        imm7 -= 128;
+                    }
+
+                    var off = imm7 * 8L + (rt2 == curReg ? 8L : 0L) + pendingAddOffset;
+                    pendingAddOffset = 0;
+                    offsetsReversed.Add(off);
+                    curReg = rn;
+                    useIndex = defIndex;
+                    continue;
+                }
+            }
+
+            // ADD Xd, Xn, #uimm12{, lsl #12}（大 vtable 槽号先加偏移再 ldr）
+            if ((defWord & 0xFF800000) == 0x91000000 && (int)(defWord & 0x1F) == curReg)
+            {
+                var rn = (int)((defWord >> 5) & 0x1F);
+                if (rn >= 31)
+                {
+                    return null;
+                }
+
+                var imm12 = (long)((defWord >> 10) & 0xFFF);
+                var shift = ((defWord >> 22) & 1) != 0 ? 12 : 0;
+                pendingAddOffset += imm12 << shift;
                 curReg = rn;
                 useIndex = defIndex;
                 continue;
@@ -274,13 +337,36 @@ internal sealed class ManagedEntryRegisterBound(
             return null;
         }
 
-        if (entryParamReg < 0 || offsetsReversed.Count == 0 || offsetsReversed[0] != invokeImplOffset)
+        if (entryParamReg < 0 || offsetsReversed.Count == 0)
+        {
+            return null;
+        }
+
+        var isDelegateChain = canDelegate
+            && delegateInvokeImplOffset is { } invokeImplOffset
+            && offsetsReversed[0] == invokeImplOffset;
+        var vtableSlot = -1;
+        if (!isDelegateChain
+            && virtualDispatch?.DispatchLayout is { Vtable: > 0 } dispatchLayout
+            && offsetsReversed.Count >= 2
+            && offsetsReversed[1] == 0)
+        {
+            var entryStride = _abiSpec.PointerSize * 2L;
+            var delta = offsetsReversed[0] - dispatchLayout.Vtable;
+            if (delta >= 0 && entryStride > 0 && delta % entryStride == 0)
+            {
+                vtableSlot = (int)(delta / entryStride);
+            }
+        }
+
+        if (!isDelegateChain && vtableSlot < 0)
         {
             return null;
         }
 
         uint totalGeneral = 0;
         uint totalVector = 0;
+        var fieldStopIndex = isDelegateChain ? 1 : 2;
         foreach (var record in candidates)
         {
             if (IsFullyShared(record)
@@ -328,7 +414,7 @@ internal sealed class ManagedEntryRegisterBound(
             }
 
             var context = record.Method.DeclaringType;
-            for (var i = offsetsReversed.Count - 1; i >= 1; i--)
+            for (var i = offsetsReversed.Count - 1; i >= fieldStopIndex; i--)
             {
                 if (fields.FindInstanceField(currentType, offsetsReversed[i], context) is not { Type: TypeConstraint.ManagedReference { Type: { } nextType } })
                 {
@@ -338,20 +424,53 @@ internal sealed class ManagedEntryRegisterBound(
                 currentType = nextType;
             }
 
-            if (delegateSignatures.InvokeArity(currentType) is not { } arity)
+            ImmutableArray<TypeConstraint> invokeParamList;
+            TypeConstraint invokeReturn;
+            if (isDelegateChain)
             {
-                return null;
+                if (delegateSignatures!.InvokeArity(currentType) is not { } arity)
+                {
+                    return null;
+                }
+
+                var invokeParams = delegateSignatures.InvokeParameterTypes(currentType);
+                if (arity > 0 && (invokeParams.IsDefault || invokeParams.Length != arity))
+                {
+                    return null;
+                }
+
+                invokeParamList = arity == 0 ? ImmutableArray<TypeConstraint>.Empty : invokeParams;
+                invokeReturn = delegateSignatures.InvokeReturnType(currentType)
+                    ?? new TypeConstraint.ManagedValue(new TypeKey("mscorlib.dll", "System", "Void"), Evidence.EvidenceSet.Empty);
+            }
+            else
+            {
+                if (virtualDispatch!.ResolveVirtualMethodOnOwnChain(currentType, vtableSlot) is not { } virtualInfo
+                    || virtualInfo.IsStatic == true
+                    || virtualInfo.Method.GenericArity > 0
+                    || (virtualInfo.ParameterCount > 0
+                        && (virtualInfo.ParameterTypes.IsDefault || virtualInfo.ParameterTypes.Length != virtualInfo.ParameterCount)))
+                {
+                    return null;
+                }
+
+                invokeParamList = virtualInfo.ParameterCount == 0
+                    ? ImmutableArray<TypeConstraint>.Empty
+                    : virtualInfo.ParameterTypes;
+                if (virtualInfo.ReturnsVoid)
+                {
+                    invokeReturn = new TypeConstraint.ManagedValue(new TypeKey("mscorlib.dll", "System", "Void"), Evidence.EvidenceSet.Empty);
+                }
+                else if (virtualInfo.ReturnType is { } ret)
+                {
+                    invokeReturn = ret;
+                }
+                else
+                {
+                    return null;
+                }
             }
 
-            var invokeParams = delegateSignatures.InvokeParameterTypes(currentType);
-            if (arity > 0 && (invokeParams.IsDefault || invokeParams.Length != arity))
-            {
-                return null;
-            }
-
-            var invokeParamList = arity == 0 ? ImmutableArray<TypeConstraint>.Empty : invokeParams;
-            var invokeReturn = delegateSignatures.InvokeReturnType(currentType)
-                ?? new TypeConstraint.ManagedValue(new TypeKey("mscorlib.dll", "System", "Void"), Evidence.EvidenceSet.Empty);
             if (!IsClassifiableType(invokeReturn, allowVoid: true)
                 || invokeParamList.Any(p => !IsClassifiableType(p, allowVoid: false)))
             {
@@ -364,7 +483,7 @@ internal sealed class ManagedEntryRegisterBound(
                 return null;
             }
 
-            var layout = Aapcs64Abi.Instance.Classify(new Aapcs64MethodSignature(
+            var layout = _abiClassifier.Classify(new Aapcs64MethodSignature(
                 returnAbi,
                 invokeParamList.Select((p, idx) => new Aapcs64Parameter($"p{idx}", abi.ClassifyParameter(p))),
                 hasThis: true,
@@ -404,7 +523,7 @@ internal sealed class ManagedEntryRegisterBound(
             return null;
         }
 
-        return Aapcs64Abi.Instance.Classify(new Aapcs64MethodSignature(
+        return _abiClassifier.Classify(new Aapcs64MethodSignature(
             returnAbi,
             signature.Parameters.Select(parameter => new Aapcs64Parameter(parameter.Name, abi.ClassifyParameter(parameter.Type))),
             hasThis: !signature.IsStatic,
@@ -466,9 +585,9 @@ internal sealed class ManagedEntryRegisterBound(
     /// <c>il2cpp_object_new</c> / <c>raise_NullReferenceException</c> 等高频 helper 内部的 libc/C++ 调用
     /// 向上游污染所有托管方法的入口寄存器集合。
     /// </summary>
-    private static (uint General, uint Vector)? HelperBound(HelperIdentity helper)
+    private (uint General, uint Vector)? HelperBound(HelperIdentity helper)
     {
-        // 虚调用 / 接口 / 委托分派会转发任意托管实参（含 v0–v7），保持完全保守。
+        // 虚调用 / 接口 / 委托分派会转发任意托管实参（含浮点传参寄存器），保持完全保守。
         if (helper.Operation is RuntimeOperation.Virtual or RuntimeOperation.Interface or RuntimeOperation.Delegate)
         {
             return null;
@@ -476,7 +595,14 @@ internal sealed class ManagedEntryRegisterBound(
 
         if (helper.Operation == RuntimeOperation.FloatAggregateMultiply)
         {
-            return (0x103u, 0u); // x0, x1, x8 (sret)
+            if (_abiSpec.Abi.Architecture == TargetArchitecture.Arm64)
+            {
+                return (0x103u, 0u); // x0, x1, x8 (sret)
+            }
+
+            return _abiSpec.IntArgumentRegisters.Count >= 3
+                ? (0x7u, 0u)
+                : null;
         }
 
         var gprCount = helper.Operation switch
@@ -487,11 +613,12 @@ internal sealed class ManagedEntryRegisterBound(
                 or RuntimeOperation.Terminate or RuntimeOperation.UnwindResume or RuntimeOperation.NullCheck => 1,
             RuntimeOperation.Box or RuntimeOperation.IsInst or RuntimeOperation.CastClass
                 or RuntimeOperation.IsAssignableFrom or RuntimeOperation.ArrayStoreCheck
-                or RuntimeOperation.Exchange or RuntimeOperation.Rgctx or RuntimeOperation.InitializeArray => 2,
+                or RuntimeOperation.Exchange or RuntimeOperation.Rgctx or RuntimeOperation.InitializeArray
+                or RuntimeOperation.DelegateEndInvoke => 2,
             RuntimeOperation.ArrayNew or RuntimeOperation.CompareExchange or RuntimeOperation.WriteBarrier
                 or RuntimeOperation.StaticConstrainedCallData or RuntimeOperation.IsInstRuntime => 3,
             RuntimeOperation.Throw => helper.ArgumentMap.IsDefaultOrEmpty && helper.ArgumentCount is null or 0 ? 1 : 2,
-            RuntimeOperation.ExceptionNew => 4,
+            RuntimeOperation.ExceptionNew or RuntimeOperation.DelegateBeginInvoke => 4,
             RuntimeOperation.ConstrainedCallData or RuntimeOperation.BoxUnbox
                 or RuntimeOperation.DelegateInvoke => 5,
             RuntimeOperation.ConstrainedCall => 6,
@@ -520,7 +647,8 @@ internal sealed class ManagedEntryRegisterBound(
             }
         }
 
-        var clamped = Math.Clamp(gprCount, 0, 8);
+        var maxGpr = Math.Min(31, _abiSpec.IntArgumentRegisters.Count);
+        var clamped = Math.Clamp(gprCount, 0, maxGpr);
         return (clamped == 0 ? 0u : (1u << clamped) - 1u, 0u);
     }
 
@@ -561,23 +689,48 @@ internal sealed class ManagedEntryRegisterBound(
         }
     }
 
-    private static void AccumulateRegisters(
+    private void AccumulateRegisters(
         IEnumerable<string> registers,
         ref uint generalMask,
         ref uint vectorMask)
     {
         foreach (var register in registers)
         {
-            if (register.Length == 2 && register[1] is >= '0' and <= '8')
+            var canonical = _abiDescriptor.CanonicalArgumentRegister(register) ?? register;
+            var matched = false;
+            for (var index = 0; index < _abiSpec.IntArgumentRegisters.Count && index < 31; index++)
             {
-                var index = register[1] - '0';
-                if (register[0] == 'x')
+                if (string.Equals(_abiSpec.IntArgumentRegisters[index], canonical, StringComparison.OrdinalIgnoreCase))
                 {
                     generalMask |= 1u << index;
+                    matched = true;
+                    break;
                 }
-                else if (register[0] == 'v' && index < 8)
+            }
+
+            if (matched)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(_abiSpec.IndirectReturnRegister)
+                && string.Equals(_abiSpec.IndirectReturnRegister, canonical, StringComparison.OrdinalIgnoreCase))
+            {
+                var indirectBit = _abiSpec.IntArgumentRegisters.Count;
+                if (indirectBit is >= 0 and < 31)
+                {
+                    generalMask |= 1u << indirectBit;
+                }
+
+                continue;
+            }
+
+            for (var index = 0; index < _abiSpec.FloatArgumentRegisters.Count && index < 31; index++)
+            {
+                if (string.Equals(_abiSpec.FloatArgumentRegisters[index], canonical, StringComparison.OrdinalIgnoreCase))
                 {
                     vectorMask |= 1u << index;
+                    break;
                 }
             }
         }

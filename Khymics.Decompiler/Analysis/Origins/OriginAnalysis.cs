@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using System.Globalization;
 using Khymics.Decompiler.Ir;
+using Khymics.Decompiler.Model;
 
 namespace Khymics.Decompiler.Analysis.Origins;
 
@@ -55,6 +56,8 @@ public sealed class OriginFacts
     private OriginFacts(SsaMethod method)
     {
         Method = method;
+        Abi = TargetAbiDescriptor.For(method.Abi);
+        AbiSpec = TargetAbiSpec.From(method.Abi);
         foreach (var block in method.Blocks.Values.OrderBy(block => block.Id.Id))
         {
             foreach (var operation in block.Operations)
@@ -119,6 +122,10 @@ public sealed class OriginFacts
 
     public SsaMethod Method { get; }
 
+    public TargetAbiDescriptor Abi { get; }
+
+    public TargetAbiSpec AbiSpec { get; }
+
     private static int s_tokens;
 
     /// <summary>这份事实的记号（进程内唯一）：语义局部的 SSA 身份里带着它，嵌套分析的方法各有各的，不会互认。</summary>
@@ -154,8 +161,8 @@ public sealed class OriginFacts
 
     /// <summary>
     /// 各路来源相同的汇合就是那个来源：<c>φ(sp − 96, sp − 96)</c> 仍是 <c>sp − 96</c>（恢复过的 sp、两条路各算一遍的同一个地址），
-    /// 回边上原样带回自己的那一路不算。每认出一个，依赖它的线性形重算；到没有新的为止。
-    /// 互相引用的一组 φ（要一起假设才证得出）还不认，照旧各自成根。
+    /// 回边上原样带回自己的那一路不算。采用 Tarjan SCC + 乐观试探验证：不仅识别任意深度的非环 φ 链，
+    /// 还能识别互相引用的不变式 φ 环（如双循环各自带回同基址），同时严格拒绝归纳变量 φ（如 <c>φ(sp, sp + 16)</c>）。
     /// </summary>
     private void AgreePhis()
     {
@@ -164,56 +171,220 @@ public sealed class OriginFacts
             .Select(pair => (Value: pair.Key, pair.Value.Operation))
             .OrderBy(pair => pair.Value.Id)
             .ToList();
-        for (var round = 0; round < 8 && phis.Count > 0; round++)
+        if (phis.Count == 0)
         {
-            var agreed = new List<(SsaValueId Value, LinearForm Form)>();
-            foreach (var (value, operation) in phis)
-            {
-                if (_agreedPhis.ContainsKey(value))
-                {
-                    continue;
-                }
+            return;
+        }
 
-                var self = FormOf(value);
-                LinearForm? common = null;
-                var same = true;
-                foreach (var input in operation.PhiInputs)
-                {
-                    var form = FormOf(input.Value);
-                    if (form.Equals(self))
-                    {
-                        continue;
-                    }
-
-                    if (common is null)
-                    {
-                        common = form;
-                    }
-                    else if (!common.Equals(form))
-                    {
-                        same = false;
-                        break;
-                    }
-                }
-
-                if (same && common is not null && common.Width == self.Width)
-                {
-                    agreed.Add((value, common));
-                }
-            }
-
-            if (agreed.Count == 0)
+        var phiOps = phis.ToDictionary(pair => pair.Value, pair => pair.Operation);
+        bool anyAgreed;
+        do
+        {
+            anyAgreed = false;
+            var unresolved = phis.Where(pair => !_agreedPhis.ContainsKey(pair.Value)).Select(pair => pair.Value).ToList();
+            if (unresolved.Count == 0)
             {
                 break;
             }
 
-            foreach (var (value, form) in agreed)
+            var unresolvedSet = unresolved.ToHashSet();
+            var deps = new Dictionary<SsaValueId, List<SsaValueId>>(unresolved.Count);
+            foreach (var p in unresolved)
             {
-                _agreedPhis[value] = form;
+                var list = new List<SsaValueId>();
+                foreach (var input in phiOps[p].PhiInputs)
+                {
+                    var form = FormOf(input.Value);
+                    foreach (var root in form.Terms.Keys)
+                    {
+                        if (root.Kind == OriginRootKind.Phi && unresolvedSet.Contains(root.Value) && !list.Contains(root.Value))
+                        {
+                            list.Add(root.Value);
+                        }
+                    }
+                }
+
+                deps[p] = list;
             }
 
-            _forms.Clear();
+            var sccs = ComputePhiSccs(unresolved, deps);
+            foreach (var scc in sccs)
+            {
+                var sccSet = scc.ToHashSet();
+                LinearForm? candidate = null;
+                var conflict = false;
+                foreach (var p in scc)
+                {
+                    foreach (var input in phiOps[p].PhiInputs)
+                    {
+                        var form = FormOf(input.Value);
+                        var referencesScc = false;
+                        foreach (var root in form.Terms.Keys)
+                        {
+                            if (root.Kind == OriginRootKind.Phi && sccSet.Contains(root.Value))
+                            {
+                                referencesScc = true;
+                                break;
+                            }
+                        }
+
+                        if (referencesScc)
+                        {
+                            continue;
+                        }
+
+                        if (candidate is null)
+                        {
+                            candidate = form;
+                        }
+                        else if (!candidate.Equals(form))
+                        {
+                            conflict = true;
+                            break;
+                        }
+                    }
+
+                    if (conflict)
+                    {
+                        break;
+                    }
+                }
+
+                if (conflict || candidate is null)
+                {
+                    continue;
+                }
+
+                var widthMatches = true;
+                foreach (var p in scc)
+                {
+                    if (FormOf(p).Width != candidate.Width)
+                    {
+                        widthMatches = false;
+                        break;
+                    }
+                }
+
+                if (!widthMatches)
+                {
+                    continue;
+                }
+
+                // 乐观试探并整组验证：若 SCC 内某步对 φ 做了加法/偏移，则输入 FormOf 必然与 candidate 不等而拒绝。
+                foreach (var p in scc)
+                {
+                    _agreedPhis[p] = candidate;
+                }
+
+                _forms.Clear();
+
+                var verified = true;
+                foreach (var p in scc)
+                {
+                    foreach (var input in phiOps[p].PhiInputs)
+                    {
+                        if (!FormOf(input.Value).Equals(candidate))
+                        {
+                            verified = false;
+                            break;
+                        }
+                    }
+
+                    if (!verified)
+                    {
+                        break;
+                    }
+                }
+
+                if (verified)
+                {
+                    anyAgreed = true;
+                }
+                else
+                {
+                    foreach (var p in scc)
+                    {
+                        _agreedPhis.Remove(p);
+                    }
+
+                    _forms.Clear();
+                }
+            }
         }
+        while (anyAgreed);
+    }
+
+    private static List<List<SsaValueId>> ComputePhiSccs(List<SsaValueId> nodes, Dictionary<SsaValueId, List<SsaValueId>> deps)
+    {
+        var result = new List<List<SsaValueId>>();
+        var indexMap = new Dictionary<SsaValueId, int>(nodes.Count);
+        var lowLink = new Dictionary<SsaValueId, int>(nodes.Count);
+        var onStack = new HashSet<SsaValueId>(nodes.Count);
+        var tarjanStack = new Stack<SsaValueId>();
+        var callStack = new Stack<(SsaValueId Node, int EdgeIndex)>();
+        var nextIndex = 0;
+
+        foreach (var start in nodes)
+        {
+            if (indexMap.ContainsKey(start))
+            {
+                continue;
+            }
+
+            indexMap[start] = lowLink[start] = nextIndex++;
+            tarjanStack.Push(start);
+            onStack.Add(start);
+            callStack.Push((start, 0));
+
+            while (callStack.Count > 0)
+            {
+                var (v, edgeIdx) = callStack.Pop();
+                var edges = deps[v];
+                if (edgeIdx < edges.Count)
+                {
+                    callStack.Push((v, edgeIdx + 1));
+                    var w = edges[edgeIdx];
+                    if (!indexMap.TryGetValue(w, out var wIdx))
+                    {
+                        indexMap[w] = lowLink[w] = nextIndex++;
+                        tarjanStack.Push(w);
+                        onStack.Add(w);
+                        callStack.Push((w, 0));
+                    }
+                    else if (onStack.Contains(w))
+                    {
+                        lowLink[v] = Math.Min(lowLink[v], wIdx);
+                    }
+
+                    continue;
+                }
+
+                if (lowLink[v] == indexMap[v])
+                {
+                    var scc = new List<SsaValueId>();
+                    while (true)
+                    {
+                        var member = tarjanStack.Pop();
+                        onStack.Remove(member);
+                        scc.Add(member);
+                        if (member == v)
+                        {
+                            break;
+                        }
+                    }
+
+                    result.Add(scc);
+                }
+
+                if (callStack.Count > 0)
+                {
+                    var parent = callStack.Peek().Node;
+                    lowLink[parent] = Math.Min(lowLink[parent], lowLink[v]);
+                }
+            }
+        }
+
+        return result;
     }
 
     /// <summary>定义这颗值的运算和它是第几个输出；入口值、被破坏的值没有。</summary>
@@ -234,21 +405,27 @@ public sealed class OriginFacts
 
         if (_definitions.TryGetValue(value, out var definition))
         {
-            return definition.Operation.Opcode is MachineOpcode.Call ? (definition.Operation, described.Variable) : null;
+            return definition.Operation.Opcode is MachineOpcode.Call or MachineOpcode.TailCall ? (definition.Operation, described.Variable) : null;
         }
 
-        return _kills.TryGetValue(value, out var killer) && killer.Opcode is MachineOpcode.Call ? (killer, described.Variable) : null;
+        return _kills.TryGetValue(value, out var killer) && killer.Opcode is MachineOpcode.Call or MachineOpcode.TailCall ? (killer, described.Variable) : null;
     }
 
-    private Dictionary<(string Variable, int Version), SsaValueId>? _named;
+    private Dictionary<(string Variable, int Version), ImmutableArray<SsaValueId>>? _named;
 
-    /// <summary>按「寄存器名 + 版本」找 SSA 值（语义层的占位值只带着这个名字）。</summary>
+    /// <summary>按「寄存器名 + 版本」找 SSA 值（存在命名碰撞时安全返回 null，避免误命中）。</summary>
     public SsaValueId? ValueNamed(string variable, int version) =>
+        ValuesNamed(variable, version) is [var single] ? single : null;
+
+    /// <summary>按「寄存器名 + 版本」找全部同名同版本的 SSA 值。</summary>
+    public IReadOnlyList<SsaValueId> ValuesNamed(string variable, int version) =>
         (_named ??= Method.Values.Values
             .Where(value => !string.IsNullOrEmpty(value.Variable))
             .GroupBy(value => (value.Variable, value.Version))
-            .ToDictionary(group => group.Key, group => group.First().Id))
-        .TryGetValue((variable, version), out var id) ? id : null;
+            .ToDictionary(group => group.Key, group => group.Select(v => v.Id).ToImmutableArray()))
+        .TryGetValue((variable, version), out var ids)
+            ? ids
+            : ImmutableArray<SsaValueId>.Empty;
 
     private ILookup<ulong, SsaOperation>? _callsByAddress;
 
@@ -256,7 +433,7 @@ public sealed class OriginFacts
     public SsaOperation? CallAt(ulong instruction)
     {
         var calls = (_callsByAddress ??= _blocks.Keys
-            .Where(operation => operation.Opcode is MachineOpcode.Call && CallAddress(operation) is not null)
+            .Where(operation => operation.Opcode is MachineOpcode.Call or MachineOpcode.TailCall && CallAddress(operation) is not null)
             .ToLookup(operation => CallAddress(operation)!.Value))[instruction].Take(2).ToList();
         return calls.Count == 1 ? calls[0] : null;
     }
@@ -369,9 +546,9 @@ public sealed class OriginFacts
 
     public AddressClass Classify(LinearForm address)
     {
-        if (address.Width != 64)
+        if (address.Width != Abi.PointerBits)
         {
-            return new AddressClass(AddressKind.Unknown, default, address.Constant, "地址不是 64 位");
+            return new AddressClass(AddressKind.Unknown, default, address.Constant, $"地址不是 {Abi.PointerBits} 位");
         }
 
         if (address.IsConstant)
@@ -467,7 +644,7 @@ public sealed class OriginFacts
         return operation.Opcode switch
         {
             MachineOpcode.Copy or MachineOpcode.Truncate or MachineOpcode.ZeroExtend or MachineOpcode.SignExtend when operation.Inputs.Length == 1 => operation.Inputs,
-            MachineOpcode.Multiply when operation.Inputs.Length is 2 or 3 => operation.Inputs,
+            MachineOpcode.Multiply or MachineOpcode.MultiplySubtract when operation.Inputs.Length is 2 or 3 => operation.Inputs,
             MachineOpcode.Add or MachineOpcode.Subtract or MachineOpcode.ShiftLeft
                 or MachineOpcode.And or MachineOpcode.Or or MachineOpcode.Xor
                 or MachineOpcode.LogicalShiftRight or MachineOpcode.ArithmeticShiftRight
@@ -482,10 +659,10 @@ public sealed class OriginFacts
     {
         if (!Method.Values.TryGetValue(value, out var described))
         {
-            return LinearForm.Root(new OriginRoot(OriginRootKind.Undefined, value), 64);
+            return LinearForm.Root(new OriginRoot(OriginRootKind.Undefined, value), Abi.PointerBits);
         }
 
-        var width = described.Width is > 0 and <= 64 ? described.Width : 64;
+        var width = described.Width is > 0 and <= 64 ? described.Width : Abi.PointerBits;
         if (described.Constant is { } constant)
         {
             return LinearForm.Const(unchecked((long)constant), width);
@@ -493,13 +670,13 @@ public sealed class OriginFacts
 
         if (!_definitions.TryGetValue(value, out var definition))
         {
-            // 没有定义：被调用破坏的寄存器没有值；其余是入口时寄存器里的值（sp 的那一颗是入口 sp）。
+            // 没有定义：被调用破坏的寄存器没有值；其余是入口时寄存器里的值（sp/rsp 的那一颗是入口栈指针）。
             // 被调用破坏之后读到的寄存器是那次调用的结果寄存器（见 CallOf）；别的指令破坏的没有值。
             // 入口值只有种子版本（版本 0）那一颗；别的没有定义的版本（定义它的指令被删掉了、落地点上 unwinder 交来的）不是入口值，没有可说的来历。
             var kind = _kills.TryGetValue(value, out var killer)
-                ? killer.Opcode is MachineOpcode.Call ? OriginRootKind.Call : OriginRootKind.Undefined
+                ? killer.Opcode is MachineOpcode.Call or MachineOpcode.TailCall ? OriginRootKind.Call : OriginRootKind.Undefined
                 : described.Version != 0 ? OriginRootKind.Undefined
-                : described.Variable == "sp" ? OriginRootKind.EntryStack : OriginRootKind.Entry;
+                : Abi.IsStackPointerRegister(described.Variable) ? OriginRootKind.EntryStack : OriginRootKind.Entry;
             return LinearForm.Root(new OriginRoot(kind, value), width);
         }
 
@@ -518,18 +695,33 @@ public sealed class OriginFacts
             case MachineOpcode.SignExtend when operation.Inputs.Length == 1:
                 return ExtendedByOperation(operation, width, signed: true, Atom);
 
+            case MachineOpcode.MultiplySubtract when operation.Inputs.Length is 2 or 3 && !RegisterOperandModifier.Has(operation, Method.Abi):
             case MachineOpcode.Subtract when operation.Inputs.Length == 2
-                && operation.Attributes?.GetValueOrDefault("mnemonic") == "mneg"
-                && !RegisterOperandModifier.Has(operation):
+                && operation.Attributes?.GetValueOrDefault("mnemonic") is "mneg" or "smnegl" or "umnegl"
+                && !RegisterOperandModifier.Has(operation, Method.Abi):
             {
-                // mneg xd, xn, xm = -(xn * xm)，不是 xn - xm！
-                var left = Fit(operation.Inputs[0], width, OriginRootKind.ZeroExtended);
-                var right = Fit(operation.Inputs[1], width, OriginRootKind.ZeroExtended);
-                return left is { IsConstant: true } && right is not null
-                    ? right.Times(unchecked(-left.Constant))
+                var mnemonic = operation.Attributes?.GetValueOrDefault("mnemonic")?.ToLowerInvariant();
+                var isLong32 = width == 64 && mnemonic is "smsubl" or "umsubl" or "smnegl" or "umnegl";
+                var signed32 = mnemonic is "smsubl" or "smnegl";
+                var left = isLong32 ? Extend32(operation.Inputs[0], signed32) : Fit(operation.Inputs[0], width, OriginRootKind.ZeroExtended);
+                var right = isLong32 ? Extend32(operation.Inputs[1], signed32) : Fit(operation.Inputs[1], width, OriginRootKind.ZeroExtended);
+                var product = left is { IsConstant: true } && right is not null
+                    ? right.Times(left.Constant)
                     : right is { IsConstant: true } && left is not null
-                        ? left.Times(unchecked(-right.Constant))
-                        : Atom(OriginRootKind.Computed);
+                        ? left.Times(right.Constant)
+                        : null;
+                if (product is null)
+                {
+                    return Atom(OriginRootKind.Computed);
+                }
+
+                if (operation.Inputs.Length == 2)
+                {
+                    return product.Times(-1);
+                }
+
+                var minuend = Fit(operation.Inputs[2], width, OriginRootKind.ZeroExtended);
+                return minuend is null ? Atom(OriginRootKind.Computed) : minuend.Minus(product);
             }
 
             case MachineOpcode.Add or MachineOpcode.Subtract when operation.Inputs.Length == 2:
@@ -545,21 +737,23 @@ public sealed class OriginFacts
                 return operation.Opcode == MachineOpcode.Add ? left.Plus(right) : left.Minus(right);
             }
 
-            case MachineOpcode.Multiply when operation.Inputs.Length is 2 or 3 && !RegisterOperandModifier.Has(operation):
+            case MachineOpcode.Multiply when operation.Inputs.Length is 2 or 3 && !RegisterOperandModifier.Has(operation, Method.Abi):
             {
-                var mnemonic = operation.Attributes?.GetValueOrDefault("mnemonic");
+                var mnemonic = operation.Attributes?.GetValueOrDefault("mnemonic")?.ToLowerInvariant();
+                var sourceWidth = AttributeInt(operation, "source-width");
+                var signedAttr = string.Equals(operation.Attributes?.GetValueOrDefault("signedness"), "signed", StringComparison.OrdinalIgnoreCase);
                 LinearForm? left;
                 LinearForm? right;
                 LinearForm? addend = null;
                 if (operation.Inputs.Length == 2)
                 {
-                    if (mnemonic is "smull" or "umull" && width == 64)
+                    if ((mnemonic is "smull" or "umull" || (sourceWidth == 32 && mnemonic is null or "mul" or "imul")) && width == 64)
                     {
-                        var signed = mnemonic == "smull";
+                        var signed = mnemonic == "smull" || (mnemonic is not "umull" && signedAttr);
                         left = Extend32(operation.Inputs[0], signed);
                         right = Extend32(operation.Inputs[1], signed);
                     }
-                    else if (mnemonic is null or "mul")
+                    else if (mnemonic is null or "mul" or "imul")
                     {
                         left = Fit(operation.Inputs[0], width, OriginRootKind.ZeroExtended);
                         right = Fit(operation.Inputs[1], width, OriginRootKind.ZeroExtended);
@@ -571,8 +765,8 @@ public sealed class OriginFacts
                 }
                 else
                 {
-                    // ARM64 madd / smaddl / umaddl：Inputs = [n, m, a]，结果为 a + ext(n) * ext(m)（任一乘数为常数时即线性地址）。
-                    if (mnemonic == "madd")
+                    // ARM64 madd / smaddl / umaddl（或 Arm32 mla）：Inputs = [n, m, a]，结果为 a + ext(n) * ext(m)。
+                    if (mnemonic is null or "madd" or "mla")
                     {
                         left = Fit(operation.Inputs[0], width, OriginRootKind.ZeroExtended);
                         right = Fit(operation.Inputs[1], width, OriginRootKind.ZeroExtended);
@@ -608,26 +802,61 @@ public sealed class OriginFacts
                         : product;
             }
 
-            case MachineOpcode.ShiftLeft when operation.Inputs.Length == 2 && !RegisterOperandModifier.Has(operation):
+            case MachineOpcode.ShiftLeft when operation.Inputs.Length == 2 && !RegisterOperandModifier.Has(operation, Method.Abi):
             {
                 var shifted = Fit(operation.Inputs[0], width, OriginRootKind.ZeroExtended);
                 var amount = FormOf(operation.Inputs[1]);
-                return shifted is not null && amount.IsConstant && amount.Constant is >= 0 and < 64 && amount.Constant < width
-                    ? shifted.Times(1L << (int)amount.Constant)
-                    : Atom(OriginRootKind.Computed);
+                if (shifted is null || !amount.IsConstant)
+                {
+                    return Atom(OriginRootKind.Computed);
+                }
+
+                if (Abi.Architecture is TargetArchitecture.Arm64 or TargetArchitecture.X64 && width is 32 or 64)
+                {
+                    var shift = unchecked((int)(amount.Constant & (width - 1)));
+                    return shift == 0 ? shifted : shifted.Times(1L << shift);
+                }
+
+                var rawShift = unchecked((int)(amount.Constant & 0xFF));
+                return rawShift < width
+                    ? (rawShift == 0 ? shifted : shifted.Times(1L << rawShift))
+                    : LinearForm.Const(0, width);
             }
 
-            case MachineOpcode.And when operation.Inputs.Length == 2 && !RegisterOperandModifier.Has(operation):
+            case MachineOpcode.And when operation.Inputs.Length == 2 && !RegisterOperandModifier.Has(operation, Method.Abi):
             {
                 var left = FormOf(operation.Inputs[0]);
                 var right = FormOf(operation.Inputs[1]);
                 var invert = operation.Attributes?.GetValueOrDefault("invert-rhs") == "true";
-                return left.IsConstant && right.IsConstant
-                    ? LinearForm.Const(left.Constant & (invert ? ~right.Constant : right.Constant), width)
-                    : Atom(OriginRootKind.Computed);
+                if (left.IsConstant && right.IsConstant)
+                {
+                    return LinearForm.Const(left.Constant & (invert ? ~right.Constant : right.Constant), width);
+                }
+
+                if (width == Abi.PointerBits && (left.IsConstant ^ right.IsConstant))
+                {
+                    var constForm = right.IsConstant ? right : left;
+                    var nonConstForm = right.IsConstant ? left : right;
+                    if (!invert || right.IsConstant)
+                    {
+                        var effectiveMask = invert ? ~constForm.Constant : constForm.Constant;
+                        var clearBits = width == 64 ? ~effectiveMask : (~effectiveMask) & ((1L << width) - 1);
+                        if (clearBits > 0
+                            && (clearBits & (clearBits + 1)) == 0
+                            && clearBits < AbiSpec.StackAlignmentBytes
+                            && nonConstForm.Width == width
+                            && nonConstForm.TrySingleRoot(out var stackRoot, out var disp)
+                            && stackRoot.Kind == OriginRootKind.EntryStack)
+                        {
+                            return nonConstForm.Offset((disp & ~clearBits) - disp);
+                        }
+                    }
+                }
+
+                return Atom(OriginRootKind.Computed);
             }
 
-            case MachineOpcode.Xor when operation.Inputs.Length == 2 && !RegisterOperandModifier.Has(operation):
+            case MachineOpcode.Xor when operation.Inputs.Length == 2 && !RegisterOperandModifier.Has(operation, Method.Abi):
             {
                 var left = FormOf(operation.Inputs[0]);
                 var right = FormOf(operation.Inputs[1]);
@@ -637,25 +866,64 @@ public sealed class OriginFacts
                     : Atom(OriginRootKind.Computed);
             }
 
-            case MachineOpcode.LogicalShiftRight when operation.Inputs.Length == 2 && !RegisterOperandModifier.Has(operation):
+            case MachineOpcode.LogicalShiftRight when operation.Inputs.Length == 2 && !RegisterOperandModifier.Has(operation, Method.Abi):
             {
                 var left = FormOf(operation.Inputs[0]);
                 var amount = FormOf(operation.Inputs[1]);
-                return left.IsConstant && amount.IsConstant && amount.Constant is >= 0 and < 64 && amount.Constant < width
-                    ? LinearForm.Const(width == 32 ? (long)((uint)left.Constant >> (int)amount.Constant) : unchecked((long)((ulong)left.Constant >> (int)amount.Constant)), width)
-                    : Atom(OriginRootKind.Computed);
+                if (!left.IsConstant || !amount.IsConstant)
+                {
+                    return Atom(OriginRootKind.Computed);
+                }
+
+                int shift;
+                if (Abi.Architecture is TargetArchitecture.Arm64 or TargetArchitecture.X64 && width is 32 or 64)
+                {
+                    shift = unchecked((int)(amount.Constant & (width - 1)));
+                }
+                else
+                {
+                    var rawShift = unchecked((int)(amount.Constant & 0xFF));
+                    if (rawShift >= width)
+                    {
+                        return LinearForm.Const(0, width);
+                    }
+
+                    shift = rawShift;
+                }
+
+                return LinearForm.Const(width == 32 ? (long)((uint)left.Constant >> shift) : unchecked((long)((ulong)left.Constant >> shift)), width);
             }
 
-            case MachineOpcode.ArithmeticShiftRight when operation.Inputs.Length == 2 && !RegisterOperandModifier.Has(operation):
+            case MachineOpcode.ArithmeticShiftRight when operation.Inputs.Length == 2 && !RegisterOperandModifier.Has(operation, Method.Abi):
             {
                 var left = FormOf(operation.Inputs[0]);
                 var amount = FormOf(operation.Inputs[1]);
-                return left.IsConstant && amount.IsConstant && amount.Constant is >= 0 and < 64 && amount.Constant < width
-                    ? LinearForm.Const(width == 32 ? (long)((int)left.Constant >> (int)amount.Constant) : left.Constant >> (int)amount.Constant, width)
-                    : Atom(OriginRootKind.Computed);
+                if (!left.IsConstant || !amount.IsConstant)
+                {
+                    return Atom(OriginRootKind.Computed);
+                }
+
+                int shift;
+                if (Abi.Architecture is TargetArchitecture.Arm64 or TargetArchitecture.X64 && width is 32 or 64)
+                {
+                    shift = unchecked((int)(amount.Constant & (width - 1)));
+                }
+                else
+                {
+                    var rawShift = unchecked((int)(amount.Constant & 0xFF));
+                    if (rawShift >= width)
+                    {
+                        var sign = width == 32 ? ((int)left.Constant < 0 ? -1L : 0L) : (left.Constant < 0 ? -1L : 0L);
+                        return LinearForm.Const(sign, width);
+                    }
+
+                    shift = rawShift;
+                }
+
+                return LinearForm.Const(width == 32 ? (long)((int)left.Constant >> shift) : left.Constant >> shift, width);
             }
 
-            case MachineOpcode.Or when operation.Inputs.Length == 2 && !RegisterOperandModifier.Has(operation):
+            case MachineOpcode.Or when operation.Inputs.Length == 2 && !RegisterOperandModifier.Has(operation, Method.Abi):
             {
                 var left = FormOf(operation.Inputs[0]);
                 var right = FormOf(operation.Inputs[1]);
@@ -666,18 +934,19 @@ public sealed class OriginFacts
                 }
 
                 // `orn`（invert-rhs == "true"）不是普通按位或，绝不能走对齐栈地址 `orr` 规则。
-                if (invert || width != 64)
+                if (invert || width != Abi.PointerBits)
                 {
                     return Atom(OriginRootKind.Computed);
                 }
 
-                // 对齐的栈地址按位或一个小常数就是加：AAPCS64 规定 sp 在任何公共接口上 16 字节对齐（入口 sp 的低 4 位是 0），
-                // `入口 sp + c` 的低 4 位就是 c 的低 4 位，与常数没有重叠的位时「或」就是「加」
-                //（`orr x1, x8, #1`：结构体第二个字节的地址——首字节留在寄存器里、其余 79 字节整段搬走）。别的按位或不是线性的。
+                // 对齐的栈地址按位或一个小常数就是加：入口 sp 按 StackAlignmentBytes 对齐，
+                // 与小常数没有重叠的位时「或」就是「加」。
                 var aligned = right.IsConstant ? left : left.IsConstant ? right : null;
                 var bits = right.IsConstant ? right.Constant : left.Constant;
-                return aligned is { Width: 64 }
-                    && bits is > 0 and < 16
+                return aligned is not null
+                    && aligned.Width == Abi.PointerBits
+                    && bits > 0
+                    && bits < AbiSpec.StackAlignmentBytes
                     && aligned.TrySingleRoot(out var stack, out var displacement)
                     && stack.Kind == OriginRootKind.EntryStack
                     && (displacement & bits) == 0
@@ -747,16 +1016,22 @@ public sealed class OriginFacts
         return narrowed;
     }
 
-    private LinearForm Extend32(SsaValueId operand, bool signed)
+    private LinearForm Extend32(SsaValueId operand, bool signed, int? targetWidth = null)
     {
+        var destWidth = targetWidth ?? Abi.PointerBits;
         var source = FormOf(operand);
+        if (destWidth == 32)
+        {
+            return source.Width == 32 ? source : Narrow(source, 32);
+        }
+
         if (source.IsConstant)
         {
             var low = unchecked((int)source.Constant);
-            return LinearForm.Const(signed ? low : unchecked((uint)low), 64);
+            return LinearForm.Const(signed ? low : unchecked((uint)low), destWidth);
         }
 
-        return LinearForm.Root(new OriginRoot(signed ? OriginRootKind.SignExtended : OriginRootKind.ZeroExtended, operand), 64);
+        return LinearForm.Root(new OriginRoot(signed ? OriginRootKind.SignExtended : OriginRootKind.ZeroExtended, operand), destWidth);
     }
 
     private LinearForm ExtendedByOperation(
@@ -767,13 +1042,15 @@ public sealed class OriginFacts
     {
         var source = operation.Inputs[0];
         var mnemonic = operation.Attributes?.GetValueOrDefault("mnemonic")?.ToLowerInvariant();
-        int? sourceBits = mnemonic switch
-        {
-            "sxtb" or "uxtb" => 8,
-            "sxth" or "uxth" => 16,
-            "sxtw" or "uxtw" => 32,
-            _ => null
-        };
+        int? sourceBits = AttributeInt(operation, "source-width") is { } attrBits and > 0
+            ? (int)attrBits
+            : mnemonic switch
+            {
+                "sxtb" or "uxtb" => 8,
+                "sxth" or "uxth" => 16,
+                "sxtw" or "uxtw" => 32,
+                _ => null
+            };
         if (sourceBits is { } bits)
         {
             var form = FormOf(source);
@@ -791,7 +1068,7 @@ public sealed class OriginFacts
 
             if (bits == 32 && width == 64)
             {
-                return Extend32(source, signed);
+                return Extend32(source, signed, 64);
             }
 
             if (bits == 32 && width == 32)
@@ -827,12 +1104,12 @@ public sealed class OriginFacts
     /// <summary>加减的最后一个寄存器操作数：<c>lsl #k</c> 是乘 2^k，<c>sxtw / uxtw #k</c> 是低 32 位扩展后乘 2^k；别的修饰不是线性的。</summary>
     private LinearForm? Modified(SsaOperation operation, SsaValueId operand, int width)
     {
-        if (!RegisterOperandModifier.Has(operation))
+        if (!RegisterOperandModifier.Has(operation, Method.Abi))
         {
             return Fit(operand, width, OriginRootKind.ZeroExtended);
         }
 
-        if (!RegisterOperandModifier.TryParse(operation, out var modifier) || modifier.Amount is < 0 or >= 64)
+        if (!RegisterOperandModifier.TryParse(operation, out var modifier, Method.Abi) || modifier.Amount is < 0 or >= 64)
         {
             return null;
         }
@@ -866,8 +1143,9 @@ public sealed class OriginFacts
 
     private MemorySite? SiteOf(SsaOperation operation, BlockId block)
     {
+        var pointerBits = Abi.PointerBits;
         if (AddressInput(operation) is not { } addressInput
-            || Fit(operation.Inputs[addressInput], 64, OriginRootKind.ZeroExtended) is not { } address)
+            || Fit(operation.Inputs[addressInput], pointerBits, OriginRootKind.ZeroExtended) is not { } address)
         {
             return null;
         }
@@ -876,19 +1154,23 @@ public sealed class OriginFacts
         {
             var indexInput = (int)indexAt;
             var shift = AttributeInt(operation, "index-shift") ?? 0;
-            var text = operation.Attributes?.GetValueOrDefault("operand-text") ?? string.Empty;
+            var indexExtend = operation.Attributes?.GetValueOrDefault("index-extend")?.ToLowerInvariant();
+            var text = Abi.Architecture == TargetArchitecture.Arm64
+                ? (operation.Attributes?.GetValueOrDefault("operand-text") ?? string.Empty)
+                : string.Empty;
             var index = FormOf(operation.Inputs[indexInput]);
             // 下标操作数显式带 sxtw/uxtw 时，即使 SSA 值宽度为 64（如 `[x19, w20, sxtw #3]`），
-            // 也必须从低 32 位按声明的扩展方式加宽到 64 位。
-            var hasSxtw = text.Contains("sxtw", StringComparison.OrdinalIgnoreCase);
-            var hasUxtw = text.Contains("uxtw", StringComparison.OrdinalIgnoreCase);
+            // 也必须从低 32 位按声明的扩展方式加宽到指针宽度。
+            var hasSxtw = indexExtend == "sxtw" || text.Contains("sxtw", StringComparison.OrdinalIgnoreCase);
+            var hasUxtw = indexExtend == "uxtw" || text.Contains("uxtw", StringComparison.OrdinalIgnoreCase);
             var wide = hasSxtw
-                ? Extend32(operation.Inputs[indexInput], signed: true)
+                ? Extend32(operation.Inputs[indexInput], signed: true, pointerBits)
                 : hasUxtw
-                    ? Extend32(operation.Inputs[indexInput], signed: false)
-                    : index.Width == 64
+                    ? Extend32(operation.Inputs[indexInput], signed: false, pointerBits)
+                    : index.Width == pointerBits
                         ? index
-                        : Extended(operation.Inputs[indexInput], 64, signed: false);
+                        : Fit(operation.Inputs[indexInput], pointerBits, OriginRootKind.ZeroExtended)
+                          ?? Extended(operation.Inputs[indexInput], pointerBits, signed: false);
             if (shift is < 0 or >= 64)
             {
                 return null;

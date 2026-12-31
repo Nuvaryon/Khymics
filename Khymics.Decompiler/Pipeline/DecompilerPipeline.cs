@@ -19,15 +19,16 @@ public sealed class DecompilerPipeline(
     public MethodAnalysisResult Analyze(
         MethodAnalysisRequest request,
         CancellationToken cancellationToken = default,
-        bool structure = true)
+        bool structure = true,
+        bool specialize = true)
     {
         // 类型形参的键只有名字：各趟按「当前方法」找它的声明与约束（嵌套分析被调方模板时各自进出）。
         var outer = Semantics.SemanticMethodContext.Enter(request.Method);
         // 「是不是委托、Invoke 几个形参」按元数据答（各趟里的静态辅助函数经线程上下文问）。
-        var delegates = Semantics.DelegateTypes.Enter((semantic as DefaultSemanticAnalysisStage)?.DelegateFacts);
+        var delegates = Semantics.DelegateTypes.Enter((semantic as ISemanticPlanningStage)?.DelegateFacts);
         try
         {
-            return AnalyzeCore(request, cancellationToken, structure);
+            return AnalyzeCore(request, cancellationToken, structure, specialize);
         }
         finally
         {
@@ -41,7 +42,7 @@ public sealed class DecompilerPipeline(
         CancellationToken cancellationToken = default)
     {
         var outer = Semantics.SemanticMethodContext.Enter(semanticMethod.Method);
-        var delegates = Semantics.DelegateTypes.Enter((semantic as DefaultSemanticAnalysisStage)?.DelegateFacts);
+        var delegates = Semantics.DelegateTypes.Enter((semantic as ISemanticPlanningStage)?.DelegateFacts);
         using var cancellationScope = DecompilerCancellation.Enter(cancellationToken);
         try
         {
@@ -57,22 +58,24 @@ public sealed class DecompilerPipeline(
 
     private const int MaxSpecializationWithdrawalLog = 4096;
 
-    /// <summary>特化后的产物比不特化的残留更多、改按不特化的出的方法（方法、特化版残留、不特化版残留）。导出结束时报数：这个数要做到 0。</summary>
-    public static System.Collections.Concurrent.ConcurrentQueue<(MethodKey Method, int Specialized, int Plain)> SpecializationWithdrawals { get; } = new();
-
     private static readonly bool WithdrawDisabled = Environment.GetEnvironmentVariable("IL2CPP_NO_SPECIALIZE_WITHDRAW") == "1";
 
     /// <summary>
     /// 按运行时事实特化（机器层部分求值）还没覆盖全部运行时协议（约束调用、接口派发经 invoker……）：特化过的代码里剩下的那些协议，
     /// 后面按未特化形状认的旧层也认不出，残留反而比不特化时多。特化版有残留时再按不特化做一遍，哪一版残留少出哪一版（一样多出特化版），
-    /// 改出不特化版的方法记进 <see cref="SpecializationWithdrawals"/>。
+    /// 改出不特化版的方法记进 <see cref="Withdrawals"/>。
     /// </summary>
     private MethodAnalysisResult AnalyzeCore(
         MethodAnalysisRequest request,
         CancellationToken cancellationToken,
-        bool structure)
+        bool structure,
+        bool specialize = true)
     {
         using var cancellationScope = DecompilerCancellation.Enter(cancellationToken);
+        if (!specialize)
+        {
+            return AnalyzeVariant(request, cancellationToken, structure, specialize: false, out _);
+        }
         MethodAnalysisResult specialized;
         bool applied;
         try
@@ -101,10 +104,26 @@ public sealed class DecompilerPipeline(
         MethodAnalysisResult plain;
         try
         {
-            plain = AnalyzeVariant(request, cancellationToken, structure, specialize: false, out _);
+            // 若特化版已经成功结构化，先仅跑不特化版的语义层并比较语义残留；
+            // 仅当不特化版的语义残留不高于特化版（或特化版未能 Structured）时，才为其付出昂贵的 Structure + Emit 代价。
+            if (structure && specialized.Unit.Structured is { Fallback: Structuring.StructuringFallback.Structured })
+            {
+                var plainSemantic = AnalyzeVariant(request, cancellationToken, structure: false, specialize: false, out _);
+                if (SemanticResidue(plainSemantic.Unit.Semantic) > SemanticResidue(specialized.Unit.Semantic))
+                {
+                    return specialized;
+                }
+
+                plain = FinishStructureAndEmit(plainSemantic, request, cancellationToken);
+            }
+            else
+            {
+                plain = AnalyzeVariant(request, cancellationToken, structure, specialize: false, out _);
+            }
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
+        catch (Exception)
         {
+            // 特化版已经完整反编译成功；试探性重跑未特化版若超时（OperationCanceledException）或异常，直接保留特化版结果，绝不白白丢弃。
             return specialized;
         }
 
@@ -122,7 +141,7 @@ public sealed class DecompilerPipeline(
         return plain;
     }
 
-    private static int SemanticResidue(Ir.SemanticMethod? method)
+    internal static int SemanticResidue(Ir.SemanticMethod? method)
     {
         if (method is null)
         {
@@ -134,7 +153,9 @@ public sealed class DecompilerPipeline(
         {
             foreach (var statement in block.Statements)
             {
-                if (statement is Ir.SemanticStatement.StoreIntrinsic)
+                if (statement is Ir.SemanticStatement.StoreIntrinsic store
+                    && (Ir.SemanticIntrinsicClassifier.IsResidue(store.Kind)
+                        || store.Kind == Ir.SemanticIntrinsicKind.Unknown))
                 {
                     count++;
                 }
@@ -142,11 +163,9 @@ public sealed class DecompilerPipeline(
                 foreach (var expression in Ir.SemanticExpressionWalk.All(statement))
                 {
                     if (expression is Ir.SemanticExpression.Unknown
-                        || expression is Ir.SemanticExpression.RuntimeIntrinsic { Name: var name }
-                            && (name is "load.unknown" or "load.compound" or "load.compound_part"
-                                    or "call.unknown" or "call.indirect" or "sp#0"
-                                || name.StartsWith("arm64.", StringComparison.Ordinal)
-                                || name.StartsWith("ptr.", StringComparison.Ordinal)))
+                        || expression is Ir.SemanticExpression.RuntimeIntrinsic intrinsic
+                            && (Ir.SemanticIntrinsicClassifier.IsResidue(intrinsic.Kind)
+                                || intrinsic.Name is "sp#0"))
                     {
                         count++;
                     }
@@ -157,13 +176,48 @@ public sealed class DecompilerPipeline(
         return count;
     }
 
-    private static int Residue(MethodAnalysisResult result)
+    internal static int Residue(MethodAnalysisResult result)
     {
         var source = result.Emission.Source;
         var count = 0;
-        for (var at = source.IndexOf("Il2CppIntrinsics.", StringComparison.Ordinal); at >= 0; at = source.IndexOf("Il2CppIntrinsics.", at + 1, StringComparison.Ordinal))
+        count += CountOccurrences(source, "Il2CppIntrinsics.");
+        count += CountOccurrences(source, "= default(");
+        count += CountGotoBlockLabels(source);
+        if (result.Unit.Structured is { Fallback: not Structuring.StructuringFallback.Structured })
         {
             count++;
+        }
+
+        count += result.Unit.Diagnostics.Items.Count(d => d.Severity == DiagnosticSeverity.Error);
+        return count;
+    }
+
+    private static int CountOccurrences(string text, string needle)
+    {
+        var count = 0;
+        for (var at = text.IndexOf(needle, StringComparison.Ordinal);
+             at >= 0;
+             at = text.IndexOf(needle, at + needle.Length, StringComparison.Ordinal))
+        {
+            count++;
+        }
+
+        return count;
+    }
+
+    private static int CountGotoBlockLabels(string source)
+    {
+        var count = 0;
+        const string prefix = "goto B";
+        for (var at = source.IndexOf(prefix, StringComparison.Ordinal);
+             at >= 0;
+             at = source.IndexOf(prefix, at + prefix.Length, StringComparison.Ordinal))
+        {
+            var digit = at + prefix.Length;
+            if (digit < source.Length && char.IsAsciiDigit(source[digit]))
+            {
+                count++;
+            }
         }
 
         return count;
@@ -189,30 +243,63 @@ public sealed class DecompilerPipeline(
         cancellationToken.ThrowIfCancellationRequested();
         var willSpecialize = specialize
             && !SpecializeDisabled
-            && semantic is DefaultSemanticAnalysisStage
-            && request.FactContext is Arm64AnalysisContext;
-        unit.Ssa = willSpecialize && ssa is DefaultSsaAnalysisStage defaultSsa
-            ? defaultSsa.Build(unit.Machine, cancellationToken, tombstoneForwarded: false)
-            : ssa.Build(unit.Machine, cancellationToken);
+            && semantic is ISemanticPlanningStage
+            && request.FactContext is MachineAnalysisContext
+            && request.Abi.Architecture is TargetArchitecture.Arm64 or TargetArchitecture.X64 or TargetArchitecture.Arm32
+            && !(unit.Machine is { AccountedInstructionCount: > 20_000 }
+                && !request.Method.IsConstructed
+                && !request.Method.DeclaringType.IsConstructed);
+        unit.Ssa = willSpecialize && ssa is ISpecializableSsaStage specializableSsa
+            ? specializableSsa.Build(unit.Machine, cancellationToken, tombstoneForwarded: false, includePartitionedMemory: false)
+            : ssa is ISpecializableSsaStage nonSpecSsa
+                ? nonSpecSsa.Build(unit.Machine, cancellationToken, tombstoneForwarded: true, includePartitionedMemory: false)
+                : ssa.Build(unit.Machine, cancellationToken);
         TracePhase(trace, request.EntryAddress, "ssa", clock);
         if (willSpecialize)
         {
             request = Specialize(unit, request, cancellationToken);
-            if (ssa is DefaultSsaAnalysisStage finalSsa && unit.Machine is not null)
+            if (ssa is ISpecializableSsaStage finalSsa
+                && unit.Machine is not null
+                && unit.Ssa is { HasUntombstonedForwardedSlots: true })
             {
-                // 特化收敛后再做最终 SSA 构造（允许置空已转发的死栈读写），避免特化期间提前删写误导 FrameCellPromotion。
-                unit.Ssa = finalSsa.Build(unit.Machine, cancellationToken, tombstoneForwarded: true);
+                // 仅当本次确实存在未置空的栈槽转发时重跑最终 SSA，避免 95% 未转发方法白白重建整套 SSA 与 Origin 缓存。
+                unit.Ssa = finalSsa.Build(unit.Machine, cancellationToken, tombstoneForwarded: true, includePartitionedMemory: false);
             }
         }
 
-        specialized = request.FactContext is Arm64AnalysisContext { Substitutions.Count: > 0 };
+        specialized = HasActiveSubstitutions(request.FactContext as MachineAnalysisContext);
         TracePhase(trace, request.EntryAddress, "specialize", clock);
         request = Unmerge(unit, request, cancellationToken);
-        CopyDiagnostics(unit.Machine.Diagnostics, unit.Diagnostics);
-        CopyDiagnostics(unit.Ssa.Diagnostics, unit.Diagnostics);
+        if (unit.Machine is not null)
+        {
+            CopyDiagnostics(unit.Machine.Diagnostics, unit.Diagnostics);
+        }
+
+        if (unit.Ssa is not null)
+        {
+            CopyDiagnostics(unit.Ssa.Diagnostics, unit.Diagnostics);
+        }
+
         TracePhase(trace, request.EntryAddress, "unmerge", clock);
 
+        if (unit.Ssa is null)
+        {
+            return new MethodAnalysisResult(
+                unit,
+                new CSharpEmission(string.Empty, string.Empty, "{}", "[]"));
+        }
+
         cancellationToken.ThrowIfCancellationRequested();
+        if (unit.Ssa.PartitionedMemory is null)
+        {
+            var ssaCfg = Analysis.ControlFlowGraph.FromSsa(unit.Ssa);
+            unit.Ssa.PartitionedMemory = Analysis.BytePartitionedMemorySsa.Build(
+                unit.Ssa,
+                ssaCfg,
+                Analysis.DominanceAnalysis.Compute(ssaCfg),
+                unit.Ssa.StackAnalysis);
+        }
+
         unit.Semantic = semantic.Lower(unit.Ssa, request, cancellationToken);
         CopyDiagnostics(unit.Semantic.Diagnostics, unit.Diagnostics);
         TracePhase(trace, request.EntryAddress, "semantic", clock);
@@ -223,6 +310,30 @@ public sealed class DecompilerPipeline(
                 unit,
                 new CSharpEmission(string.Empty, string.Empty, "{}", "[]"));
         }
+
+        return FinishStructureAndEmit(
+            new MethodAnalysisResult(unit, new CSharpEmission(string.Empty, string.Empty, "{}", "[]")),
+            request,
+            cancellationToken,
+            trace,
+            clock);
+    }
+
+    private MethodAnalysisResult FinishStructureAndEmit(
+        MethodAnalysisResult semanticOnly,
+        MethodAnalysisRequest request,
+        CancellationToken cancellationToken,
+        bool? traceOverride = null,
+        Stopwatch? clock = null)
+    {
+        var unit = semanticOnly.Unit;
+        if (unit.Semantic is null)
+        {
+            return semanticOnly;
+        }
+
+        var trace = traceOverride ?? Environment.GetEnvironmentVariable("IL2CPP_TRACE_PHASES") == "1";
+        clock ??= Stopwatch.StartNew();
 
         cancellationToken.ThrowIfCancellationRequested();
         unit.Structured = structuring.Structure(unit.Semantic, cancellationToken);
@@ -330,17 +441,25 @@ public sealed class DecompilerPipeline(
         return plan;
     }
 
+    private static bool HasActiveSubstitutions(MachineAnalysisContext? context) =>
+        context is not null
+        && context.Substitutions.Values.Any(substitution => substitution is not Disassembly.InstructionSubstitution.Declined);
+
     private MethodAnalysisRequest Specialize(MethodUnit unit, MethodAnalysisRequest request, CancellationToken cancellationToken)
     {
         if (SpecializeDisabled
-            || semantic is not DefaultSemanticAnalysisStage planner
-            || request.FactContext is not Arm64AnalysisContext context
+            || semantic is not ISemanticPlanningStage planner
+            || request.FactContext is not MachineAnalysisContext context
             || unit.Machine is null
             || unit.Ssa is null)
         {
             return request;
         }
 
+        var baselineMachine = unit.Machine;
+        var baselineSsa = unit.Ssa;
+        var baselineContext = context;
+        var alignment = (ulong)Math.Max(1, request.Abi.InstructionAlignment);
         var restarts = 0;
         // 换不成寄存器搬运的访存（替换时才知道）：规划方据此把它们所在的组留在内存里。这是指令本身的事，重来时也留着。
         var keptInMemory = new HashSet<ulong>();
@@ -358,7 +477,7 @@ public sealed class DecompilerPipeline(
                     {
                         addresses[operation.Id] = identity;
                     }
-                    else if (Disassembly.InstructionSubstitutions.IsSiteAddress(operation.Address) && operation.Address % 4 == 0)
+                    else if (Disassembly.InstructionSubstitutions.IsSiteAddress(operation.Address) && operation.Address % alignment == 0)
                     {
                         addresses[operation.Id] = operation.Address;
                     }
@@ -382,7 +501,7 @@ public sealed class DecompilerPipeline(
             var found = planner.PlanSpecialization(
                 unit.Ssa,
                 operation => addresses.TryGetValue(operation.SourceOperation, out var address) ? address : null,
-                context.Substitutions.Count > 0,
+                HasActiveSubstitutions(context),
                 request.Origins,
                 cellRegister,
                 unsettled,
@@ -396,7 +515,8 @@ public sealed class DecompilerPipeline(
 
             foreach (var (address, substitution) in found)
             {
-                if (!merged.ContainsKey(address))
+                if (!merged.ContainsKey(address)
+                    && (!Disassembly.InstructionSubstitutions.IsSiteAddress(address) || address % alignment == 0))
                 {
                     merged = merged.Add(address, substitution);
                 }
@@ -421,6 +541,24 @@ public sealed class DecompilerPipeline(
                 if (restarts++ < MaximumSpecializeRestarts)
                 {
                     round = -1;
+                    // 若只剩 Declined 标记（无生效替换），直接恢复进入特化前的基线 Machine/SSA，避免无意义的重提升与重构 SSA。
+                    if (!merged.Values.Any(substitution => substitution is not Disassembly.InstructionSubstitution.Declined))
+                    {
+                        context = context with { Substitutions = merged };
+                        request = request with { FactContext = context };
+                        unit.Machine = baselineMachine;
+                        unit.Ssa = baselineSsa;
+                        continue;
+                    }
+                }
+                else
+                {
+                    // 重启次数耗尽：直接回退基线 Machine/SSA 并保留 Declined/基线上下文，不再冗余执行 machine.Analyze / ssa.Build。
+                    unit.Machine = baselineMachine;
+                    unit.Ssa = baselineSsa;
+                    request = request with { FactContext = baselineContext with { Substitutions = merged } };
+                    unit.Diagnostics.Info("SPEC_RESTART_LIMIT", $"特化重启达到上限（{MaximumSpecializeRestarts} 次），已终止并回退基线。");
+                    break;
                 }
             }
 
@@ -441,8 +579,8 @@ public sealed class DecompilerPipeline(
                 request = request with { FactContext = context };
             }
 
-            unit.Ssa = ssa is DefaultSsaAnalysisStage specializingSsa
-                ? specializingSsa.Build(unit.Machine, cancellationToken, tombstoneForwarded: false)
+            unit.Ssa = ssa is ISpecializableSsaStage specializingSsa
+                ? specializingSsa.Build(unit.Machine, cancellationToken, tombstoneForwarded: false, includePartitionedMemory: false)
                 : ssa.Build(unit.Machine, cancellationToken);
         }
 
@@ -452,8 +590,8 @@ public sealed class DecompilerPipeline(
     private MethodAnalysisRequest Unmerge(MethodUnit unit, MethodAnalysisRequest request, CancellationToken cancellationToken)
     {
         if (UnmergeDisabled
-            || semantic is not DefaultSemanticAnalysisStage planner
-            || request.FactContext is not Arm64AnalysisContext context
+            || semantic is not ISemanticPlanningStage planner
+            || request.FactContext is not MachineAnalysisContext context
             || unit.Machine is null
             || unit.Ssa is null)
         {
@@ -486,9 +624,11 @@ public sealed class DecompilerPipeline(
             }
 
             request = next;
-            context = (Arm64AnalysisContext)next.FactContext!;
+            context = (MachineAnalysisContext)next.FactContext!;
             unit.Machine = lifted;
-            unit.Ssa = ssa.Build(lifted, cancellationToken);
+            unit.Ssa = ssa is ISpecializableSsaStage unmergeSsa
+                ? unmergeSsa.Build(lifted, cancellationToken, tombstoneForwarded: true, includePartitionedMemory: false)
+                : ssa.Build(lifted, cancellationToken);
         }
 
         return request;

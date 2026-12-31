@@ -4,6 +4,10 @@
     <ProjectReference Include="..\Khymics.Decompiler\Khymics.Decompiler.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Khymics.Decompiler.Tests" />
+  </ItemGroup>
+
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>

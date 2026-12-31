@@ -27,6 +27,17 @@ public static class OriginTrace
         var byAddress = facts.Sites
             .SelectMany(site => Addresses(site.Operation.Evidence).Select(address => (address, site)))
             .ToLookup(pair => pair.address, pair => pair.site);
+        if (s_methods.TryGetValue(method.Method, out var previous))
+        {
+            foreach (var group in previous.ByAddress)
+            {
+                if (!byAddress.Contains(group.Key))
+                {
+                    s_owners.TryRemove(new KeyValuePair<ulong, MethodKey>(group.Key, method.Method));
+                }
+            }
+        }
+
         s_methods[method.Method] = (facts, byAddress, model, resolvers);
         foreach (var group in byAddress)
         {
@@ -34,7 +45,16 @@ public static class OriginTrace
         }
     }
 
-    public static void Forget(MethodKey method) => s_methods.TryRemove(method, out _);
+    public static void Forget(MethodKey method)
+    {
+        if (s_methods.TryRemove(method, out var removed))
+        {
+            foreach (var group in removed.ByAddress)
+            {
+                s_owners.TryRemove(new KeyValuePair<ulong, MethodKey>(group.Key, method));
+            }
+        }
+    }
 
     /// <summary>指令地址 → 记下的方法（发射点只知道残留来自哪条指令，不知道方法键）。</summary>
     private static readonly ConcurrentDictionary<ulong, MethodKey> s_owners = new();
@@ -133,8 +153,9 @@ public static class OriginTrace
             return;
         }
 
+        var abi = TargetAbiDescriptor.For(facts.Method.Abi);
         string Where(SsaOperation? operation) => operation is null ? "入口" : $"0x{OriginFacts.CallAddress(operation) ?? 0:X}";
-        foreach (var value in facts.Method.Values.Values.Where(value => value.Variable == "sp").OrderBy(value => value.Id.Id))
+        foreach (var value in facts.Method.Values.Values.Where(value => abi.IsStackPointerRegister(value.Variable)).OrderBy(value => value.Id.Id))
         {
             var definition = facts.DefinitionOf(value.Id);
             Console.Error.WriteLine($"[frame-model-sp] {value.Id} v{value.Version} w{value.Width} = {facts.Describe(facts.FormOf(value.Id))} ← {(definition is var (operation, _) ? $"{operation.Opcode}@{Where(operation)}" : "入口")}");

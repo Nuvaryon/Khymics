@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 namespace Khymics.Decompiler.Verification;
 
@@ -108,8 +109,7 @@ public static class CutoverGate
                 || actual.SourceStrings < 0
                 || actual.MissingStrings < 0
                 || actual.MissingStrings > actual.SourceStrings
-                || actual.SourceStrings > 0
-                    && Math.Abs(actual.StringRecall - expectedStringRecall) > 1e-9
+                || Math.Abs(actual.StringRecall - expectedStringRecall) > 1e-9
                 || actual.ControlFlowGaps is null
                 || actual.ControlFlowGaps.Values.Any(value => value < 0))
             {
@@ -567,56 +567,21 @@ public static class CutoverGate
         return Convert.ToHexStringLower(hash.GetHashAndReset());
     }
 
-    public static CutoverBaseline FrozenBaseline() =>
-        new(
-            new Dictionary<string, CoverageMetrics>(StringComparer.Ordinal)
-            {
-                ["game_1"] = new("game_1", 1176, 3545),
-                ["game_2"] = new("game_2", 906, 3200)
-            },
-            new Dictionary<string, SourceRecallMetrics>(StringComparer.Ordinal)
-            {
-                ["game_1"] = new(
-                    "game_1",
-                    188,
-                    496,
-                    210,
-                    1 - 210.0 / 496,
-                    0.92,
-                    new Dictionary<string, int>
-                    {
-                        ["if"] = 7,
-                        ["for"] = 18,
-                        ["foreach"] = 11,
-                        ["switch"] = 1,
-                        ["return"] = 23
-                    }),
-                ["game_2"] = new(
-                    "game_2",
-                    264,
-                    644,
-                    234,
-                    1 - 234.0 / 644,
-                    0.93,
-                    new Dictionary<string, int>
-                    {
-                        ["if"] = 27,
-                        ["for"] = 50,
-                        ["foreach"] = 8,
-                        ["while"] = 3,
-                        ["switch"] = 1,
-                        ["return"] = 58
-                    })
-            },
-            "9fdd5c43678f6ed322fd1a8688358e47e9ecfaffec571de4756680292066713c",
-            // 身份串是 $"{game}:" + MethodKey.ToString()，而 MethodKey 以空 Assembly 的
-            // TypeKey 开头，所以 game 之后恰好两个冒号。此前的冻结值多拼了一个冒号，
-            // 门禁因而恒报「身份集合已漂移」；cohort（3545/3200）本身从未变过。
-            new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["game_1"] =
-                    "a5ea67a76b472808647ccc418d871a677d35df4d86edaf69b9956c27d4cc47fa",
-                ["game_2"] =
-                    "181c451784bc361ef5bb689dd1737dd2cca6b40b642dee55da24d701a090c3f2"
-            });
+    private static readonly Lazy<CutoverBaseline> CachedFrozenBaseline = new(LoadFrozenBaseline);
+
+    private static CutoverBaseline LoadFrozenBaseline()
+    {
+        var assembly = typeof(CutoverGate).Assembly;
+        var resourceName = assembly.GetManifestResourceNames()
+            .FirstOrDefault(name => name.EndsWith("FrozenBaseline.json", StringComparison.Ordinal))
+            ?? throw new InvalidOperationException("找不到内嵌的 FrozenBaseline.json 基线快照资源。");
+        using var stream = assembly.GetManifestResourceStream(resourceName)
+            ?? throw new InvalidOperationException($"无法读取内嵌资源 {resourceName}。");
+        return JsonSerializer.Deserialize<CutoverBaseline>(
+            stream,
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+            ?? throw new InvalidOperationException("FrozenBaseline.json 反序列化结果为 null。");
+    }
+
+    public static CutoverBaseline FrozenBaseline() => CachedFrozenBaseline.Value;
 }

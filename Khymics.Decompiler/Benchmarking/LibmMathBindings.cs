@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using Khymics.Decompiler.Binary;
+using Khymics.Decompiler.Disassembly;
 using Khymics.Decompiler.Evidence;
 using Khymics.Decompiler.Ir;
 using Khymics.Decompiler.Model;
@@ -55,7 +56,7 @@ public static class LibmMathBindings
             ["fabsf"] = new("Abs", 1, true),
             ["fminf"] = new("Min", 2, true),
             ["fmaxf"] = new("Max", 2, true),
-            ["fmodf"] = new("fmod", 2, true),
+            ["fmodf"] = new("fmod", 2, true, "%"),
             ["sin"] = new("Sin", 1, false),
             ["cos"] = new("Cos", 1, false),
             ["tan"] = new("Tan", 1, false),
@@ -78,17 +79,80 @@ public static class LibmMathBindings
             ["fabs"] = new("Abs", 1, false),
             ["fmin"] = new("Min", 2, false),
             ["fmax"] = new("Max", 2, false),
-            ["fmod"] = new("fmod", 2, false)
+            ["fmod"] = new("fmod", 2, false, "%")
         };
 
     public static bool TryBind(
         string symbol,
         TypeKey? unityMathf,
         EvidenceSet evidence,
-        out CallTargetBinding binding)
+        out CallTargetBinding binding) =>
+        TryBind(symbol, unityMathf, evidence, out binding, "mscorlib.dll", 0, 8);
+
+    public static bool TryBind(
+        string symbol,
+        TypeKey? unityMathf,
+        EvidenceSet evidence,
+        out CallTargetBinding binding,
+        string coreLibAssembly,
+        TargetAbiSpec abiSpec)
+    {
+        ArgumentNullException.ThrowIfNull(abiSpec);
+        return TryBindCore(
+            symbol,
+            unityMathf,
+            evidence,
+            out binding,
+            coreLibAssembly,
+            abiSpec,
+            abiSpec.IntArgBaseIndex,
+            abiSpec.FloatArgBaseIndex);
+    }
+
+    public static bool TryBind(
+        string symbol,
+        TypeKey? unityMathf,
+        EvidenceSet evidence,
+        out CallTargetBinding binding,
+        string coreLibAssembly,
+        int intArgBase = 0,
+        int floatArgBase = 8) =>
+        TryBindCore(
+            symbol,
+            unityMathf,
+            evidence,
+            out binding,
+            coreLibAssembly,
+            abiSpec: null,
+            intArgBase,
+            floatArgBase);
+
+    private static bool TryBindCore(
+        string symbol,
+        TypeKey? unityMathf,
+        EvidenceSet evidence,
+        out CallTargetBinding binding,
+        string coreLibAssembly,
+        TargetAbiSpec? abiSpec,
+        int intArgBase,
+        int floatArgBase)
     {
         binding = default!;
+        var mathFType = coreLibAssembly == "mscorlib.dll" ? MathF : new TypeKey(coreLibAssembly, "System", "MathF");
+        var mathType = coreLibAssembly == "mscorlib.dll" ? Math : new TypeKey(coreLibAssembly, "System", "Math");
         var name = ElfPltSymbols.StripVersion(symbol);
+        if (name.Length > 1 && name[0] == '_' && name[1] != '_'
+            && !Functions.ContainsKey(name)
+            && (Functions.ContainsKey(name[1..]) || name[1..] is "ldexpf" or "ldexp"))
+        {
+            name = name[1..];
+        }
+
+        var isStackOnlyAbi = abiSpec is not null
+            && abiSpec.FloatArgumentRegisters.Count == 0
+            && abiSpec.IntArgumentRegisters.Count == 0;
+        var isUnifiedSlots = abiSpec is { ShadowSpaceBytes: > 0 };
+
         // ldexpf(x, n) = x·2ⁿ：x 在 s0 / d0、n 在 w0，结果在 s0 / d0。clang 把整数次幂的 powf(2, (float)n)（Mathf.Pow(2, n)、
         // Math.Pow(2, n)）规范成 ldexpf(1, n)；没绑上时结果那颗 v0 被当成调用破坏，`Invoke(name, (float)Math.Pow(2, k))` 的实参就丢了。
         // BCL 里一一对应的是 ScaleB(x, n)。
@@ -96,12 +160,32 @@ public static class LibmMathBindings
         {
             var single = name == "ldexpf";
             var real = new TypeConstraint.Float(single ? 32 : 64, evidence);
+            ImmutableArray<int> ldexpArgs;
+            if (isUnifiedSlots)
+            {
+                // Win64 统一槽位：slot 0 -> xmm0 (floatArgBase + 0), slot 1 -> rdx (intArgBase + 1)
+                ldexpArgs = [floatArgBase, intArgBase + 1];
+            }
+            else if (isStackOnlyAbi)
+            {
+                // x86 cdecl/stdcall：所有实参依次入栈（float 占 4B，double 占 8B）
+                ldexpArgs =
+                [
+                    Aapcs64CallArgumentMap.StackInputIndex(0),
+                    Aapcs64CallArgumentMap.StackInputIndex(single ? 4 : 8)
+                ];
+            }
+            else
+            {
+                ldexpArgs = [floatArgBase, intArgBase];
+            }
+
             binding = new CallTargetBinding(
-                new MethodKey(single ? MathF : Math, "ScaleB"),
+                new MethodKey(single ? mathFType : mathType, "ScaleB"),
                 "ScaleB",
                 CallDispatch.Direct,
                 null,
-                [8, 0],
+                ldexpArgs,
                 real,
                 [real, new TypeConstraint.Integer(32, Signedness.Signed, evidence)]);
             return true;
@@ -113,14 +197,40 @@ public static class LibmMathBindings
         }
 
         var owner = function.IsFloat
-            ? unityMathf ?? MathF
-            : Math;
+            ? unityMathf ?? mathFType
+            : mathType;
         var scalar = new TypeConstraint.Float(function.IsFloat ? 32 : 64, evidence);
         TypeConstraint typed = scalar;
         var parameters = ImmutableArray.CreateRange(
             Enumerable.Repeat(typed, function.Arity));
-        var arguments = ImmutableArray.CreateRange(
-            Enumerable.Range(0, function.Arity).Select(index => 8 + index));
+        ImmutableArray<int> arguments;
+        if (isStackOnlyAbi)
+        {
+            var argBytes = function.IsFloat ? 4 : 8;
+            arguments = ImmutableArray.CreateRange(
+                Enumerable.Range(0, function.Arity)
+                    .Select(index => Aapcs64CallArgumentMap.StackInputIndex(index * argBytes)));
+        }
+        else if (abiSpec?.Abi.Architecture == TargetArchitecture.Arm32 && !function.IsFloat)
+        {
+            // AAPCS32 VFP：s0..s15 下每个 double 占偶数对齐的一对 s 寄存器（d0=s0/s1, d1=s2/s3）
+            var argBuilder = ImmutableArray.CreateBuilder<int>(function.Arity);
+            var floatIndex = 0;
+            for (var i = 0; i < function.Arity; i++)
+            {
+                floatIndex = (floatIndex + 1) & ~1;
+                argBuilder.Add(floatArgBase + floatIndex);
+                floatIndex += 2;
+            }
+
+            arguments = argBuilder.MoveToImmutable();
+        }
+        else
+        {
+            arguments = ImmutableArray.CreateRange(
+                Enumerable.Range(0, function.Arity).Select(index => floatArgBase + index));
+        }
+
         binding = new CallTargetBinding(
             new MethodKey(owner, function.Name),
             function.Name,
@@ -128,9 +238,12 @@ public static class LibmMathBindings
             null,
             arguments,
             scalar,
-            parameters);
+            parameters)
+        {
+            LoweredBinaryOperator = function.BinaryOperator
+        };
         return true;
     }
 
-    private readonly record struct LibmFunction(string Name, int Arity, bool IsFloat);
+    private readonly record struct LibmFunction(string Name, int Arity, bool IsFloat, string? BinaryOperator = null);
 }

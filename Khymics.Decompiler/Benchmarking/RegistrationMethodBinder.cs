@@ -20,7 +20,7 @@ public sealed record RegistrationMethodBindingResult(
 public static class RegistrationMethodBinder
 {
     public static int BindFieldOffsets(
-        ElfImage image,
+        IBinaryImage image,
         ProvenFact<MetadataRegistration> registration,
         FactDb facts)
     {
@@ -45,9 +45,7 @@ public static class RegistrationMethodBinder
                 table.Address
                 + (ulong)type.Value.Index * (ulong)image.PointerSize));
             if (offsetsAddress == 0
-                || !image.LoadSegments.Any(segment =>
-                    segment.IsReadable
-                    && segment.ContainsMemoryAddress(offsetsAddress)))
+                || !image.IsReadableVirtualAddress(offsetsAddress))
             {
                 continue;
             }
@@ -99,7 +97,7 @@ public static class RegistrationMethodBinder
     /// 值类型的这项含 <c>Il2CppObject</c> 头，未装箱大小由调用方减。
     /// </summary>
     public static int BindTypeDefinitionSizes(
-        ElfImage image,
+        IBinaryImage image,
         ProvenFact<MetadataRegistration> registration,
         FactDb facts)
     {
@@ -123,9 +121,7 @@ public static class RegistrationMethodBinder
                 table.Address
                 + (ulong)type.Value.Index * (ulong)image.PointerSize));
             if (sizesAddress == 0
-                || !image.LoadSegments.Any(segment =>
-                    segment.IsReadable
-                    && segment.ContainsMemoryAddress(sizesAddress)))
+                || !image.IsReadableVirtualAddress(sizesAddress))
             {
                 continue;
             }
@@ -158,7 +154,7 @@ public static class RegistrationMethodBinder
     /// 对链接器 ICF 折叠到同一地址的不同方法也能逐一精确绑定，互不丢失。
     /// </summary>
     public static RegistrationMethodBindingResult BindFromMetadata(
-        ElfImage image,
+        IBinaryImage image,
         RegistrationReader reader,
         ProvenFact<CodeRegistration> code,
         FactDb facts)
@@ -297,7 +293,7 @@ public static class RegistrationMethodBinder
     }
 
     public static RegistrationMethodBindingResult Bind(
-        ElfImage image,
+        IBinaryImage image,
         RegistrationReader reader,
         ProvenFact<CodeRegistration> code,
         FactDb facts,
@@ -362,7 +358,7 @@ public static class RegistrationMethodBinder
     }
 
     private static void BindModule(
-        ElfImage image,
+        IBinaryImage image,
         RegistrationReader reader,
         FactDb facts,
         Dictionary<string, ScriptMethodRecord[]> scripts,

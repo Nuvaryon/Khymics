@@ -8,6 +8,16 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.6.0" />
+    <!-- Only used as an offline reference for exported .NET Standard projects. -->
+    <PackageDownload Include="System.Runtime.CompilerServices.Unsafe" Version="[6.1.0]" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Verification\FrozenBaseline.json" />
+    <EmbeddedResource Include="$(NuGetPackageRoot)/system.runtime.compilerservices.unsafe/6.1.0/lib/netstandard2.0/System.Runtime.CompilerServices.Unsafe.dll"
+                      LogicalName="System.Runtime.CompilerServices.Unsafe.dll" />
+    <EmbeddedResource Include="Emit\System.Runtime.CompilerServices.Unsafe.LICENSE.txt"
+                      LogicalName="System.Runtime.CompilerServices.Unsafe.LICENSE.txt" />
   </ItemGroup>
 
   <ItemGroup>

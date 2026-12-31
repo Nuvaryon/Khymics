@@ -36,7 +36,7 @@ public static class LegacyIrImporter
         var fullName = LegacyJson.RequiredString(root, "name");
         var declaringName = LegacyJson.OptionalString(root, "declaring_type")
             ?? OwnerFrom(fullName);
-        var declaringType = ManagedTypeParser.ParseTypeKey(declaringName);
+        var declaringType = ManagedTypeParser.ParseTypeKey(declaringName, assembly: null);
         var methodName = MethodFrom(fullName);
         var method = new MethodKey(declaringType, methodName);
         var isStatic = root.TryGetProperty("is_static", out var staticFlag)
@@ -107,10 +107,11 @@ public static class LegacyIrImporter
 
         var builder = new LegacyCfgBuilder();
         var labelBlocks = new Dictionary<string, int>(StringComparer.Ordinal);
+        var definedLabels = new HashSet<string>(StringComparer.Ordinal);
         PreallocateLabels(root, builder, labelBlocks);
         var entry = builder.NewBlock();
         semantic.EntryBlockId = entry;
-        var end = LowerBlock(root, entry, builder, labelBlocks, breakTarget: null, continueTarget: null);
+        var end = LowerBlock(root, entry, builder, labelBlocks, definedLabels, breakTarget: null, continueTarget: null);
         _ = end;
         foreach (var block in builder.Finish())
         {
@@ -185,12 +186,13 @@ public static class LegacyIrImporter
         int? current,
         LegacyCfgBuilder builder,
         Dictionary<string, int> labelBlocks,
+        HashSet<string> definedLabels,
         int? breakTarget,
         int? continueTarget)
     {
         foreach (var statement in block.Statements)
         {
-            current = LowerStatement(statement, current, builder, labelBlocks, breakTarget, continueTarget);
+            current = LowerStatement(statement, current, builder, labelBlocks, definedLabels, breakTarget, continueTarget);
         }
 
         return current;
@@ -201,6 +203,7 @@ public static class LegacyIrImporter
         int? current,
         LegacyCfgBuilder builder,
         Dictionary<string, int> labelBlocks,
+        HashSet<string> definedLabels,
         int? breakTarget,
         int? continueTarget)
     {
@@ -208,8 +211,24 @@ public static class LegacyIrImporter
         {
             case StructuredStatement.Label label:
             {
+                if (!definedLabels.Add(label.Name))
+                {
+                    throw new InvalidDataException($"旧 IR 存在重复标签定义：{label.Name}");
+                }
+
                 var target = labelBlocks[label.Name];
-                if (current is { } open)
+                if (builder.IsTerminated(target) || builder.StatementCount(target) > 0)
+                {
+                    var continuation = builder.NewBlock();
+                    if (current is { } openFrom && !builder.IsTerminated(openFrom))
+                    {
+                        builder.Terminate(openFrom, new SemanticStatement.Branch(continuation, label.Evidence));
+                    }
+
+                    return continuation;
+                }
+
+                if (current is { } open && !builder.IsTerminated(open))
                 {
                     builder.Terminate(open, new SemanticStatement.Branch(target, label.Evidence));
                 }
@@ -219,21 +238,27 @@ public static class LegacyIrImporter
 
             case StructuredStatement.Semantic leaf:
             {
-                if (current is not { } open)
+                if (current is not { } open || builder.IsTerminated(open))
                 {
                     return null;
                 }
 
                 builder.Add(open, leaf.Statement);
-                return leaf.Statement is SemanticStatement.Return or SemanticStatement.Throw ? null : open;
+                if (leaf.Statement is SemanticStatement.Return or SemanticStatement.Throw)
+                {
+                    builder.MarkTerminated(open);
+                    return null;
+                }
+
+                return open;
             }
 
             case StructuredStatement.Block nested:
-                return LowerBlock(nested, current, builder, labelBlocks, breakTarget, continueTarget);
+                return LowerBlock(nested, current, builder, labelBlocks, definedLabels, breakTarget, continueTarget);
 
             case StructuredStatement.Goto jump:
             {
-                if (current is not { } open)
+                if (current is not { } open || builder.IsTerminated(open))
                 {
                     return null;
                 }
@@ -250,7 +275,7 @@ public static class LegacyIrImporter
 
             case StructuredStatement.Break brk:
             {
-                if (current is { } open && breakTarget is { } target)
+                if (current is { } open && !builder.IsTerminated(open) && breakTarget is { } target)
                 {
                     builder.Terminate(open, new SemanticStatement.Branch(target, brk.Evidence));
                 }
@@ -260,7 +285,7 @@ public static class LegacyIrImporter
 
             case StructuredStatement.Continue cont:
             {
-                if (current is { } open && continueTarget is { } target)
+                if (current is { } open && !builder.IsTerminated(open) && continueTarget is { } target)
                 {
                     builder.Terminate(open, new SemanticStatement.Branch(target, cont.Evidence));
                 }
@@ -270,7 +295,7 @@ public static class LegacyIrImporter
 
             case StructuredStatement.If conditional:
             {
-                if (current is not { } open)
+                if (current is not { } open || builder.IsTerminated(open))
                 {
                     return null;
                 }
@@ -280,16 +305,16 @@ public static class LegacyIrImporter
                 var elseEntry = conditional.Else is not null ? builder.NewBlock() : mergeBlock;
                 builder.Terminate(open, new SemanticStatement.ConditionalBranch(conditional.Condition, thenEntry, elseEntry, conditional.Evidence));
 
-                var thenEnd = LowerBlock(conditional.Then, thenEntry, builder, labelBlocks, breakTarget, continueTarget);
-                if (thenEnd is { } openThen)
+                var thenEnd = LowerBlock(conditional.Then, thenEntry, builder, labelBlocks, definedLabels, breakTarget, continueTarget);
+                if (thenEnd is { } openThen && !builder.IsTerminated(openThen))
                 {
                     builder.Terminate(openThen, new SemanticStatement.Branch(mergeBlock, conditional.Evidence));
                 }
 
                 if (conditional.Else is not null)
                 {
-                    var elseEnd = LowerBlock(conditional.Else, elseEntry, builder, labelBlocks, breakTarget, continueTarget);
-                    if (elseEnd is { } openElse)
+                    var elseEnd = LowerBlock(conditional.Else, elseEntry, builder, labelBlocks, definedLabels, breakTarget, continueTarget);
+                    if (elseEnd is { } openElse && !builder.IsTerminated(openElse))
                     {
                         builder.Terminate(openElse, new SemanticStatement.Branch(mergeBlock, conditional.Evidence));
                     }
@@ -300,7 +325,7 @@ public static class LegacyIrImporter
 
             case StructuredStatement.While loop:
             {
-                if (current is not { } open)
+                if (current is not { } open || builder.IsTerminated(open))
                 {
                     return null;
                 }
@@ -311,8 +336,8 @@ public static class LegacyIrImporter
                 builder.Terminate(open, new SemanticStatement.Branch(header, loop.Evidence));
                 builder.Terminate(header, new SemanticStatement.ConditionalBranch(loop.Condition, bodyEntry, exit, loop.Evidence));
 
-                var bodyEnd = LowerBlock(loop.Body, bodyEntry, builder, labelBlocks, breakTarget: exit, continueTarget: header);
-                if (bodyEnd is { } openBody)
+                var bodyEnd = LowerBlock(loop.Body, bodyEntry, builder, labelBlocks, definedLabels, breakTarget: exit, continueTarget: header);
+                if (bodyEnd is { } openBody && !builder.IsTerminated(openBody))
                 {
                     builder.Terminate(openBody, new SemanticStatement.Branch(header, loop.Evidence));
                 }
@@ -322,7 +347,7 @@ public static class LegacyIrImporter
 
             case StructuredStatement.DoWhile loop:
             {
-                if (current is not { } open)
+                if (current is not { } open || builder.IsTerminated(open))
                 {
                     return null;
                 }
@@ -332,8 +357,8 @@ public static class LegacyIrImporter
                 var exit = builder.NewBlock();
                 builder.Terminate(open, new SemanticStatement.Branch(bodyEntry, loop.Evidence));
 
-                var bodyEnd = LowerBlock(loop.Body, bodyEntry, builder, labelBlocks, breakTarget: exit, continueTarget: latch);
-                if (bodyEnd is { } openBody)
+                var bodyEnd = LowerBlock(loop.Body, bodyEntry, builder, labelBlocks, definedLabels, breakTarget: exit, continueTarget: latch);
+                if (bodyEnd is { } openBody && !builder.IsTerminated(openBody))
                 {
                     builder.Terminate(openBody, new SemanticStatement.Branch(latch, loop.Evidence));
                 }
@@ -350,19 +375,42 @@ public static class LegacyIrImporter
     private sealed class LegacyCfgBuilder
     {
         private readonly List<List<SemanticStatement>> _blocks = [];
+        private readonly List<bool> _terminated = [];
 
         public int NewBlock()
         {
             var id = _blocks.Count;
             _blocks.Add([]);
+            _terminated.Add(false);
             return id;
         }
 
-        public void Add(int blockId, SemanticStatement statement) =>
-            _blocks[blockId].Add(statement);
+        public bool IsTerminated(int blockId) => _terminated[blockId];
 
-        public void Terminate(int blockId, SemanticStatement terminator) =>
+        public int StatementCount(int blockId) => _blocks[blockId].Count;
+
+        public void MarkTerminated(int blockId) => _terminated[blockId] = true;
+
+        public void Add(int blockId, SemanticStatement statement)
+        {
+            if (_terminated[blockId])
+            {
+                throw new InvalidDataException($"旧 IR 向已终结基本块 B{blockId} 追加了语句。");
+            }
+
+            _blocks[blockId].Add(statement);
+        }
+
+        public void Terminate(int blockId, SemanticStatement terminator)
+        {
+            if (_terminated[blockId])
+            {
+                throw new InvalidDataException($"旧 IR 基本块 B{blockId} 重复终结。");
+            }
+
             _blocks[blockId].Add(terminator);
+            _terminated[blockId] = true;
+        }
 
         public IEnumerable<SemanticBlock> Finish() =>
             _blocks.Select((statements, id) => new SemanticBlock(id, statements.ToImmutableArray()));

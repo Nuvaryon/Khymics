@@ -22,19 +22,26 @@ internal sealed class ProposalVerifier
     private readonly IInstanceFieldLookup _lookup;
     private readonly TypeKey _context;
     private readonly Func<SemanticExpression, string> _render;
+    private readonly int _pointerSize;
 
     public ProposalVerifier(
         IReadOnlyDictionary<int, SemanticExpression> definitions,
         IAnalystCatalog catalog,
         IInstanceFieldLookup lookup,
         TypeKey context,
-        Func<SemanticExpression, string> render)
+        Func<SemanticExpression, string> render,
+        int pointerSize = 0)
     {
         _definitions = definitions;
         _catalog = catalog;
         _lookup = lookup;
         _context = context;
         _render = render;
+        _pointerSize = pointerSize > 0
+            ? pointerSize
+            : lookup is IAbiLayoutClassifier abi && abi.PointerSize > 0
+                ? abi.PointerSize
+                : 8;
     }
 
     /// <summary>读：提案必须是一次读（字段 / 数组元素 / Length），外层只允许不改位模式的转换。</summary>
@@ -51,7 +58,12 @@ internal sealed class ProposalVerifier
             return Mismatch(residue, access);
         }
 
-        if (residue.Width > 0 && (access.Width <= 0 || residue.Width != access.Width))
+        var isArrayLength = read is SemanticExpression.Field { Key.Name: "Length", Receiver: { } arr }
+            && ManagedArrayType.IsArray(arr.Type);
+        if (residue.Width > 0
+            && (access.Width <= 0
+                || (residue.Width != access.Width
+                    && !(isArrayLength && residue.Width == _pointerSize))))
         {
             return "地址对上了，但宽度不对：残留读 " + residue.Width + " 字节，" + access.Text + " 占 " + access.Width + " 字节。";
         }
@@ -169,13 +181,18 @@ internal sealed class ProposalVerifier
                 case SemanticExpression.RuntimeIntrinsic { Name: "insert.compound_part", Arguments: [var whole, var index, var inserted] }
                     when SemanticConstants.TryInt64(index, out var lane):
                 {
-                    var laneWidth = WidthOf(inserted.Type);
-                    if (laneWidth > 0 && offset == lane * laneWidth && width == laneWidth)
+                    var laneWidth = InstanceWidthOf(inserted.Type);
+                    if (laneWidth <= 0)
+                    {
+                        return null;
+                    }
+
+                    if (offset == lane * laneWidth && width == laneWidth)
                     {
                         return inserted;
                     }
 
-                    if (laneWidth > 0 && offset < (lane + 1) * laneWidth && lane * laneWidth < offset + width)
+                    if (offset < (lane + 1) * laneWidth && lane * laneWidth < offset + width)
                     {
                         return null;
                     }
@@ -186,12 +203,16 @@ internal sealed class ProposalVerifier
 
                 // 每条 lane 都是同一个标量（dup / lane_splat）：任何一条 lane 都是它。
                 case SemanticExpression.RuntimeIntrinsic { Name: "arm64.dup" or "arm64.lane_splat", Arguments: [var scalar, ..] }
-                    when WidthOf(scalar.Type) is var scalarWidth && scalarWidth > 0:
+                    when InstanceWidthOf(scalar.Type) is var scalarWidth && scalarWidth > 0:
                     return width == scalarWidth && offset % scalarWidth == 0 ? scalar : null;
 
                 case SemanticExpression.RuntimeIntrinsic { Name: "load.compound" or "load.unknown" } load:
                 {
-                    var address = Sum(load.Arguments, 0);
+                    if (TryLoadAddress(load) is not { } address)
+                    {
+                        return null;
+                    }
+
                     return new SemanticExpression.RuntimeIntrinsic(
                         "analyst.read",
                         [new SemanticExpression.Constant(address.Offset(offset).ToString(), new TypeConstraint.Unknown(load.Evidence), load.Evidence)],
@@ -254,7 +275,7 @@ internal sealed class ProposalVerifier
             }
 
             if (value is SemanticExpression.Unary { Operator: "cast" or "sign_extend" or "truncate" } unary
-                && WidthOf(unary.Type) == WidthOf(unary.Operand.Type)
+                && WidthOf(unary.Type, _pointerSize) == WidthOf(unary.Operand.Type, _pointerSize)
                 && SameBitCategory(unary.Operand.Type, unary.Type))
             {
                 value = unary.Operand;
@@ -374,7 +395,7 @@ internal sealed class ProposalVerifier
         {
             case SemanticExpression.Field { Key.Name: "Length", Receiver: { } array } length
                 when ManagedArrayType.IsArray(array.Type):
-                return new MemoryAccess(Value(array).Offset(ManagedArrayType.LengthOffset), 4, Describe(length));
+                return new MemoryAccess(Value(array).Offset(ManagedArrayType.LengthOffsetFor(_pointerSize)), 4, Describe(length));
 
             case SemanticExpression.Field { IsStatic: true } field:
                 error = "静态字段 " + field.Key.DeclaringType.Name + "." + field.Key.Name + " 的存储块要经类的 static_fields 取到；这一类改写还不能核对。";
@@ -422,15 +443,32 @@ internal sealed class ProposalVerifier
                     return null;
                 }
 
-                if (!ArrayAddressing.TryElementStride(element.Type, _lookup, _context, out var stride) || stride <= 0)
+                if (!ArrayAddressing.TryElementStride(element.Type, _lookup, _context, out var stride, _pointerSize) || stride <= 0)
                 {
                     error = "量不出 " + Describe(element.Array) + " 的元素大小。";
                     return null;
                 }
 
+                var indexBytes = AddressForm.Of(element.Index, _definitions, _pointerSize).Times(stride);
+                if (element.Array.Type is TypeConstraint.ManagedValue { Type: var fixedKey }
+                    && fixedKey.Name.Contains("e__FixedBuffer", StringComparison.Ordinal))
+                {
+                    if (Location(element.Array, out error) is not { } fixedBuffer)
+                    {
+                        return null;
+                    }
+
+                    return new MemoryAccess(fixedBuffer.Address.Plus(indexBytes), stride, Describe(element));
+                }
+
+                var isHeaderlessBuffer = element.Array.Type is TypeConstraint.NativePointer
+                    || ArrayAddressing.IsNativeArrayValue(element.Array.Type)
+                    || (element.Array.Type is TypeConstraint.ManagedValue { Type: var spanLike }
+                        && ArrayAddressing.IsSpanType(spanLike));
+                var headerOffset = isHeaderlessBuffer ? 0 : ManagedArrayType.VectorOffsetFor(_pointerSize);
                 var address = Value(element.Array)
-                    .Plus(AddressForm.Of(element.Index, _definitions).Times(stride))
-                    .Offset(ManagedArrayType.VectorOffset);
+                    .Plus(indexBytes)
+                    .Offset(headerOffset);
                 return new MemoryAccess(address, stride, Describe(element));
             }
         }
@@ -460,7 +498,7 @@ internal sealed class ProposalVerifier
             && _catalog.IsValueType(pointee, _context) == true)
         {
             var size = _catalog.InstanceSize(pointee, _context) ?? 0;
-            return new MemoryAccess(AddressForm.Of(expression, _definitions), size, Describe(expression));
+            return new MemoryAccess(AddressForm.Of(expression, _definitions, _pointerSize), size, Describe(expression));
         }
 
         return Access(expression, out error);
@@ -468,7 +506,7 @@ internal sealed class ProposalVerifier
 
     /// <summary>指针值的线性形：引用类型之间的转换不改指针本身。</summary>
     private AddressForm Value(SemanticExpression expression) =>
-        AddressForm.Of(StripReferenceCast(expression), _definitions);
+        AddressForm.Of(StripReferenceCast(expression), _definitions, _pointerSize);
 
     private static SemanticExpression StripReferenceCast(SemanticExpression expression)
     {
@@ -485,7 +523,7 @@ internal sealed class ProposalVerifier
     /// 只剥掉严格保持位模式的转换（引用↔引用、同类别且不缩窄宽度的整数/枚举转换）；
     /// 绝不剥掉会修改位模式的浮点↔整数转换或会截断高字节的窄化转换（防静默语义破坏）。
     /// </summary>
-    private static SemanticExpression StripBitPreservingConversion(SemanticExpression expression, int requiredWidth)
+    private SemanticExpression StripBitPreservingConversion(SemanticExpression expression, int requiredWidth)
     {
         while (expression is SemanticExpression.Unary { Operator: "cast" } cast)
         {
@@ -496,8 +534,8 @@ internal sealed class ProposalVerifier
                 break;
             }
 
-            var fromWidth = WidthOf(cast.Operand.Type);
-            var toWidth = WidthOf(cast.Type);
+            var fromWidth = WidthOf(cast.Operand.Type, _pointerSize);
+            var toWidth = WidthOf(cast.Type, _pointerSize);
             if (fromWidth > 0 && toWidth > 0 && toWidth < fromWidth)
             {
                 break;
@@ -514,12 +552,26 @@ internal sealed class ProposalVerifier
         return expression;
     }
 
+    private AddressForm? TryLoadAddress(SemanticExpression.RuntimeIntrinsic load) =>
+        load.Arguments.Length switch
+        {
+            1 => AddressForm.Of(load.Arguments[0], _definitions, _pointerSize),
+            2 => AddressForm.Of(load.Arguments[0], _definitions, _pointerSize).Plus(AddressForm.Of(load.Arguments[1], _definitions, _pointerSize)),
+            _ => null
+        };
+
+    private int InstanceWidthOf(TypeConstraint type) => type switch
+    {
+        TypeConstraint.ManagedValue value => _catalog.InstanceSize(value.Type, _context) ?? 0,
+        _ => WidthOf(type, _pointerSize)
+    };
+
     public AddressForm Sum(ImmutableArray<SemanticExpression> parts, int skip)
     {
         var address = AddressForm.Zero;
         for (var index = skip; index < parts.Length; index++)
         {
-            address = address.Plus(AddressForm.Of(parts[index], _definitions));
+            address = address.Plus(AddressForm.Of(parts[index], _definitions, _pointerSize));
         }
 
         return address;
@@ -551,13 +603,13 @@ internal sealed class ProposalVerifier
         _ => null
     };
 
-    public static int WidthOf(TypeConstraint type) => type switch
+    public static int WidthOf(TypeConstraint type, int pointerSize = 8) => type switch
     {
         TypeConstraint.Integer { Width: 1 } => 1,
         TypeConstraint.Integer integer => Math.Max(1, integer.Width / 8),
-        TypeConstraint.Float floating => floating.Width / 8,
+        TypeConstraint.Float floating => Math.Max(1, floating.Width / 8),
         TypeConstraint.Enum enumeration => Math.Max(1, enumeration.Underlying.Width / 8),
-        TypeConstraint.ManagedReference or TypeConstraint.NativePointer or TypeConstraint.ManagedByRef => 8,
+        TypeConstraint.ManagedReference or TypeConstraint.NativePointer or TypeConstraint.ManagedByRef => pointerSize > 0 ? pointerSize : 8,
         _ => 0
     };
 

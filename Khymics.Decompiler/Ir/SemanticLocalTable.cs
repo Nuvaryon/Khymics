@@ -53,12 +53,12 @@ public sealed class SemanticLocalTable
         var enclosingBuckets = new HashSet<int> { 0 };
         void ScanStatements(IEnumerable<SemanticStatement> statements, int currentBucket)
         {
-            var added = enclosingBuckets.Add(currentBucket);
+            var added = currentBucket >= 0 && enclosingBuckets.Add(currentBucket);
             foreach (var statement in statements)
             {
                 if (statement is SemanticStatement.Assign { Target: SemanticExpression.Local defined })
                 {
-                    ObserveLocal(defined, isCaptured: captured.Contains(defined.Id));
+                    ObserveLocal(defined, isCaptured: captured.Contains(defined.Id), allowRefLocal: true);
                 }
 
                 ScanExpressions(SemanticExpressionWalk.Roots(statement), currentBucket);
@@ -67,6 +67,25 @@ public sealed class SemanticLocalTable
             if (added)
             {
                 enclosingBuckets.Remove(currentBucket);
+            }
+        }
+
+        void MarkCapturedIfEnclosing(int localId, int currentBucket)
+        {
+            var bucket = SemanticLocalRenumbering.Bucket(localId);
+            if (bucket != currentBucket && enclosingBuckets.Contains(bucket))
+            {
+                captured.Add(localId);
+            }
+        }
+
+        void PushChildren(SemanticExpression expr, Stack<SemanticExpression> stack, List<SemanticExpression> children)
+        {
+            children.Clear();
+            children.AddRange(SemanticExpressionWalk.Children(expr));
+            for (var i = children.Count - 1; i >= 0; i--)
+            {
+                stack.Push(children[i]);
             }
         }
 
@@ -85,37 +104,71 @@ public sealed class SemanticLocalTable
                 switch (expr)
                 {
                     case SemanticExpression.Local local:
-                        if (SemanticLocalRenumbering.Bucket(local.Id) != currentBucket
-                            && enclosingBuckets.Contains(SemanticLocalRenumbering.Bucket(local.Id)))
-                        {
-                            captured.Add(local.Id);
-                        }
-
+                        MarkCapturedIfEnclosing(local.Id, currentBucket);
+                        ObserveLocal(local, isCaptured: captured.Contains(local.Id), allowRefLocal: false);
                         break;
                     case SemanticExpression.AddressOf { Target: SemanticExpression.Local addressed }:
-                        ObserveLocal(addressed, isCaptured: captured.Contains(addressed.Id));
-                        if (SemanticLocalRenumbering.Bucket(addressed.Id) != currentBucket
-                            && enclosingBuckets.Contains(SemanticLocalRenumbering.Bucket(addressed.Id)))
+                        MarkCapturedIfEnclosing(addressed.Id, currentBucket);
+                        ObserveLocal(addressed, isCaptured: captured.Contains(addressed.Id), allowRefLocal: false);
+                        break;
+                    case SemanticExpression.Call call:
+                        if (call.StructureReturn is SemanticExpression.Local callSret)
                         {
-                            captured.Add(addressed.Id);
+                            MarkCapturedIfEnclosing(callSret.Id, currentBucket);
+                            ObserveLocal(callSret, isCaptured: captured.Contains(callSret.Id), allowRefLocal: false);
                         }
 
+                        if (!call.ParameterTypes.IsDefaultOrEmpty)
+                        {
+                            var count = Math.Min(call.Arguments.Length, call.ParameterTypes.Length);
+                            for (var i = 0; i < count; i++)
+                            {
+                                if (call.ParameterTypes[i] is TypeConstraint.ManagedByRef { Direction: not ByRefDirection.In }
+                                    && call.Arguments[i] is SemanticExpression.Local byRefArg)
+                                {
+                                    MarkCapturedIfEnclosing(byRefArg.Id, currentBucket);
+                                    ObserveLocal(byRefArg, isCaptured: captured.Contains(byRefArg.Id), allowRefLocal: false);
+                                }
+                            }
+                        }
+
+                        PushChildren(call, stack, children);
+                        break;
+                    case SemanticExpression.NewObject created:
+                        if (!created.ParameterTypes.IsDefaultOrEmpty)
+                        {
+                            var count = Math.Min(created.Arguments.Length, created.ParameterTypes.Length);
+                            for (var i = 0; i < count; i++)
+                            {
+                                if (created.ParameterTypes[i] is TypeConstraint.ManagedByRef { Direction: not ByRefDirection.In }
+                                    && created.Arguments[i] is SemanticExpression.Local byRefArg)
+                                {
+                                    MarkCapturedIfEnclosing(byRefArg.Id, currentBucket);
+                                    ObserveLocal(byRefArg, isCaptured: captured.Contains(byRefArg.Id), allowRefLocal: false);
+                                }
+                            }
+                        }
+
+                        PushChildren(created, stack, children);
+                        break;
+                    case SemanticExpression.RuntimeIntrinsic intrinsic:
+                        if (intrinsic.StructureReturn is SemanticExpression.Local intrinsicSret)
+                        {
+                            MarkCapturedIfEnclosing(intrinsicSret.Id, currentBucket);
+                            ObserveLocal(intrinsicSret, isCaptured: captured.Contains(intrinsicSret.Id), allowRefLocal: false);
+                        }
+
+                        PushChildren(intrinsic, stack, children);
                         break;
                     case SemanticExpression.Lambda lambda:
                         System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
                         var lambdaBucket = lambda.Graph is { } graph
-                            ? SemanticLocalRenumbering.OwnBucket(graph)
-                            : InferBodyBucket(lambda.Body);
-                        ScanStatements(lambda.BodyStatements, lambdaBucket >= 0 ? lambdaBucket : currentBucket + 1);
+                            ? SemanticLocalRenumbering.InferOwnBucket(graph, enclosingBuckets)
+                            : InferBodyBucket(lambda.Body, enclosingBuckets);
+                        ScanStatements(lambda.BodyStatements, lambdaBucket >= 0 ? lambdaBucket : -1);
                         break;
                     default:
-                        children.Clear();
-                        children.AddRange(SemanticExpressionWalk.Children(expr));
-                        for (var i = children.Count - 1; i >= 0; i--)
-                        {
-                            stack.Push(children[i]);
-                        }
-
+                        PushChildren(expr, stack, children);
                         break;
                 }
             }
@@ -135,7 +188,9 @@ public sealed class SemanticLocalTable
         }
     }
 
-    private static int InferBodyBucket(ImmutableArray<SemanticStatement> body)
+    private static int InferBodyBucket(
+        ImmutableArray<SemanticStatement> body,
+        IReadOnlySet<int> enclosingBuckets)
     {
         var own = -1;
         foreach (var statement in body)
@@ -143,9 +198,29 @@ public sealed class SemanticLocalTable
             if (statement is SemanticStatement.Assign { Target: SemanticExpression.Local { Id: >= SemanticLocalRenumbering.NestedBase } local })
             {
                 var bucket = SemanticLocalRenumbering.Bucket(local.Id);
-                if (bucket > own)
+                if (!enclosingBuckets.Contains(bucket) && bucket > own)
                 {
                     own = bucket;
+                }
+            }
+        }
+
+        if (own >= 0)
+        {
+            return own;
+        }
+
+        foreach (var statement in body)
+        {
+            foreach (var expr in SemanticExpressionWalk.Evaluated(statement))
+            {
+                if (expr is SemanticExpression.Local { Id: >= SemanticLocalRenumbering.NestedBase } local)
+                {
+                    var bucket = SemanticLocalRenumbering.Bucket(local.Id);
+                    if (!enclosingBuckets.Contains(bucket) && bucket > own)
+                    {
+                        own = bucket;
+                    }
                 }
             }
         }
@@ -153,9 +228,10 @@ public sealed class SemanticLocalTable
         return own;
     }
 
-    private void ObserveLocal(SemanticExpression.Local local, bool isCaptured)
+    private void ObserveLocal(SemanticExpression.Local local, bool isCaptured, bool allowRefLocal)
     {
-        var isRef = local.Type is TypeConstraint.ManagedByRef;
+        local = local.WithoutRefinement();
+        var isRef = allowRefLocal && local.Type is TypeConstraint.ManagedByRef;
         if (_symbols.TryGetValue(local.Id, out var existing))
         {
             var nextType = existing.DeclaredType;

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
+using System.Text;
 
 namespace Khymics.Decompiler.Model;
 
@@ -40,7 +41,7 @@ public sealed class CanonicalSymbolTable
     private readonly ConcurrentDictionary<TypeId, TypeKey> _idToType = new();
     private readonly ConcurrentDictionary<FieldCanonicalKey, FieldId> _fieldToId = new();
     private readonly ConcurrentDictionary<FieldId, FieldKey> _idToField = new();
-    private readonly ConcurrentDictionary<MethodCanonicalKey, MethodId> _methodToId = new();
+    private readonly ConcurrentDictionary<MethodSignatureKey, MethodBucket> _methodBuckets = new();
     private readonly ConcurrentDictionary<MethodId, MethodKey> _idToMethod = new();
 
     private int _nextTypeId;
@@ -49,25 +50,44 @@ public sealed class CanonicalSymbolTable
 
     private readonly record struct FieldCanonicalKey(TypeId DeclaringType, string Name);
 
-    private readonly record struct MethodCanonicalKey(
+    private readonly record struct MethodSignatureKey(
         TypeId DeclaringType,
         string Name,
         int GenericArity,
-        uint? Token,
         ImmutableArray<TypeId> GenericArguments)
     {
-        public bool Equals(MethodCanonicalKey other) =>
+        public bool Equals(MethodSignatureKey other) =>
             DeclaringType == other.DeclaringType
             && string.Equals(Name, other.Name, StringComparison.Ordinal)
             && GenericArity == other.GenericArity
-            && Token == other.Token
             && (GenericArguments.IsDefaultOrEmpty
                 ? other.GenericArguments.IsDefaultOrEmpty
                 : !other.GenericArguments.IsDefaultOrEmpty
                     && GenericArguments.AsSpan().SequenceEqual(other.GenericArguments.AsSpan()));
 
-        public override int GetHashCode() =>
-            HashCode.Combine(DeclaringType, Name, GenericArity, Token, GenericArguments.IsDefault ? 0 : GenericArguments.Length);
+        public override int GetHashCode()
+        {
+            var hash = new HashCode();
+            hash.Add(DeclaringType);
+            hash.Add(Name, StringComparer.Ordinal);
+            hash.Add(GenericArity);
+            if (!GenericArguments.IsDefaultOrEmpty)
+            {
+                foreach (var arg in GenericArguments)
+                {
+                    hash.Add(arg);
+                }
+            }
+
+            return hash.ToHashCode();
+        }
+    }
+
+    private sealed class MethodBucket
+    {
+        public readonly object Gate = new();
+        public readonly Dictionary<uint, MethodId> ByToken = [];
+        public MethodId? TokenlessId;
     }
 
     public static string NormalizeAssembly(string? assembly)
@@ -91,20 +111,122 @@ public sealed class CanonicalSymbolTable
     public static TypeKey NormalizeTypeKey(TypeKey type)
     {
         var assembly = NormalizeAssembly(type.Assembly);
-        var ns = type.Namespace ?? string.Empty;
-        var name = type.Name ?? string.Empty;
-        if (type.Arguments.IsDefaultOrEmpty)
+        var ns = StripPrintedTypeArguments(type.Namespace ?? string.Empty);
+        var name = StripPrintedTypeArguments(type.Name ?? string.Empty);
+        var args = type.Arguments;
+
+        var combined = string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
+        combined = ReplacePlusOutsideBrackets(combined);
+        var split = LastTopLevelDot(combined);
+        var normalizedNs = split >= 0 ? combined[..split] : string.Empty;
+        var normalizedName = split >= 0 ? combined[(split + 1)..] : combined;
+
+        if (args.IsDefaultOrEmpty)
         {
-            return new TypeKey(assembly, ns, name);
+            return new TypeKey(assembly, normalizedNs, normalizedName);
         }
 
-        var builder = ImmutableArray.CreateBuilder<TypeKey>(type.Arguments.Length);
-        foreach (var argument in type.Arguments)
+        var builder = ImmutableArray.CreateBuilder<TypeKey>(args.Length);
+        foreach (var argument in args)
         {
             builder.Add(NormalizeTypeKey(argument));
         }
 
-        return new TypeKey(assembly, ns, name, builder.MoveToImmutable());
+        return new TypeKey(assembly, normalizedNs, normalizedName, builder.MoveToImmutable());
+    }
+
+    private static string StripPrintedTypeArguments(string text)
+    {
+        if (!text.Contains('<', StringComparison.Ordinal))
+        {
+            return text;
+        }
+
+        var builder = new StringBuilder(text.Length);
+        var index = 0;
+        while (index < text.Length)
+        {
+            if (text[index] == '<' && index > 0 && text[index - 1] is not ('.' or '+'))
+            {
+                var depth = 0;
+                var end = index;
+                for (; end < text.Length; end++)
+                {
+                    if (text[end] == '<')
+                    {
+                        depth++;
+                    }
+                    else if (text[end] == '>')
+                    {
+                        depth--;
+                        if (depth == 0)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                if (end < text.Length
+                    && depth == 0
+                    && (end + 1 == text.Length || text[end + 1] is '.' or '+' or '['))
+                {
+                    index = end + 1;
+                    continue;
+                }
+            }
+
+            builder.Append(text[index]);
+            index++;
+        }
+
+        return builder.ToString();
+    }
+
+    private static string ReplacePlusOutsideBrackets(string text)
+    {
+        if (!text.Contains('+'))
+        {
+            return text;
+        }
+
+        var chars = text.ToCharArray();
+        var angleDepth = 0;
+        var squareDepth = 0;
+        for (var i = 0; i < chars.Length; i++)
+        {
+            switch (chars[i])
+            {
+                case '<': angleDepth++; break;
+                case '>': if (angleDepth > 0) angleDepth--; break;
+                case '[': squareDepth++; break;
+                case ']': if (squareDepth > 0) squareDepth--; break;
+                case '+' when angleDepth == 0 && squareDepth == 0:
+                    chars[i] = '.';
+                    break;
+            }
+        }
+
+        return new string(chars);
+    }
+
+    private static int LastTopLevelDot(string text)
+    {
+        var angleDepth = 0;
+        var squareDepth = 0;
+        for (var i = text.Length - 1; i >= 0; i--)
+        {
+            switch (text[i])
+            {
+                case '>': angleDepth++; break;
+                case '<': if (angleDepth > 0) angleDepth--; break;
+                case ']': squareDepth++; break;
+                case '[': if (squareDepth > 0) squareDepth--; break;
+                case '.' when angleDepth == 0 && squareDepth == 0:
+                    return i;
+            }
+        }
+
+        return -1;
     }
 
     public TypeId InternType(TypeKey type)
@@ -156,20 +278,50 @@ public sealed class CanonicalSymbolTable
         var argIds = method.Arguments.IsDefaultOrEmpty
             ? ImmutableArray<TypeId>.Empty
             : [.. method.Arguments.Select(InternType)];
-        var key = new MethodCanonicalKey(declaringId, method.Name ?? string.Empty, method.GenericArity, method.Token, argIds);
-        if (_methodToId.TryGetValue(key, out var existing))
+        var signature = new MethodSignatureKey(declaringId, method.Name ?? string.Empty, method.GenericArity, argIds);
+        var bucket = _methodBuckets.GetOrAdd(signature, static _ => new MethodBucket());
+        lock (bucket.Gate)
         {
-            return existing;
-        }
+            if (method.Token is { } token)
+            {
+                if (bucket.ByToken.TryGetValue(token, out var existing))
+                {
+                    return existing;
+                }
 
-        var allocated = new MethodId(Interlocked.Increment(ref _nextMethodId));
-        var actual = _methodToId.GetOrAdd(key, allocated);
-        if (actual == allocated)
-        {
-            _idToMethod[actual] = method;
-        }
+                // 若该签名此前仅有一个无 token 占位且尚无其他带 token 重载，则单调晋升该 ID。
+                // 保留 TokenlessId 指向 soleTokenless，确保后续有更多重载再以 Token == null 查询时仍保持严格幂等。
+                if (bucket.ByToken.Count == 0 && bucket.TokenlessId is { } soleTokenless)
+                {
+                    bucket.ByToken[token] = soleTokenless;
+                    _idToMethod[soleTokenless] = method;
+                    return soleTokenless;
+                }
 
-        return actual;
+                var allocated = new MethodId(Interlocked.Increment(ref _nextMethodId));
+                bucket.ByToken[token] = allocated;
+                _idToMethod[allocated] = method;
+                return allocated;
+            }
+
+            if (bucket.TokenlessId is { } existingTokenless)
+            {
+                return existingTokenless;
+            }
+
+            // 仅当该签名下恰有唯一带 token 方法（无重载歧义）时才与无 token 查询统一，并记忆为 TokenlessId 以维持幂等。
+            if (bucket.ByToken.Count == 1)
+            {
+                var sole = bucket.ByToken.Values.First();
+                bucket.TokenlessId = sole;
+                return sole;
+            }
+
+            var tokenlessId = new MethodId(Interlocked.Increment(ref _nextMethodId));
+            bucket.TokenlessId = tokenlessId;
+            _idToMethod[tokenlessId] = method;
+            return tokenlessId;
+        }
     }
 
     public bool TryGetType(TypeId id, out TypeKey type) => _idToType.TryGetValue(id, out type);
@@ -181,4 +333,6 @@ public sealed class CanonicalSymbolTable
     public bool SameType(TypeKey left, TypeKey right) => InternType(left) == InternType(right);
 
     public bool SameField(FieldKey left, FieldKey right) => InternField(left) == InternField(right);
+
+    public bool SameMethod(MethodKey left, MethodKey right) => InternMethod(left) == InternMethod(right);
 }

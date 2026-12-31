@@ -127,6 +127,11 @@ public sealed class LinearForm : IEquatable<LinearForm>
 
     private LinearForm Combine(LinearForm other, long sign)
     {
+        if (Width != other.Width)
+        {
+            throw new ArgumentException($"LinearForm 宽度不匹配：{Width} 与 {other.Width}。", nameof(other));
+        }
+
         var builder = Terms.ToBuilder();
         foreach (var (root, coefficient) in other.Terms)
         {

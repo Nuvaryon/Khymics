@@ -2,6 +2,8 @@ using Khymics.Decompiler.Benchmarking;
 using Khymics.Decompiler.Binary;
 using Khymics.Decompiler.Compatibility;
 using Khymics.Decompiler.Disassembly;
+using Khymics.Decompiler.Dynamic;
+using Khymics.Decompiler.Dynamic.Unicorn;
 using System.Buffers.Binary;
 using Khymics.Decompiler.Emit;
 using Khymics.Decompiler.Ir;
@@ -14,6 +16,7 @@ using Khymics.Decompiler.Verification;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Khymics.Decompiler.Cli;
 
@@ -24,6 +27,12 @@ internal static class Program
 
     private static readonly JsonSerializerOptions CaseInsensitiveJsonOptions =
         new() { PropertyNameCaseInsensitive = true };
+
+    private static readonly JsonSerializerOptions RuntimeFactsJsonOptions = new()
+    {
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
 
     /// <summary>导出时单个方法的时间预算；到期按"该方法失败"记账，不拖垮整个镜像。</summary>
     private static readonly TimeSpan ExportMethodTimeBudget = TimeSpan.FromMinutes(5);
@@ -72,6 +81,8 @@ internal static class Program
             "benchmark" => RunBenchmark(args),
             "cutover" => Cutover(args),
             "core-status" => CoreStatus(args),
+            "unicorn-status" => UnicornStatus(),
+            "probe-helpers" => ProbeHelpers(args),
             _ => throw new ArgumentException($"未知命令：{args[0]}")
         };
     }
@@ -375,15 +386,32 @@ internal static class Program
     {
         if (args.Length != 4)
         {
-            throw new ArgumentException("用法：disasm <ELF> <起始地址(0x…)> <指令条数>");
+            throw new ArgumentException("用法：disasm <二进制镜像> <起始地址(0x…)> <指令条数>");
         }
 
-        var image = ElfImage.Load(args[1]);
+        var image = BinaryImageLoader.Load(args[1]);
+        using var target = BinaryTargetFactory.Create(image);
+        if (target.Decoder is null)
+        {
+            Console.Error.WriteLine(target.UnsupportedIsaReason ?? $"暂不支持架构 {image.Architecture} 的反汇编。");
+            return 2;
+        }
+
         var start = ParseUnsigned(args[2]);
         var count = checked((int)ParseUnsigned(args[3]));
-        var code = image.ReadBytes(start, count * 4);
-        using var decoder = new CapstoneArm64Decoder();
-        var decoded = decoder.Decode(code.Span, start, count);
+        var stride = image.Architecture is BinaryArchitecture.X64 or BinaryArchitecture.X86
+            ? 15
+            : Math.Max(target.AbiSpec.InstructionAlignment, 4);
+        var requestedBytes = checked(count * stride);
+        var readStart = image.Architecture == BinaryArchitecture.Arm32 ? (start & ~1UL) : start;
+        var availableBytes = image.ReadableMemoryRanges
+            .Where(range => range.ContainsFileAddress(readStart))
+            .Select(range => range.FileSize - (readStart - range.VirtualAddress))
+            .DefaultIfEmpty((ulong)requestedBytes)
+            .Max();
+        var readBytes = (int)Math.Min((ulong)requestedBytes, availableBytes);
+        var code = image.ReadBytes(readStart, Math.Max(readBytes, 1));
+        var decoded = target.Decoder.Decode(code.Span, start, count);
         foreach (var instruction in decoded.Instructions)
         {
             Console.WriteLine(
@@ -889,10 +917,10 @@ internal static class Program
         if (args.Length is < 3 or > 5)
         {
             throw new ArgumentException(
-                "用法：eh-audit <ELF> <script.json> [镜像名] [方法地址]");
+                "用法：eh-audit <二进制镜像> <script.json> [镜像名] [方法地址]");
         }
 
-        var image = ElfImage.Load(args[1]);
+        var image = BinaryImageLoader.Load(args[1]);
         var imageName = args.Length >= 4 ? args[3] : "Assembly-CSharp.dll";
         if (args.Length >= 5)
         {
@@ -1032,8 +1060,13 @@ internal static class Program
     /// 这个受保护区间里有没有调用指令。C++ 异常只由调用发起，所以不含调用的区间不可能抛；
     /// 用它核对"只给以调用收尾的块连异常边"这条收紧是否会漏掉真实的落地点。
     /// </summary>
-    private static bool ContainsCall(ElfImage image, LsdaCallSite site)
+    private static bool ContainsCall(IBinaryImage image, LsdaCallSite site)
     {
+        if (image.Architecture != BinaryArchitecture.AArch64)
+        {
+            return false;
+        }
+
         for (var address = site.Start; address + sizeof(uint) <= site.End; address += sizeof(uint))
         {
             uint word;
@@ -1064,11 +1097,16 @@ internal static class Program
     /// 体内跟，遇到别的指令立刻停下——多跟一步都是猜。
     /// </summary>
     private static ulong FoldLandingPad(
-        ElfImage image,
+        IBinaryImage image,
         ulong landingPad,
         ulong functionStart,
         ulong functionEnd)
     {
+        if (image.Architecture != BinaryArchitecture.AArch64)
+        {
+            return landingPad;
+        }
+
         var visited = new HashSet<ulong>();
         var current = landingPad;
         while (visited.Add(current))
@@ -1110,7 +1148,7 @@ internal static class Program
     /// 那就得按汇合点而不是按落地点来归并。
     /// </summary>
     private static int ExceptionAuditDetail(
-        ElfImage image,
+        IBinaryImage image,
         string scriptPath,
         string imageName,
         string addressText)
@@ -1367,13 +1405,7 @@ internal static class Program
         Console.WriteLine($"桩 {clock.Elapsed.TotalSeconds:F1} 秒");
 
         var parseOptions = new Microsoft.CodeAnalysis.CSharp.CSharpParseOptions(Microsoft.CodeAnalysis.CSharp.LanguageVersion.Latest);
-        var trees = Directory.EnumerateFiles(output, "*.cs", SearchOption.AllDirectories)
-            .AsParallel()
-            .Select(file => Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(File.ReadAllText(file), parseOptions, file))
-            .ToList();
-        var workTrees = new List<Microsoft.CodeAnalysis.SyntaxTree>(trees.Count + companions.Count);
-        workTrees.AddRange(trees);
-        workTrees.AddRange(companions);
+        var trees = BuildExportWorkTrees(output, companions, parseOptions, out _, out _);
 
         if (runFix)
         {
@@ -1381,18 +1413,18 @@ internal static class Program
                 ? ExportCompileFixMode.AllowLossy
                 : ExportCompileFixMode.SafeOnly;
             var modifiedPaths = new HashSet<string>(StringComparer.Ordinal);
-            Console.WriteLine($"访问性放宽：{Khymics.Decompiler.Emit.ExportAccessWidening.Apply(workTrees, references, tree => { if (!ExportStubReferences.IsCompanion(tree)) { modifiedPaths.Add(tree.FilePath); } })} 处声明");
-            Console.WriteLine($"按编译诊断补写（{fixMode}）：{Khymics.Decompiler.Emit.ExportCompileFixes.Apply(workTrees, references, tree => { if (!ExportStubReferences.IsCompanion(tree)) { modifiedPaths.Add(tree.FilePath); } }, fixMode)} 处（{clock.Elapsed.TotalSeconds:F1} 秒）");
-            foreach (var tree in workTrees)
+            Console.WriteLine($"访问性放宽：{Khymics.Decompiler.Emit.ExportAccessWidening.Apply(trees, references, tree => { if (IsEditableExportTree(tree)) { modifiedPaths.Add(tree.FilePath); } })} 处声明");
+            Console.WriteLine($"按编译诊断补写（{fixMode}）：{Khymics.Decompiler.Emit.ExportCompileFixes.Apply(trees, references, tree => { if (IsEditableExportTree(tree)) { modifiedPaths.Add(tree.FilePath); } }, fixMode)} 处（{clock.Elapsed.TotalSeconds:F1} 秒）");
+            foreach (var tree in trees)
             {
-                if (!ExportStubReferences.IsCompanion(tree) && modifiedPaths.Contains(tree.FilePath))
+                if (IsEditableExportTree(tree) && modifiedPaths.Contains(tree.FilePath))
                 {
                     File.WriteAllText(tree.FilePath, tree.GetRoot().ToFullString());
                 }
             }
         }
 
-        var errors = Khymics.Decompiler.Emit.ExportCompileFixes.Errors(workTrees, output, references);
+        var errors = Khymics.Decompiler.Emit.ExportCompileFixes.Errors(trees, output, references);
         Console.WriteLine($"编译 {clock.Elapsed.TotalSeconds:F1} 秒，错误 {errors.Count}");
         File.WriteAllLines(output.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + ".selfaudit", errors);
         return errors.Count == 0 ? 0 : 2;
@@ -1500,7 +1532,7 @@ internal static class Program
                 }
 
                 ownedContainer = ResolvedGameInput.ResolveContainer(positional[1]);
-                elfPath = ownedContainer.ElfPath;
+                elfPath = ownedContainer.BinaryPath;
                 metadataPath = ownedContainer.MetadataPath;
                 scriptJsonPath = ownedContainer.ScriptJsonPath;
                 outputRoot = Path.GetFullPath(positional[2]);
@@ -1508,8 +1540,15 @@ internal static class Program
                 profilePath = ParseProfileArg(positional.Count >= 5 ? positional[4] : "auto");
                 filterSpec = positional.Count >= 6 ? positional[5] : null;
                 solutionName = ownedContainer.DisplayName;
-                Console.WriteLine($"一键解析输入：{ownedContainer.DisplayName} -> ELF={Path.GetFileName(elfPath)}, metadata={Path.GetFileName(metadataPath)}"
+                Console.WriteLine($"一键解析输入：{ownedContainer.DisplayName} -> Binary={Path.GetFileName(elfPath)}, metadata={Path.GetFileName(metadataPath)}"
                     + (scriptJsonPath is not null ? $", script={Path.GetFileName(scriptJsonPath)}" : "（无 script.json，独立发现方法表）"));
+                if (BinaryImageLoader.TrySniffFile(elfPath, out var sniffed)
+                    && (sniffed.Format != BinaryFormat.Elf || sniffed.Architecture != BinaryArchitecture.AArch64))
+                {
+                    throw new NotSupportedException(
+                        $"已识别输入二进制 {Path.GetFileName(elfPath)}（{sniffed.Format}/{sniffed.Architecture}），"
+                        + "完整原生反编译导出将于 M2/M6 支持；当前仅支持 AArch64 ELF 反编译导出。");
+                }
             }
             else if (positional.Count >= 4 && !IsScriptJsonArg(positional[3]))
             {
@@ -1714,61 +1753,33 @@ internal static class Program
 
         var projectEntries = new List<(string Name, string RelativeCsprojPath)>();
         var peerCompilations = new Dictionary<string, Microsoft.CodeAnalysis.MetadataReference>(StringComparer.OrdinalIgnoreCase);
-        var assembliesWithIntrinsics = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var exitCode = 0;
         var projectNames = orderedImages
             .ToDictionary(
                 img => img,
-                img => ExportProjectWriter.SafeFileName(img.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? img[..^4] : img, "ExportedAssembly"),
+                ExportProjectWriter.ProjectAssemblyName,
                 StringComparer.OrdinalIgnoreCase);
 
         foreach (var imageName in orderedImages)
         {
             var projName = projectNames[imageName];
             var subDir = Path.Combine(outputRoot, projName);
-            var peerImages = plan.PeerDependencies.TryGetValue(imageName, out var foundPeers) ? foundPeers : [];
-            var peerCsprojRefs = peerImages
+            var transitivePeers = plan.TransitivePeers(imageName);
+            var peerCsprojRefs = transitivePeers
                 .Select(other => Path.Combine("..", projectNames[other], $"{projectNames[other]}.csproj"))
                 .ToList();
-            var asmdefRefs = peerImages
+            var asmdefRefs = transitivePeers
                 .Select(other => projectNames[other])
                 .ToList();
 
-            var peerRefs = new List<Microsoft.CodeAnalysis.MetadataReference>(peerImages.Count);
-            foreach (var peer in peerImages)
+            var peerRefs = new List<Microsoft.CodeAnalysis.MetadataReference>(transitivePeers.Count);
+            foreach (var peer in transitivePeers)
             {
                 if (peerCompilations.TryGetValue(peer, out var peerRef))
                 {
                     peerRefs.Add(peerRef);
                 }
             }
-
-            // 计算传递依赖闭包：若任意直接或传递依赖的已导出同级程序集写出了 Il2CppIntrinsics.g.cs
-            // 且对当前程序集授了 InternalsVisibleTo，当前程序集直接可见其 Il2CppIntrinsics，不必重复写出避免 CS0433。
-            var transitivePeers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var peerQueue = new Queue<string>(peerImages);
-            while (peerQueue.Count > 0)
-            {
-                var p = peerQueue.Dequeue();
-                if (!transitivePeers.Add(p))
-                {
-                    continue;
-                }
-
-                if (plan.PeerDependencies.TryGetValue(p, out var nextPeers))
-                {
-                    foreach (var np in nextPeers)
-                    {
-                        peerQueue.Enqueue(np);
-                    }
-                }
-            }
-
-            var inheritsIntrinsics = transitivePeers.Any(peer =>
-                assembliesWithIntrinsics.Contains(peer)
-                && model.Images.FirstOrDefault(i => string.Equals(i.Name, peer, StringComparison.OrdinalIgnoreCase)) is { } peerImg
-                && friendMap.TryGetValue(peerImg.Index, out var peerFriends)
-                && FriendAssemblies.Grants(peerFriends, projName));
 
             session.SelectImage(imageName);
             var rc = ExportSingleAssemblyCore(
@@ -1793,13 +1804,7 @@ internal static class Program
                 sharedStubSession: sharedStubSession,
                 peerReferences: peerRefs,
                 sharedStubRelativeHintPath: sharedStubEmitted ? Path.Combine("..", "Refs", "Il2CppStubs.dll") : null,
-                skipIntrinsicsBecauseInherited: inheritsIntrinsics,
-                out var emittedIntrinsics,
                 out var compiledAssemblyReference);
-            if (emittedIntrinsics)
-            {
-                assembliesWithIntrinsics.Add(imageName);
-            }
 
             if (compiledAssemblyReference is not null)
             {
@@ -1828,31 +1833,59 @@ internal static class Program
 
     internal static bool IsUserAssemblyName(string name)
     {
-        if (string.IsNullOrWhiteSpace(name) || string.Equals(name, "__Generated", StringComparison.Ordinal))
+        if (string.IsNullOrWhiteSpace(name))
         {
             return false;
         }
 
-        if (name.StartsWith("Assembly-CSharp", StringComparison.OrdinalIgnoreCase))
+        var stem = name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+            ? name[..^4]
+            : name;
+
+        if (stem.Equals("__Generated", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (stem.Equals("Assembly-CSharp", StringComparison.OrdinalIgnoreCase)
+            || stem.StartsWith("Assembly-CSharp-", StringComparison.OrdinalIgnoreCase)
+            || stem.StartsWith("Assembly-CSharp.", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
-        string[] frameworkAndSdkPrefixes =
+        string[] exactOrChildNamespaceStems =
         [
-            "mscorlib", "netstandard", "System", "Mono.", "Microsoft.", "I18N", "Accessibility",
-            "UnityEngine", "UnityEditor", "Unity.", "Burst.", "Addressables",
-            "Newtonsoft.", "Firebase.", "Google.", "DOTween", "DG.Tweening", "PrimeTween", "LitMotion",
-            "TMPro", "TextMeshPro", "Cinemachine", "UniTask", "Cysharp.", "ZString", "R3", "UniRx",
-            "Sirenix.", "Odin", "Spine", "FMOD", "Mirror", "Photon", "PlayFab", "Facebook.", "Sentry",
+            "mscorlib", "netstandard", "System", "I18N", "Accessibility",
+            "UnityEngine", "UnityEditor", "Addressables",
+            "DOTween", "DOTweenPro", "DG.Tweening", "PrimeTween", "LitMotion",
+            "TMPro", "TextMeshPro", "Cinemachine", "UniTask", "ZString", "R3", "UniRx",
+            "Odin", "OdinSerializer", "Spine", "FMOD", "FMODUnity", "Mirror", "Photon", "PlayFab", "Sentry",
             "Protobuf", "MessagePack", "MemoryPack", "FlatBuffers", "LitJson",
             "Zenject", "VContainer", "HybridCLR", "XLua", "Puerts", "BestHTTP",
-            "AppsFlyer", "Adjust", "IronSource", "MaxSdk", "AppLovin", "ByteDance.", "OneSignal",
-            "Purchasing.", "InAppPurchasing", "Analytics.", "NaughtyAttributes", "MoreMountains.",
-            "Feel.", "EasySave", "ES3", "AstarPathfinding", "Pathfinding.", "Rewired", "InControl",
-            "LeanTouch", "I2.", "Localization"
+            "AppsFlyer", "Adjust", "IronSource", "MaxSdk", "AppLovin", "OneSignal",
+            "InAppPurchasing", "NaughtyAttributes",
+            "EasySave", "ES3", "AstarPathfinding", "Rewired", "InControl",
+            "LeanTouch", "Localization"
         ];
-        return !frameworkAndSdkPrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+        if (exactOrChildNamespaceStems.Any(entry =>
+            stem.Equals(entry, StringComparison.OrdinalIgnoreCase)
+            || stem.StartsWith(entry + ".", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        string[] namespacePrefixes =
+        [
+            "Mono.", "Microsoft.", "Unity.", "Burst.",
+            "Newtonsoft.", "Firebase.", "Google.", "Cysharp.",
+            "Sirenix.", "Facebook.", "ByteDance.",
+            "Purchasing.", "Analytics.", "MoreMountains.", "Feel.",
+            "Pathfinding.", "I2."
+        ];
+        return !namespacePrefixes.Any(prefix =>
+            stem.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            || stem.Equals(prefix[..^1], StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>
@@ -2012,8 +2045,6 @@ internal static class Program
             sharedStubSession: null,
             peerReferences: null,
             sharedStubRelativeHintPath: null,
-            skipIntrinsicsBecauseInherited: false,
-            out _,
             out _);
     }
 
@@ -2039,12 +2070,10 @@ internal static class Program
         ExportStubReferences.StubAssemblySession? sharedStubSession,
         List<Microsoft.CodeAnalysis.MetadataReference>? peerReferences,
         string? sharedStubRelativeHintPath,
-        bool skipIntrinsicsBecauseInherited,
-        out bool emittedIntrinsics,
         out Microsoft.CodeAnalysis.MetadataReference? compiledAssemblyReference)
     {
-        emittedIntrinsics = false;
         compiledAssemblyReference = null;
+        var assemblyStem = ExportProjectWriter.ProjectAssemblyName(imageName);
         Directory.CreateDirectory(output);
         session.SpecializationWithdrawals.Clear();
         var addresses = session.MethodBodyAddresses(model, naming);
@@ -2054,6 +2083,13 @@ internal static class Program
         // 诊断：只列每个方法定义取哪一份机器码当方法体（泛型定义取的是哪个实例、还有哪些实例可选），不反编译。
         if (Environment.GetEnvironmentVariable("IL2CPP_LIST_BODIES") == "1")
         {
+            var inventory = roots.SelectMany(type => Reachable(model, type))
+                .Select(method => new { index = method.Index, token = method.Token,
+                    address = addresses.GetValueOrDefault(method.Index) }).ToArray();
+            File.WriteAllText(Path.Combine(output, "inventory.json"), JsonSerializer.Serialize(new
+            {
+                imageName, filterSpec, roots = roots.Length, methods = inventory
+            }));
             var byToken = session.Methods
                 .Where(record => record.Token is not null)
                 .GroupBy(record => (record.ImageName, record.Token!.Value))
@@ -2067,7 +2103,7 @@ internal static class Program
                         continue;
                     }
 
-                    var chosen = session.RecordAt(bodyAddress);
+                    var chosen = session.RecordForBody(bodyAddress, method);
                     var alternatives = chosen is not null && byToken.TryGetValue((chosen.ImageName, method.Token), out var all)
                         ? all
                         : [];
@@ -2108,6 +2144,7 @@ internal static class Program
         var passReverts = new Dictionary<string, int>(StringComparer.Ordinal);
         // 没认出名字的直接调用目标按地址普查，导出结束写 unknown-calls.txt：helper 识别要按整个镜像看。
         var census = new UnknownCallCensus();
+        var previousCensus = UnknownCallCensus.Current;
         UnknownCallCensus.Current = census;
         try
         {
@@ -2137,14 +2174,14 @@ internal static class Program
             var outcome = new RootExportOutcome(type, plannedPaths[rootIndex]);
             var bodies = new Dictionary<int, CSharpMethodBody>();
             var reasons = new Dictionary<int, string>();
-            // 字段式事件的 add/remove 与委托类型（Invoke/BeginInvoke/EndInvoke/.ctor）体不出现在产物中，跳过反编译。
+            // 只在没有机器码时区分纯声明。即使最终折叠进事件或委托声明，也要分析所有可用方法体。
             var eventAccessors = EventAccessorIndices(model, type);
-            eventAccessors.UnionWith(DelegateMemberIndices(model, naming, type));
+            eventAccessors.UnionWith(DelegateMemberIndices(model, type));
             var hiddenMethods = StateMachineMethodIndices(model, type);
             if (workerCount == 1)
             {
                 var pendingCount = Reachable(model, type)
-                    .Count(method => addresses.TryGetValue(method.Index, out var address) && address != 0 && !eventAccessors.Contains(method.Index));
+                    .Count(method => addresses.TryGetValue(method.Index, out var address) && address != 0);
                 Console.WriteLine($"  分析 {type.FullName}（{pendingCount} 个方法）");
                 Console.Out.Flush();
             }
@@ -2152,8 +2189,18 @@ internal static class Program
             foreach (var method in Reachable(model, type))
             {
                 outcome.Members++;
-                if (!addresses.TryGetValue(method.Index, out var address) || address == 0 || eventAccessors.Contains(method.Index))
+                if (!addresses.TryGetValue(method.Index, out var address) || address == 0)
                 {
+                    var declaration = eventAccessors.Contains(method.Index)
+                        || (method.Flags & (int)(System.Reflection.MethodAttributes.Abstract
+                            | System.Reflection.MethodAttributes.PinvokeImpl)) != 0
+                        || (method.ImplementationFlags & (int)System.Reflection.MethodImplAttributes.InternalCall) != 0
+                        || (method.ImplementationFlags & (int)System.Reflection.MethodImplAttributes.CodeTypeMask)
+                            == (int)System.Reflection.MethodImplAttributes.Runtime;
+                    if (declaration) outcome.DeclarationOnly++;
+                    else outcome.Unbound++;
+                    outcome.Methods.Add(new(method.Index, method.Token, 0, declaration ? "declaration" : "unbound",
+                        [], type.FullName, method.Name, null));
                     continue;
                 }
 
@@ -2162,125 +2209,127 @@ internal static class Program
                     Console.WriteLine($"    {type.Name}::{method.Name} 0x{address:X}");
                 }
 
+                using var budget = new CancellationTokenSource(methodBudget);
+                string[] problems = [];
+                Dictionary<string, int>? residuals = null;
                 try
                 {
-                    using var budget = new CancellationTokenSource(methodBudget);
-                    var result = worker.AnalyzeAddress(address, budget.Token);
-                    if (result.Unit.Structured is { } structured)
+                    using (DecompilerCancellation.Enter(budget.Token))
                     {
-                        bodies[method.Index] = CSharpEmitter.EmitBody(
-                            structured,
-                            worker.EnumMembers,
-                            worker.ParameterDefaults);
-                        if (Environment.GetEnvironmentVariable("IL2CPP_TRACE_RECORDS") == "1")
+                        var record = worker.RecordForBody(address, method)
+                            ?? throw new InvalidDataException($"无法绑定方法定义 {method.Index} (0x{method.Token:X8})");
+                        var result = worker.AnalyzeRecord(record, budget.Token);
+                        problems = result.Unit.Diagnostics.Items
+                            .Concat(result.Unit.Semantic?.Diagnostics.Items ?? [])
+                            .Where(d => d.Code.StartsWith("SEM_JOINT_", StringComparison.Ordinal)
+                                || d.Severity == Khymics.Decompiler.Model.DiagnosticSeverity.Error)
+                            .Select(d => d.Code).Distinct().Order().ToArray();
+                        if (result.Unit.Structured is { } structured)
                         {
-                            var bodyText = bodies[method.Index].Body.ToFullString();
-                            Console.Error.WriteLine(
-                                $"[rec] idx={method.Index} name={method.Name} addr=0x{address:X}"
-                                + $" invoke={CountToken(bodyText, "Il2CppIntrinsics.Invoke")}"
-                                + $" residue={CountToken(bodyText, "Il2CppIntrinsics.")}"
-                                + $" len={bodyText.Length}"
-                                + $" type={type.FullName} rec={worker.RecordAt(address)?.Name}");
-                        }
+                            bodies[method.Index] = CSharpEmitter.EmitBody(
+                                structured,
+                                worker.EnumMembers,
+                                worker.ParameterDefaults);
+                            if (Environment.GetEnvironmentVariable("IL2CPP_TRACE_RECORDS") == "1")
+                            {
+                                var bodyText = bodies[method.Index].Body.ToFullString();
+                                Console.Error.WriteLine(
+                                    $"[rec] idx={method.Index} name={method.Name} addr=0x{address:X}"
+                                    + $" invoke={CountToken(bodyText, "Il2CppIntrinsics.Invoke")}"
+                                    + $" residue={CountToken(bodyText, "Il2CppIntrinsics.")}"
+                                    + $" len={bodyText.Length}"
+                                    + $" type={type.FullName} rec={record.Name}");
+                            }
 
-                        CountExportLeftovers(bodies[method.Index].Body.ToFullString(), outcome.Leftovers);
-                        outcome.Decompiled++;
-                        var fallbackName = structured.Fallback.ToString();
-                        outcome.Shapes[fallbackName] = outcome.Shapes.GetValueOrDefault(fallbackName) + 1;
-                        var unreachable = UnreachableBlockCensus.Of(structured);
-                        if (hiddenMethods.Contains(method.Index))
-                        {
-                            outcome.DroppedHidden = Tally(outcome.DroppedHidden, unreachable.DroppedLanding);
+                            residuals = new(StringComparer.Ordinal);
+                            ExportResiduals.Count(bodies[method.Index].Body, residuals);
+                            census.RecordBody(bodies[method.Index].Body);
+                            if (RuntimeDelegateDeclaration.Recover(structured, worker.Adapters) is { } recovered)
+                                outcome.RuntimeDelegates.Add(recovered);
+                            outcome.Decompiled++;
+                            var fallbackName = structured.Fallback.ToString();
+                            outcome.Shapes[fallbackName] = outcome.Shapes.GetValueOrDefault(fallbackName) + 1;
+                            var unreachable = UnreachableBlockCensus.Of(structured);
+                            if (hiddenMethods.Contains(method.Index))
+                            {
+                                outcome.DroppedHidden = Tally(outcome.DroppedHidden, unreachable.DroppedLanding);
+                            }
+                            else
+                            {
+                                outcome.DroppedVisible = Tally(outcome.DroppedVisible, unreachable.DroppedLanding);
+                            }
+
+                            outcome.EmittedLanding = Tally(outcome.EmittedLanding, unreachable.EmittedLanding);
+                            outcome.OrphanDead = Tally(outcome.OrphanDead, unreachable.OrphanInExceptionMethod);
+                            outcome.IndirectDead = Tally(outcome.IndirectDead, unreachable.BehindUnresolvedIndirect);
+                            outcome.OtherDead = Tally(outcome.OtherDead, unreachable.OtherDead);
+
+                            if (structured.Diagnostics.Any(item => item.Code == "STR_CFG_INDIRECT_UNRESOLVED"))
+                            {
+                                outcome.UnresolvedSwitches++;
+                            }
+
+                            if (structured.Fallback == StructuringFallback.Goto)
+                            {
+                                outcome.DiagnosticLogs.Add($"    Goto {type.FullName}::{method.Name} token:0x{method.Token:X8}");
+                            }
+                            else if (structured.Fallback == StructuringFallback.DominatorTree)
+                            {
+                                outcome.DiagnosticLogs.Add($"    DomTree {type.FullName}::{method.Name} token:0x{method.Token:X8}");
+                            }
+
+                            foreach (var diagnostic in structured.Diagnostics)
+                            {
+                                if (diagnostic.Code == "STR_REGION_FLOW_REJECTED")
+                                {
+                                    outcome.FlowRejected++;
+                                    outcome.DiagnosticLogs.Add($"    FlowRejected {type.FullName}::{method.Name} token:0x{method.Token:X8}");
+                                }
+                                else if (diagnostic.Code == "STR_FLOW_MISMATCH")
+                                {
+                                    outcome.FlowMismatch++;
+                                    outcome.DiagnosticLogs.Add($"    FlowMismatch {type.FullName}::{method.Name} token:0x{method.Token:X8} {diagnostic.Message}");
+                                }
+                                else if (diagnostic.Code == "STR_PASS_REVERTED")
+                                {
+                                    var sp = diagnostic.Message.IndexOf(' ');
+                                    var pass = sp > 0 ? diagnostic.Message[..sp] : diagnostic.Message;
+                                    outcome.PassReverts[pass] = outcome.PassReverts.GetValueOrDefault(pass) + 1;
+                                    outcome.DiagnosticLogs.Add($"    PassReverted {type.FullName}::{method.Name} token:0x{method.Token:X8} {diagnostic.Message}");
+                                }
+
+                                if (diagnostic.Code is "STR_IRREDUCIBLE_CFG")
+                                {
+                                    outcome.DiagnosticLogs.Add($"    Irreducible {type.FullName}::{method.Name} token:0x{method.Token:X8}");
+                                }
+
+                                if (diagnostic.Code is "STR_DOMTREE_SKIPPED")
+                                {
+                                    outcome.DomTreeSkips[diagnostic.Message] =
+                                        outcome.DomTreeSkips.GetValueOrDefault(diagnostic.Message) + 1;
+                                }
+
+                                if (diagnostic.Code is "STR_REGION_REDUCTION_FAILED")
+                                {
+                                    var shape = System.Text.RegularExpressions.Regex.Replace(diagnostic.Message, "\\d+", "N");
+                                    outcome.Reductions[shape] = outcome.Reductions.GetValueOrDefault(shape) + 1;
+                                }
+                            }
                         }
                         else
                         {
-                            outcome.DroppedVisible = Tally(outcome.DroppedVisible, unreachable.DroppedLanding);
+                            reasons[method.Index] = "控制流未能结构化";
+                            outcome.Failures.Add($"0x{address:X} {type.FullName}::{method.Name}：控制流未能结构化");
                         }
-
-                        outcome.EmittedLanding = Tally(outcome.EmittedLanding, unreachable.EmittedLanding);
-                        outcome.OrphanDead = Tally(outcome.OrphanDead, unreachable.OrphanInExceptionMethod);
-                        outcome.IndirectDead = Tally(outcome.IndirectDead, unreachable.BehindUnresolvedIndirect);
-                        outcome.OtherDead = Tally(outcome.OtherDead, unreachable.OtherDead);
-
-                        if (structured.Diagnostics.Any(item => item.Code == "STR_CFG_INDIRECT_UNRESOLVED"))
-                        {
-                            outcome.UnresolvedSwitches++;
-                        }
-
-                        if (structured.Fallback == StructuringFallback.Goto)
-                        {
-                            outcome.DiagnosticLogs.Add($"    Goto {type.FullName}::{method.Name} token:0x{method.Token:X8}");
-                        }
-                        else if (structured.Fallback == StructuringFallback.DominatorTree)
-                        {
-                            outcome.DiagnosticLogs.Add($"    DomTree {type.FullName}::{method.Name} token:0x{method.Token:X8}");
-                        }
-
-                        foreach (var diagnostic in structured.Diagnostics)
-                        {
-                            if (diagnostic.Code == "STR_REGION_FLOW_REJECTED")
-                            {
-                                outcome.FlowRejected++;
-                                outcome.DiagnosticLogs.Add($"    FlowRejected {type.FullName}::{method.Name} token:0x{method.Token:X8}");
-                            }
-                            else if (diagnostic.Code == "STR_FLOW_MISMATCH")
-                            {
-                                outcome.FlowMismatch++;
-                                outcome.DiagnosticLogs.Add($"    FlowMismatch {type.FullName}::{method.Name} token:0x{method.Token:X8} {diagnostic.Message}");
-                            }
-                            else if (diagnostic.Code == "STR_PASS_REVERTED")
-                            {
-                                var sp = diagnostic.Message.IndexOf(' ');
-                                var pass = sp > 0 ? diagnostic.Message[..sp] : diagnostic.Message;
-                                outcome.PassReverts[pass] = outcome.PassReverts.GetValueOrDefault(pass) + 1;
-                                outcome.DiagnosticLogs.Add($"    PassReverted {type.FullName}::{method.Name} token:0x{method.Token:X8} {diagnostic.Message}");
-                            }
-
-                            if (diagnostic.Code is "STR_IRREDUCIBLE_CFG")
-                            {
-                                outcome.DiagnosticLogs.Add($"    Irreducible {type.FullName}::{method.Name} token:0x{method.Token:X8}");
-                            }
-
-                            if (diagnostic.Code is "STR_DOMTREE_SKIPPED")
-                            {
-                                outcome.DomTreeSkips[diagnostic.Message] =
-                                    outcome.DomTreeSkips.GetValueOrDefault(diagnostic.Message) + 1;
-                            }
-
-                            if (diagnostic.Code is "STR_REGION_REDUCTION_FAILED")
-                            {
-                                var shape = System.Text.RegularExpressions.Regex.Replace(diagnostic.Message, "\\d+", "N");
-                                outcome.Reductions[shape] = outcome.Reductions.GetValueOrDefault(shape) + 1;
-                            }
-                        }
-                    }
-                    else
-                    {
-                        reasons[method.Index] = "控制流未能结构化";
                     }
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException exception) when (budget.IsCancellationRequested || exception.CancellationToken == budget.Token)
                 {
                     var budgetReason = $"超过单方法时间预算 {methodBudget.TotalSeconds:0.#} 秒";
                     reasons[method.Index] = budgetReason;
                     outcome.Failures.Add($"0x{address:X} {type.FullName}::{method.Name}：{budgetReason}");
                 }
-                catch (Exception exception) when (
-                    exception is InvalidDataException
-                        or NotSupportedException
-                        or NotImplementedException
-                        or FormatException
-                        or DivideByZeroException
-                        or OverflowException
-                        or ArithmeticException
-                        or KeyNotFoundException
-                        or InvalidOperationException
-                        or ArgumentException
-                        or IndexOutOfRangeException
-                        or NullReferenceException
-                        or InvalidCastException
-                        or InsufficientExecutionStackException
-                        or IOException)
+                catch (Exception exception) when (exception is not OutOfMemoryException and not OperationCanceledException)
                 {
                     var origin = exception.StackTrace?
                         .Split('\n', StringSplitOptions.RemoveEmptyEntries)
@@ -2288,6 +2337,12 @@ internal static class Program
                     var failureReason = origin is null ? exception.Message : $"{exception.Message}（{origin}）";
                     reasons[method.Index] = failureReason;
                     outcome.Failures.Add($"0x{address:X} {type.FullName}::{method.Name}：{failureReason}");
+                }
+                finally
+                {
+                    outcome.Methods.Add(new(method.Index, method.Token, address,
+                        bodies.ContainsKey(method.Index) && !reasons.ContainsKey(method.Index) ? "decompiled" : "failed",
+                        problems, type.FullName, method.Name, residuals));
                 }
             }
 
@@ -2405,7 +2460,13 @@ internal static class Program
             flowMismatch += outcome.FlowMismatch;
             failures.AddRange(outcome.Failures);
             MergeCounts(shapes, outcome.Shapes);
-            MergeCounts(leftovers, outcome.Leftovers);
+            foreach (var audit in outcome.Methods)
+            {
+                if (audit.Residuals is { Count: > 0 } residuals)
+                {
+                    MergeCounts(leftovers, residuals);
+                }
+            }
             MergeCounts(passReverts, outcome.PassReverts);
             MergeCounts(domTreeSkips, outcome.DomTreeSkips);
             MergeCounts(reductions, outcome.Reductions);
@@ -2516,14 +2577,17 @@ internal static class Program
         }
 
         File.WriteAllText(Path.Combine(output, "coverage.md"), report.ToString());
-        if (!skipIntrinsicsBecauseInherited && ExportProjectWriter.WriteIntrinsicsIfNeeded(output))
+        if (emitProjectFiles)
         {
-            emittedIntrinsics = true;
+            ExportCompanionSources.RemovePrevious(output);
+        }
+
+        if (ExportProjectWriter.WriteIntrinsicsIfNeeded(output))
+        {
             Console.WriteLine("写出 Il2CppIntrinsics.g.cs（检测到导出代码引用了 Il2CppIntrinsics）");
         }
 
         var written = roots.ToHashSet();
-        var assemblyStem = Path.GetFileNameWithoutExtension(imageName);
         ExportStubReferences.StubAssemblySession activeStubSession;
         List<Microsoft.CodeAnalysis.SyntaxTree> companions;
         bool stubEmitted;
@@ -2554,23 +2618,25 @@ internal static class Program
             stubHintPath = stubEmitted ? Path.Combine("Refs", "Il2CppStubs.dll") : null;
         }
 
-        // 单次读盘解析所有 .cs 文件，在同一组内存语法树上串联完成方案 A 精确桩可见性放宽、
-        // 同程序集访问性放宽、编译诊断补写、语义模型名称简化与错误审计。
+        var exportedImage = model.Images.FirstOrDefault(i => string.Equals(i.Name, imageName, StringComparison.OrdinalIgnoreCase));
+        if (exportedImage is not null
+            && friendMap.TryGetValue(exportedImage.Index, out var outgoingFriends)
+            && outgoingFriends.Count > 0)
+        {
+            ExportProjectWriter.WriteAssemblyInfoIfNeeded(output, outgoingFriends);
+        }
+
+        // 单次读盘解析所有 .cs 文件（含 Properties/AssemblyInfo.g.cs 中的 InternalsVisibleTo 声明，确保同级程序集编译引用可见 internal 成员与 Il2CppIntrinsics），
+        // 在同一组内存语法树上串联完成方案 A 精确桩可见性放宽、同程序集访问性放宽、编译诊断补写、语义模型名称简化与错误审计。
         var compileFixMode = allowLossyFixes ? ExportCompileFixMode.AllowLossy : ExportCompileFixMode.SafeOnly;
         var parseOptions = new Microsoft.CodeAnalysis.CSharp.CSharpParseOptions(Microsoft.CodeAnalysis.CSharp.LanguageVersion.Latest);
-        var parsedTrees = Directory.EnumerateFiles(output, "*.cs", SearchOption.AllDirectories)
-            .AsParallel()
-            .Select(file => Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(File.ReadAllText(file), parseOptions, file))
-            .ToList();
-        var workTrees = new List<Microsoft.CodeAnalysis.SyntaxTree>(parsedTrees.Count + companions.Count);
-        workTrees.AddRange(parsedTrees);
-        workTrees.AddRange(companions);
+        var workTrees = BuildExportWorkTrees(output, companions, parseOptions, out _, out _);
 
         if (workTrees.Count > 0)
         {
             try
             {
-                var stubWidened = activeStubSession.ApplySelectiveVisibilityWidening(workTrees, peerReferences);
+                var stubWidened = activeStubSession.ApplySelectiveVisibilityWidening(workTrees, peerReferences, assemblyStem);
                 if (stubWidened > 0)
                 {
                     Console.WriteLine($"存根可见性精确放宽（方案 A）：{stubWidened} 处跨程序集内联成员");
@@ -2596,14 +2662,6 @@ internal static class Program
 
         if (emitProjectFiles)
         {
-            var exportedImage = model.Images.FirstOrDefault(i => string.Equals(i.Name, imageName, StringComparison.OrdinalIgnoreCase));
-            if (exportedImage is not null
-                && friendMap.TryGetValue(exportedImage.Index, out var outgoingFriends)
-                && outgoingFriends.Count > 0)
-            {
-                ExportProjectWriter.WriteAssemblyInfoIfNeeded(output, outgoingFriends);
-            }
-
             var assemblyRefs = !string.IsNullOrEmpty(stubHintPath) ? new[] { stubHintPath } : null;
             var projectOptions = new ExportProjectOptions(
                 TargetFramework: stubEmitted ? Khymics.Decompiler.Emit.ExportStubReferences.DiskStubTargetFramework : "netstandard2.1",
@@ -2621,7 +2679,7 @@ internal static class Program
         {
             try
             {
-                Console.WriteLine($"访问性放宽：{Khymics.Decompiler.Emit.ExportAccessWidening.Apply(workTrees, references, tree => { if (!ExportStubReferences.IsCompanion(tree)) { modifiedPaths.Add(tree.FilePath); } })} 处声明");
+                Console.WriteLine($"访问性放宽：{Khymics.Decompiler.Emit.ExportAccessWidening.Apply(workTrees, references, tree => { if (IsEditableExportTree(tree)) { modifiedPaths.Add(tree.FilePath); } }, assemblyStem)} 处声明");
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {
@@ -2630,7 +2688,7 @@ internal static class Program
 
             try
             {
-                Console.WriteLine($"按编译诊断补写（{compileFixMode}）：{Khymics.Decompiler.Emit.ExportCompileFixes.Apply(workTrees, references, tree => { if (!ExportStubReferences.IsCompanion(tree)) { modifiedPaths.Add(tree.FilePath); } }, compileFixMode)} 处");
+                Console.WriteLine($"按编译诊断补写（{compileFixMode}）：{Khymics.Decompiler.Emit.ExportCompileFixes.Apply(workTrees, references, tree => { if (IsEditableExportTree(tree)) { modifiedPaths.Add(tree.FilePath); } }, compileFixMode, assemblyStem)} 处");
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {
@@ -2639,7 +2697,7 @@ internal static class Program
 
             try
             {
-                var simplified = Khymics.Decompiler.Emit.SemanticNameSimplifier.Simplify(workTrees, references, tree => { if (!ExportStubReferences.IsCompanion(tree)) { modifiedPaths.Add(tree.FilePath); } });
+                var simplified = Khymics.Decompiler.Emit.SemanticNameSimplifier.Simplify(workTrees, references, tree => { if (IsEditableExportTree(tree)) { modifiedPaths.Add(tree.FilePath); } }, assemblyStem);
                 if (simplified > 0)
                 {
                     Console.WriteLine($"语义模型名称简化：{simplified} 处");
@@ -2652,11 +2710,17 @@ internal static class Program
 
             foreach (var tree in workTrees)
             {
-                if (!ExportStubReferences.IsCompanion(tree) && modifiedPaths.Contains(tree.FilePath))
+                if (IsEditableExportTree(tree) && modifiedPaths.Contains(tree.FilePath))
                 {
                     File.WriteAllText(tree.FilePath, tree.GetRoot().ToFullString());
                 }
             }
+        }
+
+        if (emitProjectFiles && companions.Count > 0)
+        {
+            var count = ExportCompanionSources.WriteReferenced(output, workTrees, references, assemblyStem);
+            Console.WriteLine($"筛选导出的同程序集依赖声明：{count} 个类型");
         }
 
         IReadOnlyList<string> compileErrors = [];
@@ -2664,11 +2728,12 @@ internal static class Program
         {
             try
             {
-                compileErrors = Khymics.Decompiler.Emit.ExportCompileFixes.Errors(workTrees, output, references);
+                compileErrors = Khymics.Decompiler.Emit.ExportCompileFixes.Errors(workTrees, output, references, assemblyName: assemblyStem);
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {
-                Console.Error.WriteLine($"  [警告] 编译诊断统计阶段异常：{exception.GetType().Name}: {exception.Message}");
+                compileErrors = [$"编译诊断统计失败：{exception.GetType().Name}: {exception.Message}"];
+                Console.Error.WriteLine(compileErrors[0]);
             }
         }
 
@@ -2676,11 +2741,12 @@ internal static class Program
         {
             try
             {
-                var peerCompilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
-                    ExportProjectWriter.SafeFileName(assemblyStem, "ExportedAssembly"),
-                    workTrees,
-                    references,
-                    new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true, concurrentBuild: true));
+                var peerCompilation = IntrinsicSupportSource.BindTarget(
+                    Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+                        assemblyStem,
+                        workTrees,
+                        references,
+                        new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true, concurrentBuild: true)));
                 compiledAssemblyReference = peerCompilation.ToMetadataReference();
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -2691,9 +2757,48 @@ internal static class Program
 
         Console.WriteLine($"编译错误：{compileErrors.Count}");
         File.WriteAllLines(Path.Combine(output, "compile-errors.txt"), compileErrors);
+        var finalResiduals = new SortedDictionary<string, int>(StringComparer.Ordinal);
+        foreach (var tree in workTrees.Where(IsEditableExportTree))
+        {
+            ExportResiduals.Count(tree.GetRoot(), finalResiduals);
+        }
+        var methodAudit = outcomes.SelectMany(row => row.Methods).ToArray();
+        var asyncDeclarations = outcomes.SelectMany(row => row.RuntimeDelegates).ToArray();
+        var delegateCompilation = asyncDeclarations.Length > 0 && compileErrors.Count == 0
+            ? IntrinsicSupportSource.BindTarget(
+                Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(assemblyStem, workTrees, references,
+                    new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(
+                        Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true)))
+            : null;
+        var verifiedDelegates = RuntimeDelegateDeclaration.VerifiedPairs(asyncDeclarations, delegateCompilation);
+        File.WriteAllText(Path.Combine(output, "methods.json"), JsonSerializer.Serialize(methodAudit,
+            new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+        File.WriteAllText(Path.Combine(output, "audit.json"), JsonSerializer.Serialize(new
+        {
+            imageName, filterSpec, roots = roots.Length, files, members, decompiled,
+            declarationOnly = outcomes.Sum(row => row.DeclarationOnly),
+            unbound = outcomes.Sum(row => row.Unbound),
+            failures = failures.Count, compileErrors = compileErrors.Count,
+            compileChecked = workTrees.Any(IsEditableExportTree),
+            checkedFiles = workTrees.Count(IsEditableExportTree),
+            analysisProblems = methodAudit.Count(row => row.Problems.Length != 0),
+            orphanDead = orphanDead.Blocks, otherDead = otherDead.Blocks,
+            unknownTargets = census.Entries.Count, unresolvedSwitches, flowMismatch, flowRejected,
+            droppedVisible = droppedVisible.Blocks, droppedHidden = droppedHidden.Blocks,
+            indirectDead = indirectDead.Blocks, shapes,
+            methodResiduals = leftovers, finalResiduals,
+            runtimeDelegates = new
+            {
+                provenMembers = asyncDeclarations.Length,
+                verifiedPairs = verifiedDelegates.Length,
+                declarations = verifiedDelegates,
+                proofs = asyncDeclarations.Select(x => x.Proof)
+            }
+        }, new JsonSerializerOptions { WriteIndented = true }));
         if (census.Entries.Count > 0)
         {
-            File.WriteAllText(Path.Combine(output, "unknown-calls.txt"), census.Render(200));
+            File.WriteAllText(Path.Combine(output, "unknown-calls.txt"), census.Render(int.MaxValue)
+                + $"\n所有方法体 call.unknown {leftovers.GetValueOrDefault("call.unknown")} 处，最终源码 {finalResiduals.GetValueOrDefault("call.unknown")} 处\n");
             Console.WriteLine($"  未识别直接调用目标 {census.Entries.Count} 个地址，见 unknown-calls.txt");
         }
 
@@ -2706,35 +2811,83 @@ internal static class Program
         }
         finally
         {
-            UnknownCallCensus.Current = null;
+            UnknownCallCensus.Current = previousCensus;
         }
+    }
+
+    internal static bool IsGeneratedSupportPath(string? path) =>
+        !string.IsNullOrEmpty(path) && path.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsEditableExportTree(Microsoft.CodeAnalysis.SyntaxTree tree) =>
+        !ExportStubReferences.IsCompanion(tree) && !IsGeneratedSupportPath(tree.FilePath);
+
+    internal static List<Microsoft.CodeAnalysis.SyntaxTree> BuildExportWorkTrees(
+        string output,
+        IReadOnlyList<Microsoft.CodeAnalysis.SyntaxTree> companions,
+        Microsoft.CodeAnalysis.CSharp.CSharpParseOptions parseOptions,
+        out List<Microsoft.CodeAnalysis.SyntaxTree> parsedTrees,
+        out List<Microsoft.CodeAnalysis.SyntaxTree> supportTrees)
+    {
+        // 和 SDK 默认编译项保持一致，避免重复导出把上次构建生成的程序集特性当成源码。
+        var allCs = Directory.EnumerateFiles(output, "*.cs", SearchOption.AllDirectories)
+            .Where(file =>
+            {
+                var path = Path.GetRelativePath(output, file);
+                return !path.StartsWith("obj" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                    && !path.StartsWith("bin" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            }).ToList();
+        parsedTrees = allCs
+            .Where(file => !IsGeneratedSupportPath(file))
+            .AsParallel()
+            .Select(file => Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(File.ReadAllText(file), parseOptions, file))
+            .ToList();
+        supportTrees = allCs
+            .Where(IsGeneratedSupportPath)
+            .AsParallel()
+            .Select(file => Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(File.ReadAllText(file), parseOptions, file))
+            .ToList();
+        var workTrees = new List<Microsoft.CodeAnalysis.SyntaxTree>(parsedTrees.Count + supportTrees.Count + companions.Count);
+        workTrees.AddRange(parsedTrees);
+        workTrees.AddRange(supportTrees);
+        workTrees.AddRange(companions);
+        return workTrees;
     }
 
     /// <summary>
     /// 类型对应的文件路径：命名空间按层建目录、类型名去掉泛型 arity 后缀（<c>List`1</c> 写成
     /// <c>List.cs</c>），路径里的非法字符换成下划线。去掉 arity 后可能撞名（<c>Foo`1</c> 与
     /// <c>Foo`2</c>），这时把 arity 加回文件名——少一个文件就等于少一个类型。
-    /// 若嵌套命名空间造成总路径逼近 Windows MAX_PATH（260），自动折叠命名空间目录为短哈希目录名。
+    /// 若嵌套命名空间或根路径造成总路径逼近 Windows MAX_PATH（260），自动折叠目录并截短文件名。
     /// </summary>
     internal static string ScriptPath(
         string root,
         MetadataTypeMembers type,
         HashSet<string> taken)
     {
+        const int maxFullPath = 240;
         var directory = string.IsNullOrEmpty(type.Namespace)
             ? root
             : Path.Combine(
                 [root, .. type.Namespace.Split('.').Select(SafeName)]);
-        var name = SafeName(MetadataTypeNaming.Simple(type.Name));
-        if (name.Length > 120)
+        var baseName = SafeName(MetadataTypeNaming.Simple(type.Name));
+        if (baseName.Length > 120)
         {
-            var nameHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(type.Name)))[..12];
-            name = $"{name[..107]}_{nameHash}";
+            var longHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(type.Name)))[..12];
+            baseName = $"{baseName[..107]}_{longHash}";
         }
 
-        var candidate = Path.Combine(directory, $"{name}.cs");
-        if (candidate.Length > 220 && !string.IsNullOrEmpty(type.Namespace))
+        var rawIdentity = string.IsNullOrEmpty(type.Namespace)
+            ? type.Name
+            : $"{type.Namespace}.{type.Name}";
+        var nameHash8 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(rawIdentity)))[..8];
+
+        void CollapseNamespaceDirectory()
         {
+            if (string.IsNullOrEmpty(type.Namespace))
+            {
+                return;
+            }
+
             var nsHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(type.Namespace)))[..12];
             var firstSeg = SafeName(type.Namespace.Split('.')[0]);
             if (firstSeg.Length > 32)
@@ -2743,46 +2896,66 @@ internal static class Program
             }
 
             directory = Path.Combine(root, $"{firstSeg}_{nsHash}");
-            if (name.Length > 80)
+            if (Path.Combine(directory, ".cs").Length + 12 > maxFullPath)
             {
-                var nameHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(type.Name)))[..8];
-                name = $"{name[..71]}_{nameHash}";
+                directory = Path.Combine(root, nsHash);
+                if (Path.Combine(directory, ".cs").Length + 12 > maxFullPath)
+                {
+                    directory = root;
+                }
+            }
+        }
+
+        string FitForSuffix(string suffixText)
+        {
+            var dirAndExtLen = Path.Combine(directory, ".cs").Length;
+            var allowedBaseLen = Math.Max(1, maxFullPath - dirAndExtLen - suffixText.Length);
+            if (baseName.Length <= allowedBaseLen)
+            {
+                return baseName;
             }
 
-            candidate = Path.Combine(directory, $"{name}.cs");
+            if (allowedBaseLen >= 10)
+            {
+                return $"{baseName[..(allowedBaseLen - 9)]}_{nameHash8}";
+            }
+
+            if (allowedBaseLen >= 6)
+            {
+                return $"{baseName[..(allowedBaseLen - 5)]}_{nameHash8[..4]}";
+            }
+
+            return nameHash8[..allowedBaseLen];
         }
 
-        if (taken.Add(candidate))
+        var initial = Path.Combine(directory, $"{baseName}.cs");
+        if (initial.Length <= maxFullPath && taken.Add(initial))
         {
-            return candidate;
+            return initial;
         }
 
-        for (var suffix = 2; ; suffix++)
+        if (initial.Length > maxFullPath || Path.Combine(directory, ".cs").Length + 12 > maxFullPath)
         {
-            candidate = Path.Combine(directory, $"{name}_{suffix}.cs");
-            if (taken.Add(candidate))
+            var prevDir = directory;
+            CollapseNamespaceDirectory();
+            var fitted = FitForSuffix(string.Empty);
+            var candidate = Path.Combine(directory, $"{fitted}.cs");
+            if ((initial.Length > maxFullPath || !string.Equals(prevDir, directory, StringComparison.Ordinal))
+                && taken.Add(candidate))
             {
                 return candidate;
             }
         }
-    }
 
-    private static void CountExportLeftovers(string source, IDictionary<string, int> leftovers)
-    {
-        AddLeftover(leftovers, "call.indirect", CountToken(source, "call.indirect"));
-        AddLeftover(leftovers, "goto B", CountGotoBlock(source));
-        AddLeftover(leftovers, "int __block", CountToken(source, "int __block"));
-        AddLeftover(leftovers, "CallUnknown", CountToken(source, "CallUnknown"));
-        AddLeftover(leftovers, "Il2CppIntrinsics.Invoke", CountToken(source, "Il2CppIntrinsics.Invoke"));
-        AddLeftover(leftovers, "load.unknown", CountToken(source, "load.unknown"));
-        AddLeftover(leftovers, "store.unknown", CountToken(source, "store.unknown"));
-    }
-
-    private static void AddLeftover(IDictionary<string, int> leftovers, string name, int count)
-    {
-        if (count > 0)
+        for (var suffix = 2; ; suffix++)
         {
-            leftovers[name] = leftovers.TryGetValue(name, out var seen) ? seen + count : count;
+            var suffixText = $"_{suffix}";
+            var fitted = FitForSuffix(suffixText);
+            var candidate = Path.Combine(directory, $"{fitted}{suffixText}.cs");
+            if (taken.Add(candidate))
+            {
+                return candidate;
+            }
         }
     }
 
@@ -2793,23 +2966,6 @@ internal static class Program
         {
             count++;
             index += token.Length;
-        }
-
-        return count;
-    }
-
-    private static int CountGotoBlock(string source)
-    {
-        var count = 0;
-        for (var index = 0; (index = source.IndexOf("goto B", index, StringComparison.Ordinal)) >= 0; )
-        {
-            var after = index + 6;
-            if (after < source.Length && char.IsDigit(source[after]))
-            {
-                count++;
-            }
-
-            index = after;
         }
 
         return count;
@@ -2905,16 +3061,15 @@ internal static class Program
     /// 根类型及其嵌套类型里所有委托类型（父类是 <c>System.MulticastDelegate</c> / <c>System.Delegate</c>）的方法。
     /// 类型壳把它们写成 <c>delegate</c> 声明，方法体不会出现在产物里。
     /// </summary>
-    private static HashSet<int> DelegateMemberIndices(
+    internal static HashSet<int> DelegateMemberIndices(
         MetadataMemberModel model,
-        MetadataTypeNaming naming,
         MetadataTypeMembers type)
     {
         var indices = new HashSet<int>();
         void Collect(MetadataTypeMembers current)
         {
             if (current.ParentTypeIndex >= 0
-                && naming.Render(current.ParentTypeIndex) is "System.MulticastDelegate" or "System.Delegate")
+                && model.TypeAt(current.ParentTypeIndex) is { Namespace: "System", Name: "MulticastDelegate" or "Delegate" })
             {
                 for (var index = current.Methods.Start; index < current.Methods.End && index < model.Methods.Length; index++)
                 {
@@ -3139,6 +3294,75 @@ internal static class Program
         return core == DecompilerCore.CSharp ? 0 : 3;
     }
 
+    private static int UnicornStatus()
+    {
+        var executor = new UnicornProbeExecutor();
+        Console.WriteLine($"executor={executor.Name}");
+        Console.WriteLine($"available={executor.Availability.IsAvailable}");
+        if (!string.IsNullOrWhiteSpace(executor.Availability.Reason))
+        {
+            Console.WriteLine($"reason={executor.Availability.Reason}");
+        }
+
+        return executor.Availability.IsAvailable ? 0 : 2;
+    }
+
+    private static int ProbeHelpers(string[] args)
+    {
+        if (args.Length < 4)
+        {
+            throw new ArgumentException(
+                "用法：probe-helpers <二进制镜像> <source-profile.json> <输出 runtime-facts.json> [--cache <目录>] [--allow-unavailable]");
+        }
+
+        var binaryPath = args[1];
+        var profilePath = args[2];
+        var outputPath = Path.GetFullPath(args[3]);
+        string? cacheDir = null;
+        var allowUnavailable = false;
+        for (var i = 4; i < args.Length; i++)
+        {
+            if (string.Equals(args[i], "--cache", StringComparison.Ordinal) && i + 1 < args.Length)
+            {
+                cacheDir = args[++i];
+            }
+            else if (string.Equals(args[i], "--allow-unavailable", StringComparison.Ordinal))
+            {
+                allowUnavailable = true;
+            }
+            else
+            {
+                throw new ArgumentException($"未知选项：{args[i]}");
+            }
+        }
+
+        var executor = new UnicornProbeExecutor();
+        if (!executor.Availability.IsAvailable)
+        {
+            Console.Error.WriteLine(
+                $"Unicorn 后端不可用（{executor.Name}）：{executor.Availability.Reason}");
+            return allowUnavailable ? 0 : 2;
+        }
+
+        var image = BinaryImageLoader.Load(binaryPath);
+        var profile = SourceProfileJson.Deserialize<SourceProfileBundle>(File.ReadAllText(profilePath));
+        IProbeCache? cache = string.IsNullOrWhiteSpace(cacheDir) ? null : new FileProbeCache(cacheDir);
+        var prober = new DynamicHelperProber(executor, cache);
+        var candidates = DynamicHelperProber.DiscoverCandidatesFromSymbols(image, profile);
+        var report = prober.ProbeAsync(image, profile, candidates).AsTask().GetAwaiter().GetResult();
+
+        var dir = Path.GetDirectoryName(outputPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        File.WriteAllText(outputPath, JsonSerializer.Serialize(report.Evidence, RuntimeFactsJsonOptions));
+        Console.WriteLine(
+            $"已探针 {candidates.Length} 个候选 helper：升格 Fact {report.Facts.Length} 个，候选 {report.Candidates.Length} 个 -> {outputPath}");
+        return 0;
+    }
+
     /// <summary>
     /// 文件名消毒。<see cref="Path.GetInvalidFileNameChars"/> 在 Unix 上只挡 <c>/</c> 与 <c>NUL</c>，
     /// 而编译器生成的类型名里满是 <c>&lt;&gt;|`,[]</c>——在 macOS 上导得出来的目录，拷到 Windows
@@ -3161,11 +3385,18 @@ internal static class Program
                 CultureInfo.InvariantCulture);
     }
 
+    private sealed record MethodAudit(int Index, uint Token, ulong Address, string Status, string[] Problems,
+        string DeclaringType, string Name, Dictionary<string, int>? Residuals);
+
     private sealed class RootExportOutcome(MetadataTypeMembers type, string outputPath)
     {
         public MetadataTypeMembers Type { get; } = type;
         public string OutputPath { get; } = outputPath;
         public int Members { get; set; }
+        public List<MethodAudit> Methods { get; } = [];
+        public List<RuntimeDelegateDeclaration> RuntimeDelegates { get; } = [];
+        public int DeclarationOnly { get; set; }
+        public int Unbound { get; set; }
         public int Decompiled { get; set; }
         public long Characters { get; set; }
         public bool Written { get; set; }
@@ -3182,7 +3413,6 @@ internal static class Program
         public List<string> Failures { get; } = [];
         public List<string> DiagnosticLogs { get; } = [];
         public Dictionary<string, int> Shapes { get; } = new(StringComparer.Ordinal);
-        public Dictionary<string, int> Leftovers { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, int> PassReverts { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, int> DomTreeSkips { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, int> Reductions { get; } = new(StringComparer.Ordinal);
@@ -3259,6 +3489,9 @@ internal static class Program
 
               decompile | baseline | benchmark | cutover | core-status
                   基准回归与核心切换门禁子命令。
+
+              unicorn-status | probe-helpers <二进制> <profile.json> <runtime-facts.json> [--cache <目录>] [--allow-unavailable]
+                  检查 Unicorn v2 本地库可用性并执行动态 helper 探针。
             """);
     }
 }

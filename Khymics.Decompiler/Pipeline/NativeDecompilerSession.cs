@@ -20,21 +20,29 @@ namespace Khymics.Decompiler.Pipeline;
 /// </summary>
 public sealed class NativeDecompilerSession : IDisposable
 {
-    private readonly ElfImage _image;
+    private readonly IBinaryImage _image;
+    private readonly BinaryTargetComponents _target;
+    private readonly TargetAbi _abi;
+    private readonly TargetAbiSpec _abiSpec;
+    private readonly IMachineAnalysisBackend _backend;
+    private readonly IUnwindReader _unwindReader;
     private readonly GlobalMetadata _metadata;
     private readonly FactDb _facts;
     private readonly MethodBoundaryMap _boundaries;
     private readonly ScriptMethodRecord[] _allMethods;
     private readonly ImmutableArray<ScriptMethodRecord> _synthesizedRecords;
     private readonly HashSet<ulong> _validStarts;
+    private ImmutableArray<ScriptMethodRecord> _imageMethods;
+    private IReadOnlyDictionary<ulong, ImmutableArray<ScriptMethodRecord>> _recordsByAddress;
     private IReadOnlyDictionary<ulong, ScriptMethodRecord> _methodsByAddress;
     private IReadOnlyDictionary<uint, ScriptMethodRecord> _methodsByToken;
     private readonly IReadOnlyDictionary<ulong, IReadOnlyList<(string Image, uint Token)>> _scriptTargets;
     private readonly Dictionary<(string Image, uint Token), MethodDefinition> _methodsByImageToken;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, Disassembly.EmptyRetCallKind> _emptyRetKinds = new();
-    private readonly CapstoneArm64Decoder _decoder;
+    private readonly IInstructionDecoder _decoder;
     private readonly DecompilerPipeline _pipeline;
     private readonly ControlFlowGraphOptions _graphOptions;
+    private readonly ControlFlowGraphOptions _voidGraphOptions;
     private readonly IEnumMemberNamer? _enumMembers;
     private readonly MetadataMemberModel? _metadataMembers;
     private readonly ImmutableDictionary<int, ImmutableHashSet<string>>? _friendAssemblies;
@@ -54,6 +62,9 @@ public sealed class NativeDecompilerSession : IDisposable
         Il2CppRuntimeLayout? RuntimeLayout,
         HelperAddressBindingTable HelperBindings,
         ImmutableArray<ScriptMethodRecord> ScriptMethods,
+        ScriptSignatureTypeModel.SharedIndex SignatureIndex,
+        TypeKey? UnityMathfType,
+        PltImportedSymbolResolver ImportedSymbols,
         IReadOnlyDictionary<ulong, (ImmutableArray<int> Class, ImmutableArray<int> Method)> InstanceArguments,
         InterfaceDispatchFacts? DispatchLayout,
         DelegateInvokeFacts? DelegateLayout,
@@ -66,11 +77,13 @@ public sealed class NativeDecompilerSession : IDisposable
         (IEnumMemberNamer? Enums, IParameterDefaultLookup? Defaults, CSharpShellUsings? Usings, MetadataMemberModel? Members, CustomAttributeCatalog? Attributes) MetadataTables,
         IReadOnlyDictionary<(string Image, uint Token), ulong[]> InstantiationAddresses,
         IReadOnlyDictionary<ulong, ulong> NativeFunctions,
-        ScriptMethodClones MethodClones,
+        IMethodCloneRecognizer MethodClones,
         System.Collections.Concurrent.ConcurrentDictionary<ulong, SemanticMethod?> CalleeBodies,
         System.Collections.Concurrent.ConcurrentDictionary<ulong, StructuredStatement.Block?> CalleeStructuredBodies,
         System.Collections.Concurrent.ConcurrentDictionary<ulong, ValueFunctionTemplate?> ValueFunctionTemplates,
-        System.Collections.Concurrent.ConcurrentQueue<(MethodKey Method, int Specialized, int Plain)> SpecializationWithdrawals);
+        System.Collections.Concurrent.ConcurrentQueue<(MethodKey Method, int Specialized, int Plain)> SpecializationWithdrawals,
+        FastAccessorInspector FastAccessorInspector,
+        NativeCalleeSummarizer CalleeSummarizer);
 
     public NativeDecompilerSession(
         string elfPath,
@@ -91,27 +104,39 @@ public sealed class NativeDecompilerSession : IDisposable
         var hasScriptJson = !string.IsNullOrWhiteSpace(scriptJsonPath)
             && !string.Equals(scriptJsonPath, "none", StringComparison.OrdinalIgnoreCase);
 
-        _image = ElfImage.Load(elfPath);
-        if (_image.Machine != ElfMachine.AArch64)
+        _image = BinaryImageLoader.Load(elfPath);
+        _target = BinaryTargetFactory.Create(_image);
+        if (_target.Decoder is null || _target.MachineAnalysisBackend is null)
         {
-            throw new NotSupportedException("首版原生反编译会话只接受 AArch64 ELF。");
+            _target.Dispose();
+            throw new NotSupportedException(
+                _target.UnsupportedIsaReason
+                ?? $"目标架构 {_image.Architecture}（{_image.Format}）暂不支持原生反编译。");
         }
 
+        _abi = _target.Abi;
+        _abiSpec = _target.AbiSpec;
+        _backend = _target.MachineAnalysisBackend;
+        _decoder = _target.Decoder;
+        _unwindReader = _target.UnwindReader;
         var metadata = GlobalMetadata.Load(metadataPath);
         _metadata = metadata;
         var facts = new FactDb();
         _facts = facts;
         var codec = MetadataCodecFactory.Create(metadata);
         codec.PopulateFactDb(facts);
+        var initialMemberModel = MetadataMemberReader.TryRead(metadata, out var parsedMembers, out _)
+            ? parsedMembers
+            : null;
         ImmutableArray<ScriptMethodRecord> scriptMethods = [];
         ImmutableArray<ScriptStringRecord> scriptStrings = [];
         if (hasScriptJson)
         {
             scriptMethods = ScriptMethodCatalog.ReadInFileOrder(scriptJsonPath!);
             // 只有方法表的转储里嵌套类型的记录名不带外层与命名空间：按 metadata 补成完整转储的写法（ScriptMethodNames）。
-            if (MetadataMemberReader.TryRead(metadata, out var scriptMembers, out _) && scriptMembers is not null)
+            if (initialMemberModel is not null)
             {
-                scriptMethods = ScriptMethodNames.Qualify(scriptMethods, scriptMembers);
+                scriptMethods = ScriptMethodNames.Qualify(scriptMethods, initialMemberModel);
             }
 
             scriptStrings = ScriptMethodCatalog.ReadStringsInFileOrder(scriptJsonPath!);
@@ -131,16 +156,20 @@ public sealed class NativeDecompilerSession : IDisposable
             runtimeFactEvidencePath,
             imageName,
             _image,
+            _decoder,
+            _abi,
+            _abiSpec,
             metadata,
+            initialMemberModel,
             facts,
             scriptMethods,
             scriptStrings,
             codec,
             out var runtimeLayout,
-            out var activeProfile,
-            out var activeProfilePath);
-
+            out var precomputedDefaultsAddress,
+            out var precomputedAttributes);
         // 无 script.json 时，直接由 ELF + global-metadata.dat + CodeRegistration.codeGenModules 独立发现全部托管方法与 adjustor thunk。
+        // 4 维画像指纹对账已在 BindRegistrationAndHelpers 内全镜像扫描之前一次性完成，此处无需二次重建与二次扫描。
         IReadOnlyDictionary<ulong, ScriptMethodRecord> adjustorThunks;
         if (!hasScriptJson)
         {
@@ -151,98 +180,6 @@ public sealed class NativeDecompilerSession : IDisposable
         else
         {
             adjustorThunks = NativeMethodCatalog.ReadAdjustorThunks(_image, facts, scriptMethods);
-        }
-
-        // 完整 4 维指纹核对（cctor / interface_offsets_count / typeHierarchyDepth / RGCTX 指针形态）：
-        // 区分同 metadata 版本的相邻 Unity 版本（2020.3 vs 2021.1 同为 v27、2021.3 vs 2022.3 同为 v29、2022.3 vs 6000.0 同为 v31）。
-        // 一旦改选画像，同步重建 FactDb 并重新绑定 registration / RGCTX / CodeGenModules，避免滞留旧版本的错位表项。
-        if (activeProfile is not null
-            && !string.IsNullOrEmpty(activeProfilePath)
-            && scriptMethods.Length > 0
-            && Environment.GetEnvironmentVariable("IL2CPP_KEEP_PROFILE") != "1")
-        {
-            var methodAddresses = scriptMethods
-                .Select(record => record.Address)
-                .Where(address => address != 0)
-                .Distinct()
-                .Order()
-                .ToArray();
-            var observedCctor = ProfileFingerprint.ObservedClassInitOffset(_image, methodAddresses);
-            var observedIfaceCount = ProfileFingerprint.ObservedInterfaceOffsetsCount(_image, methodAddresses);
-            var observedDepth = ProfileFingerprint.ObservedTypeHierarchyDepth(_image, methodAddresses);
-            bool? observedRgctxPtr = null;
-            if (facts.CodeRegistration?.Value.CodeGenModules is { Count: > 0 } modules)
-            {
-                var attachedForProbe = PortableRegistrationLayout.Attach(activeProfile);
-                var probeReader = new RegistrationReader(_image, attachedForProbe, EvidenceConfidence.Candidate);
-                observedRgctxPtr = ProfileFingerprint.ObservedRgctxUsesDataPointer(_image, probeReader, modules);
-            }
-
-            var reconciled = ProfileFingerprint.Reconcile(
-                activeProfile,
-                activeProfilePath,
-                observedCctor,
-                metadata.Version,
-                observedIfaceCount,
-                observedDepth,
-                observedRgctxPtr);
-            if (!ReferenceEquals(reconciled.Profile, activeProfile))
-            {
-                activeProfile = PortableRegistrationLayout.Attach(reconciled.Profile);
-                activeProfilePath = reconciled.Path;
-                var updatedLayout = Il2CppRuntimeLayout.FromProfile(activeProfile);
-                if (updatedLayout is not null)
-                {
-                    runtimeLayout = updatedLayout with { PointerSize = _image.PointerSize };
-                }
-
-                // 使用新画像重建干净的 FactDb 并重新绑定 registration 与 RGCTX（不能在旧 FactDb 上覆盖以免留存错位冲突）。
-                facts = new FactDb();
-                _facts = facts;
-                codec.PopulateFactDb(facts);
-                if (reconciled.Note is { } note)
-                {
-                    facts.Diagnostics.Warn("PROFILE_FINGERPRINT", note);
-                    Console.Error.WriteLine("[profile] " + note);
-                }
-
-                try
-                {
-                    helperBindings = BindRegistrationAndHelpers(
-                        elfPath,
-                        metadataPath,
-                        hasScriptJson ? scriptJsonPath! : string.Empty,
-                        activeProfilePath,
-                        codeRegistrationAddress,
-                        metadataRegistrationAddress,
-                        runtimeFactEvidencePath,
-                        imageName,
-                        _image,
-                        metadata,
-                        facts,
-                        hasScriptJson ? scriptMethods : [],
-                        scriptStrings,
-                        codec,
-                        activeProfile,
-                        activeProfile.MetadataVersion == metadata.Version);
-                }
-                catch (InvalidDataException exception)
-                {
-                    facts.Diagnostics.Warn("REGISTRATION_BIND", exception.Message);
-                    helperBindings = HelperSymbolBinder.Bind(_image, activeProfile);
-                }
-
-                if (!hasScriptJson)
-                {
-                    var rediscovered = NativeMethodCatalog.Synthesize(_image, metadata, facts);
-                    scriptMethods = rediscovered.Methods;
-                    adjustorThunks = rediscovered.AdjustorThunks;
-                }
-                else
-                {
-                    adjustorThunks = NativeMethodCatalog.ReadAdjustorThunks(_image, facts, scriptMethods);
-                }
-            }
         }
 
         var allMethods = scriptMethods
@@ -266,52 +203,51 @@ public sealed class NativeDecompilerSession : IDisposable
                 $"script.json 中没有 {imageName} 的非零方法地址。");
         }
 
-        // 转储里已有的泛型实例只有名字：按 registration 的 genericMethodTable 补上它是哪个 MethodSpec（类 / 方法实参），
-        // 形参里的 T 才代换得了（GenericMethodPointerCatalog.Annotate）。合成的实例本来就带着，完整转储不该反而少这份事实。
-        if (Environment.GetEnvironmentVariable("IL2CPP_DISABLE_GENERIC_POINTERS") != "1"
-            && AnnotateGenericInstances(metadata, facts, _image, scriptMethods) is { } annotated)
-        {
-            var bySite = annotated
-                .Where(record => record.MethodDefinitionIndex is not null)
-                .GroupBy(record => (record.Address, record.Name, record.ImageName))
-                .ToDictionary(group => group.Key, group => group.First());
-            ScriptMethodRecord Annotated(ScriptMethodRecord record) =>
-                record.MethodDefinitionIndex is null && bySite.TryGetValue((record.Address, record.Name, record.ImageName), out var known) ? known : record;
-            scriptMethods = annotated;
-            allMethods = [.. allMethods.Select(Annotated)];
-            methods = [.. methods.Select(Annotated)];
-        }
-
-        // 只有方法表的转储（没有 C++ 签名、没有泛型实例）也要能解析调进泛型实例的调用：按 registration 自己的
-        // genericMethodTable 补上转储里没有的泛型实例入口（命名同 Il2CppDumper）。
+        // 单遍完成已有泛型实例实参回填（Annotate）与缺失泛型实例入口合成（Synthesize），避免重复扫描 genericMethodTable。
         ImmutableArray<ScriptMethodRecord> synthesizedRecords = [];
         if (Environment.GetEnvironmentVariable("IL2CPP_DISABLE_GENERIC_POINTERS") != "1"
-            && SynthesizeGenericInstances(metadata, facts, _image, allMethods) is { Length: > 0 } synthesized)
+            && AnnotateAndSynthesizeGenericInstances(metadata, initialMemberModel, facts, _image, scriptMethods, allMethods) is var (annotated, synthesized))
         {
-            synthesizedRecords = synthesized;
-            scriptMethods = scriptMethods.AddRange(synthesized);
-            allMethods =
-            [
-                .. allMethods.Concat(synthesized)
-                    .OrderBy(record => record.Address)
-                    .ThenBy(record => record.ImageName, StringComparer.Ordinal)
-                    .ThenBy(record => record.Name, StringComparer.Ordinal)
-                    .ThenBy(record => record.Token)
-            ];
-        }
+            if (!ReferenceEquals(annotated.AsMemory(), scriptMethods.AsMemory()) && annotated != scriptMethods)
+            {
+                var bySite = annotated
+                    .Where(record => record.MethodDefinitionIndex is not null)
+                    .GroupBy(record => (record.Address, record.Name, record.ImageName, record.Token))
+                    .ToDictionary(group => group.Key, group => group.First());
+                ScriptMethodRecord Annotated(ScriptMethodRecord record) =>
+                    record.MethodDefinitionIndex is null && bySite.TryGetValue((record.Address, record.Name, record.ImageName, record.Token), out var known) ? known : record;
+                scriptMethods = annotated;
+                allMethods = [.. allMethods.Select(Annotated)];
+                methods = [.. methods.Select(Annotated)];
+            }
 
+            if (!synthesized.IsEmpty)
+            {
+                synthesizedRecords = synthesized;
+                scriptMethods = scriptMethods.AddRange(synthesized);
+                allMethods =
+                [
+                    .. allMethods.Concat(synthesized)
+                        .OrderBy(record => record.Address)
+                        .ThenBy(record => record.ImageName, StringComparer.Ordinal)
+                        .ThenBy(record => record.Name, StringComparer.Ordinal)
+                        .ThenBy(record => record.Token)
+                ];
+            }
+        }
         // 方法边界与按地址 / token 的索引在补上泛型实例之后再建：只有方法表的转储（trench、sanandreas）里泛型类型的方法、
         // 泛型方法只以实例存在，以前它们只进了调用目标表，导出时这些方法一律成了「本二进制里没有机器码」，
         // 切边界时它们的起点也不在，前一个方法的范围一直伸到下一个转储里有的方法。转储里已有的地址与 token 照旧优先。
         // 先按"下一个方法起点"切、不设上限，再用 .eh_frame 的 FDE 收紧；只有 FDE 缺失的方法才套
         // maximumMethodBytes 的保险。以前上限先套在这里，超过 64 KB 的方法（几百个内联 List.Add 的
         // 初始化方法）后半截不在分析范围里，跳过去的条件分支全成了"缺少目标块"。
-        var boundaries = ClampToEhFrame(
+        var unwindEnds = _unwindReader.ReadFunctionBounds(_image);
+        var boundaries = ClampToUnwind(
             ScriptMethodCatalog.BuildBoundaries(
                 _image,
                 allMethods,
                 int.MaxValue),
-            _image,
+            unwindEnds,
             maximumMethodBytes);
         _boundaries = new MethodBoundaryMap(boundaries);
         var validStarts = boundaries
@@ -320,16 +256,18 @@ public sealed class NativeDecompilerSession : IDisposable
         _allMethods = allMethods;
         _synthesizedRecords = synthesizedRecords;
         _validStarts = validStarts;
-        var (byAddress, byToken) = BuildImageMethodMaps(allMethods, synthesizedRecords, validStarts, imageName);
-
+        var (imageMethods, recordsByAddress, byAddress, byToken) = BuildImageMethodMaps(allMethods, synthesizedRecords, validStarts, imageName);
         if (byAddress.Count == 0 && !allowEmptyImage)
         {
+            _target.Dispose();
             throw new InvalidDataException(
                 hasScriptJson
                     ? $"script.json 中没有 {imageName} 的有效方法边界。"
                     : $"未能在 {imageName} 中独立发现任何有效方法地址（请确认已提供匹配的 source profile 或 registration 地址）。");
         }
 
+        _imageMethods = imageMethods;
+        _recordsByAddress = recordsByAddress;
         _methodsByAddress = byAddress;
         _methodsByToken = byToken;
 
@@ -355,12 +293,9 @@ public sealed class NativeDecompilerSession : IDisposable
                     .ToList());
         _scriptTargets = scriptTargets;
         _methodsByImageToken = BuildMethodsByImageToken(facts);
-
-        var fdeEnds = EhFrameReader.Parse(_image).Fdes
-            .GroupBy(fde => fde.StartAddress)
-            .ToDictionary(group => group.Key, group => group.Min(fde => fde.EndAddress));
-        _nativeFunctions = fdeEnds;
+        _nativeFunctions = unwindEnds;
         var fieldRva = FieldRvaTable.TryLoad(metadata);
+        var abiDescriptor = TargetAbiDescriptor.For(_abi);
         var adapters = new FactDbSemanticAdapters(
             facts,
             stringLiterals: index =>
@@ -374,9 +309,13 @@ public sealed class NativeDecompilerSession : IDisposable
                 scriptTargets.TryGetValue(address, out var records) ? records : null,
             functionEnd: NativeFunctionEnd,
             instanceArguments: address =>
-                instanceArguments.TryGetValue(address, out var instance) ? instance : null);
+                instanceArguments.TryGetValue(address, out var instance) ? instance : null,
+            abiDescriptor: abiDescriptor,
+            abiClassifier: _target.AbiClassifier,
+            instructionDecoder: _decoder);
+        adapters.TargetCanonicalizer = address => VeneerResolver.ResolveTarget(_image, address);
+        adapters.ExecutableTargetValidator = address => VeneerResolver.IsValidExecutableTarget(_image, address);
         _adapters = adapters;
-        AttachEmitHooks();
         var dispatchLayout = runtimeLayout?.InterfaceDispatch is { } dispatch
             ? new InterfaceDispatchFacts(
                 dispatch.InterfaceOffsetsCount,
@@ -392,15 +331,68 @@ public sealed class NativeDecompilerSession : IDisposable
                 invoke.MethodPtr,
                 invoke.Target)
             : null;
+        var signatureIndex = ScriptSignatureTypeModel.CreateSharedIndex(facts, scriptMethods);
         var typeModel = new ScriptSignatureTypeModel(
             facts,
             adapters,
-            scriptMethods);
-        var pltSymbols = ElfPltSymbols.FromImage(_image);
+            signatureIndex,
+            _abiSpec);
+        var pltSymbols = PltImportedSymbolResolver.ExpandVeneerAliases(
+            _image,
+            PltImportedSymbolResolver.MergeExportedAbiSymbols(_image, ElfPltSymbols.FromImage(_image)));
+        var exceptionRegions = _target.ExceptionRegionProvider ?? _backend.CreateExceptionRegionProvider(_image);
+        var noReturn = _backend.AnalyzeNoReturn(_image, _unwindReader, exceptionRegions, importStubs: pltSymbols);
+        pltSymbols = PltImportedSymbolResolver.ExpandVeneerAliases(_image, ReconcilePltSymbolsWithNoReturn(pltSymbols, noReturn));
+        var calleeSummarizer = new NativeCalleeSummarizer(_image, _abi.Architecture);
+        helperBindings = SeedPltHelperBindings(helperBindings, pltSymbols);
         // 全程序 helper 识别：导出 C API 的体锚定 VM 实现，托管代码调到的无符号 codegen 包装按体形状继承操作，
         // metadata 懒初始化按"调用点传 usage 槽地址"认。一个地址定一次名，整个镜像生效。
         if (Environment.GetEnvironmentVariable("IL2CPP_DISABLE_HELPER_BINDER") != "1")
         {
+            var delegateTypeCache = new Dictionary<TypeKey, bool>();
+            bool IsDelegateType(TypeKey declaringType)
+            {
+                if (delegateTypeCache.TryGetValue(declaringType, out var cached))
+                {
+                    return cached;
+                }
+
+                var isDelegate = adapters.MetadataDelegateInvoke(declaringType) is not null;
+                delegateTypeCache[declaringType] = isDelegate;
+                return isDelegate;
+            }
+
+            var beginInvokeEntries = new HashSet<ulong>();
+            var endInvokeEntries = new HashSet<ulong>();
+            foreach (var record in allMethods)
+            {
+                if (record.Address == 0)
+                {
+                    continue;
+                }
+
+                var isBegin = record.Name.EndsWith("$$BeginInvoke", StringComparison.Ordinal);
+                var isEnd = !isBegin && record.Name.EndsWith("$$EndInvoke", StringComparison.Ordinal);
+                if (!isBegin && !isEnd)
+                {
+                    continue;
+                }
+
+                if (!IsDelegateType(record.Method.DeclaringType))
+                {
+                    continue;
+                }
+
+                if (isBegin)
+                {
+                    beginInvokeEntries.Add(record.Address);
+                }
+                else
+                {
+                    endInvokeEntries.Add(record.Address);
+                }
+            }
+
             helperBindings = HelperWrapperBinder.Extend(
                 _image,
                 helperBindings,
@@ -408,8 +400,15 @@ public sealed class NativeDecompilerSession : IDisposable
                 new HelperWrapperBinder.Options(
                     pltSymbols,
                     slot => adapters.FindUsageAt(slot) is not null,
-                    DescribeUsageSlot: adapters.DescribeUsageSlot));
+                    DescribeUsageSlot: adapters.DescribeUsageSlot,
+                    CoreLibAssembly: adapters.CoreLibAssemblyName(),
+                    RuntimeLayout: runtimeLayout,
+                    DelegateBeginInvokeEntries: beginInvokeEntries,
+                    DelegateEndInvokeEntries: endInvokeEntries));
         }
+        // 通用跨架构小型原生被调方摘要器：让 helper 查找自动穿透无参尾跳转包装桩（b/jmp target）。
+        helperBindings = PropagateCanonicalHelperTargets(helperBindings, calleeSummarizer)
+            .WithCanonicalResolver(calleeSummarizer.ResolveCanonicalTarget);
         if (Environment.GetEnvironmentVariable("IL2CPP_TRACE_HELPERS") == "1")
         {
             foreach (var address in helperBindings.Addresses.OrderBy(address => address))
@@ -432,26 +431,34 @@ public sealed class NativeDecompilerSession : IDisposable
             branchThunks.TryAdd(thunkAddress, targetRecord);
         }
 
-        var methodClones = new ScriptMethodClones(
-            _image,
+        var methodClones = _target.CreateMethodCloneRecognizer(
             scriptMethods,
             address => helperBindings.TryGetFact(address, out _, out _),
             record => DescribeMethodSignatureForClone(record, _facts),
-            fdeEnds);
+            unwindEnds);
+        var unityMathfType = LibmMathBindings.UnityMathfFrom(scriptMethods);
+        var importedSymbols = new PltImportedSymbolResolver(_image, pltSymbols);
         adapters.CallResolver = new ScriptCallTargetResolver(
             scriptMethods,
             typeModel,
             new ElfPltMathCallResolver(
                 pltSymbols,
                 adapters,
-                LibmMathBindings.UnityMathfFrom(scriptMethods)),
+                unityMathfType,
+                _abiSpec,
+                image: _image),
             branchThunks,
             methodClones,
             isAccessibleClone: IsAccessibleHeuristicClone,
-            image: _image);
-        _decoder = new CapstoneArm64Decoder();
-        var exceptionRegions = EhFrameExceptionRegionProvider.Create(_image);
-        var noReturn = NoReturnAnalysis.FromEhFrame(_image, importStubs: pltSymbols);
+            image: _image,
+            abiSpec: _abiSpec);
+        var dispatchResolver = new FactDbVirtualDispatchResolver(
+            facts,
+            dispatchLayout,
+            adapters.TypeFromIndex,
+            delegateLayout,
+            adapters,
+            (typeIndex, classArgs, methodArgs) => adapters.ResolveInstantiatedType(typeIndex, classArgs, methodArgs, EvidenceSet.Empty));
         var delegateSignatures = new ScriptDelegateSignatures(scriptMethods, adapters.MetadataDelegateInvoke);
         var managedRegisterBound = new ManagedEntryRegisterBound(
             scriptMethods,
@@ -461,55 +468,65 @@ public sealed class NativeDecompilerSession : IDisposable
             helperBindings,
             _image,
             delegateSignatures,
-            delegateLayout?.InvokeImpl);
+            delegateLayout?.InvokeImpl,
+            _abiSpec,
+            _target.AbiClassifier,
+            dispatchResolver);
         var resolvers = adapters.ResolverSet with
         {
             Calls = adapters.CallResolver,
             Constants = new ElfConstantMemoryReader(_image),
-            ImportedSymbols = new PltImportedSymbolResolver(pltSymbols),
+            ImportedSymbols = importedSymbols,
             EntryUses = ElfEntryRegisterUse.ForImage(
                 _image,
                 _decoder,
                 managedRegisterBound.TryBound,
-                managedRegisterBound.TryDelegateIndirectBound),
+                managedRegisterBound.TryDelegateIndirectBound,
+                _backend,
+                _unwindReader),
             EntryStackArguments = new ElfEntryStackArgumentUse(
                 _image,
                 _decoder,
                 exceptionRegions,
                 noReturn.Functions,
-                incomingStackSize: managedRegisterBound.TryIncomingStackSize)
+                incomingStackSize: managedRegisterBound.TryIncomingStackSize,
+                abi: abiDescriptor,
+                flowClassifier: _backend.FlowClassifier)
         };
         // 不返回的 helper 会让 il2cpp 的隐式检查分支在机器 CFG 里留下一条假的 fallthrough
         // 边；假边会制造出第二个函数出口，后支配关系随之失效，整个方法就没法结构化。
-        adapters.DefaultsAddress = runtimeLayout?.DefaultsCorlib is { } corlib
+        adapters.DefaultsAddress = precomputedDefaultsAddress ?? (runtimeLayout?.DefaultsCorlib is { } corlib
             ? Il2CppDefaultsLocator.Find(_image, _decoder, corlib)
-            : null;
+            : null);
         if (Environment.GetEnvironmentVariable("IL2CPP_TRACE_RUNTIME") == "1")
         {
             Console.Error.WriteLine($"[runtime] il2cpp_defaults = {(adapters.DefaultsAddress is { } found ? "0x" + found.ToString("X") : "未找到")}");
         }
         var jumpTables = new JumpTableRegistry();
-        var noReturnTargets = noReturn.Addresses;
         var boundHelpers = helperBindings;
+        var noReturnTargets = BuildEffectiveNoReturnTargets(noReturn, pltSymbols, boundHelpers);
         var nativeBodies = new ImageNativeBodyResolver(_image, _decoder, _boundaries, noReturnTargets);
         _graphOptions = new ControlFlowGraphOptions
         {
+            Image = _image,
             NoReturnTargets = noReturnTargets,
             ExceptionRegions = exceptionRegions,
-            OutlinedThunks = new ImageOutlinedThunkResolver(_image, _decoder),
-            CallClones = new ImageCallCloneResolver(
+            OutlinedThunks = _backend.CreateOutlinedThunkResolver(_image, _decoder),
+            CallClones = _backend.CreateCallCloneResolver(
                 _image,
                 _decoder,
                 _boundaries,
                 address => boundHelpers.TryGetFact(address, out _, out _),
-                noReturnTargets),
-            JumpTables = new ImageJumpTableResolver(_image),
+                noReturnTargets,
+                _unwindReader),
+            JumpTables = _backend.CreateJumpTableResolver(_image),
             JumpTableRegistry = jumpTables
         };
+        _voidGraphOptions = _graphOptions with { ReturnsVoid = true };
         var passThrough = FirstArgumentReturn.ForImage(_image, _decoder, _graphOptions.NoReturnTargets);
         adapters.ReturnsFirstArgument = passThrough.Holds;
         _closures = new ClosureMethodResolver();
-        var metadataTables = TryCreateMetadataTables(metadata, facts, _image);
+        var metadataTables = TryCreateMetadataTables(metadata, initialMemberModel, precomputedAttributes, facts, _image);
         adapters.CustomAttributes = metadataTables.Attributes;
         // 每个类型自己声明的接口、枚举位与 IsByRefLike（ref struct）：子类型判定与运行时布局要用。
         if (metadataTables.Members is { } members)
@@ -550,17 +567,10 @@ public sealed class NativeDecompilerSession : IDisposable
         _callees = new CalleeTemplateResolver(adapters, metadataTables.Members, _boundaries, allMethods, sharedCalleeBodies, sharedCalleeStructuredBodies);
         _enumMembers = metadataTables.Enums;
         _parameterDefaults = metadataTables.Defaults;
-        var dispatchResolver = new FactDbVirtualDispatchResolver(
-            facts,
-            dispatchLayout,
-            adapters.TypeFromIndex,
-            delegateLayout,
-            adapters,
-            (typeIndex, classArgs, methodArgs) => adapters.ResolveInstantiatedType(typeIndex, classArgs, methodArgs, default));
-        adapters.InternalCallNames = new InternalCallNames(new ElfConstantMemoryReader(_image), dispatchResolver).At;
+        adapters.InternalCallNames = new InternalCallNames(new ElfConstantMemoryReader(_image), dispatchResolver, adapters.AbiDescriptor.PointerSize).At;
         // 交给直接调用的帧对象碰得到多远：被调方机器码的范围（ElfPointerExtent），不小于签名说的对象大小（DeclaredArgumentObjects）。
-        var machineExtents = ElfPointerExtent.ForImage(_image);
-        var declaredObjects = new DeclaredArgumentObjects(scriptMethods, typeModel, adapters, adapters);
+        var machineExtents = ElfPointerExtent.ForImage(_image, _backend, abiDescriptor);
+        var declaredObjects = new DeclaredArgumentObjects(scriptMethods, typeModel, adapters, adapters, _abiSpec, _target.AbiClassifier);
         Analysis.PointerExtent? ArgumentExtent(ulong target, string register)
         {
             if (machineExtents.Extent(target, register) is not { } found)
@@ -574,8 +584,11 @@ public sealed class NativeDecompilerSession : IDisposable
         }
 
         var withdrawals = new System.Collections.Concurrent.ConcurrentQueue<(MethodKey Method, int Specialized, int Plain)>();
+        IMachineAnalysisStage machineStage = _abi.Architecture == TargetArchitecture.Arm64
+            ? new Arm64MachineAnalysisStage(_decoder)
+            : new DefaultMachineAnalysisStage(_backend);
         _pipeline = new DecompilerPipeline(
-            new Arm64MachineAnalysisStage(_decoder),
+            machineStage,
             new DefaultSsaAnalysisStage(entryUses: resolvers.EntryUses, pointerExtents: ArgumentExtent),
             new DefaultSemanticAnalysisStage(
                 typeModel,
@@ -614,8 +627,18 @@ public sealed class NativeDecompilerSession : IDisposable
             .Where(record => record.Token is not null and not 0)
             .GroupBy(record => (StripDll(record.ImageName), record.Token!.Value))
             .ToDictionary(group => group.Key, group => group.MinBy(AccessorInstantiationRank)!);
+        var fastAccessorInspector = new FastAccessorInspector(
+            ReadInstruction,
+            _accessorRecords,
+            _boundaries,
+            helperBindings,
+            allMethods,
+            abiDescriptor.Architecture,
+            MaxAccessorBytes,
+            readBytes: (addr, size) => _image.TryReadBytes(addr, size, out var mem) ? mem : null);
         adapters.AccessorBodyLifter = AnalyzeAccessorSemantic;
         adapters.StructuredAccessorBodyLifter = AnalyzeAccessorStructured;
+        adapters.FastAccessorInspector = fastAccessorInspector;
         adapters.InstructionReader = ReadInstruction;
         // script.json 的地址表按实例化展开：同一 (镜像, token) 的每个已编译实例化各占一条。
         var instantiationAddresses = allMethods
@@ -628,6 +651,9 @@ public sealed class NativeDecompilerSession : IDisposable
             runtimeLayout,
             helperBindings,
             scriptMethods,
+            signatureIndex,
+            unityMathfType,
+            importedSymbols,
             instanceArguments,
             dispatchLayout,
             delegateLayout,
@@ -639,12 +665,14 @@ public sealed class NativeDecompilerSession : IDisposable
             adapters.DefaultsAddress,
             metadataTables,
             instantiationAddresses,
-            fdeEnds,
+            unwindEnds,
             methodClones,
             sharedCalleeBodies,
             sharedCalleeStructuredBodies,
             sharedValueTemplates,
-            withdrawals);
+            withdrawals,
+            fastAccessorInspector,
+            calleeSummarizer);
     }
 
     /// <summary>
@@ -656,6 +684,9 @@ public sealed class NativeDecompilerSession : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         _shared.MethodClones.Warmup();
+        _shared.SignatureIndex.Warmup();
+        _adapters.WarmupSharedIndexes();
+        _adapters.WarmupCodeIdentity();
     }
 
     public NativeDecompilerSession CreateParallelWorker()
@@ -667,12 +698,20 @@ public sealed class NativeDecompilerSession : IDisposable
     private NativeDecompilerSession(NativeDecompilerSession parent)
     {
         _image = parent._image;
+        _abi = parent._abi;
+        _abiSpec = parent._abiSpec;
+        _target = BinaryTargetFactory.Create(_image, _abi);
+        _backend = _target.MachineAnalysisBackend!;
+        _decoder = _target.Decoder!;
+        _unwindReader = _target.UnwindReader;
         _metadata = parent._metadata;
         _facts = parent._facts;
         _boundaries = parent._boundaries;
         _allMethods = parent._allMethods;
         _synthesizedRecords = parent._synthesizedRecords;
         _validStarts = parent._validStarts;
+        _imageMethods = parent._imageMethods;
+        _recordsByAddress = parent._recordsByAddress;
         _methodsByAddress = parent._methodsByAddress;
         _methodsByToken = parent._methodsByToken;
         _scriptTargets = parent._scriptTargets;
@@ -688,6 +727,7 @@ public sealed class NativeDecompilerSession : IDisposable
         _nativeFunctions = parent._nativeFunctions;
 
         var s = _shared;
+        var abiDescriptor = TargetAbiDescriptor.For(_abi);
         var adapters = new FactDbSemanticAdapters(
             _facts,
             stringLiterals: index => MetadataFactProviders.StringLiteral(_metadata, index),
@@ -697,10 +737,15 @@ public sealed class NativeDecompilerSession : IDisposable
             fieldRva: s.FieldRva,
             scriptTargets: address => _scriptTargets.TryGetValue(address, out var records) ? records : null,
             functionEnd: NativeFunctionEnd,
-            instanceArguments: address => s.InstanceArguments.TryGetValue(address, out var instance) ? instance : null);
+            instanceArguments: address => s.InstanceArguments.TryGetValue(address, out var instance) ? instance : null,
+            abiDescriptor: abiDescriptor,
+            abiClassifier: _target.AbiClassifier,
+            instructionDecoder: _decoder);
+        adapters.TargetCanonicalizer = address => VeneerResolver.ResolveTarget(_image, address);
+        adapters.ExecutableTargetValidator = address => VeneerResolver.IsValidExecutableTarget(_image, address);
         _adapters = adapters;
 
-        var typeModel = new ScriptSignatureTypeModel(_facts, adapters, s.ScriptMethods);
+        var typeModel = new ScriptSignatureTypeModel(_facts, adapters, s.SignatureIndex, _abiSpec);
         var boundHelpers = s.HelperBindings;
         adapters.CallResolver = new ScriptCallTargetResolver(
             s.ScriptMethods,
@@ -708,13 +753,22 @@ public sealed class NativeDecompilerSession : IDisposable
             new ElfPltMathCallResolver(
                 s.PltSymbols,
                 adapters,
-                LibmMathBindings.UnityMathfFrom(s.ScriptMethods)),
+                s.UnityMathfType,
+                _abiSpec,
+                image: _image),
             s.BranchThunks,
             s.MethodClones,
             isAccessibleClone: IsAccessibleHeuristicClone,
-            image: _image);
+            image: _image,
+            abiSpec: _abiSpec);
 
-        _decoder = new CapstoneArm64Decoder();
+        var dispatchResolver = new FactDbVirtualDispatchResolver(
+            _facts,
+            s.DispatchLayout,
+            adapters.TypeFromIndex,
+            s.DelegateLayout,
+            adapters,
+            (typeIndex, classArgs, methodArgs) => adapters.ResolveInstantiatedType(typeIndex, classArgs, methodArgs, EvidenceSet.Empty));
         var delegateSignatures = new ScriptDelegateSignatures(s.ScriptMethods, adapters.MetadataDelegateInvoke);
         var managedRegisterBound = new ManagedEntryRegisterBound(
             s.ScriptMethods,
@@ -724,42 +778,52 @@ public sealed class NativeDecompilerSession : IDisposable
             boundHelpers,
             _image,
             delegateSignatures,
-            s.DelegateLayout?.InvokeImpl);
+            s.DelegateLayout?.InvokeImpl,
+            _abiSpec,
+            _target.AbiClassifier,
+            dispatchResolver);
         var resolvers = adapters.ResolverSet with
         {
             Calls = adapters.CallResolver,
             Constants = new ElfConstantMemoryReader(_image),
-            ImportedSymbols = new PltImportedSymbolResolver(s.PltSymbols),
+            ImportedSymbols = s.ImportedSymbols,
             EntryUses = ElfEntryRegisterUse.ForImage(
                 _image,
                 _decoder,
                 managedRegisterBound.TryBound,
-                managedRegisterBound.TryDelegateIndirectBound),
+                managedRegisterBound.TryDelegateIndirectBound,
+                _backend,
+                _unwindReader),
             EntryStackArguments = new ElfEntryStackArgumentUse(
                 _image,
                 _decoder,
                 s.ExceptionRegions,
                 s.NoReturn.Functions,
-                incomingStackSize: managedRegisterBound.TryIncomingStackSize)
+                incomingStackSize: managedRegisterBound.TryIncomingStackSize,
+                abi: abiDescriptor,
+                flowClassifier: _backend.FlowClassifier)
         };
         adapters.DefaultsAddress = s.DefaultsAddress;
         var jumpTables = new JumpTableRegistry();
-        var noReturnTargets = s.NoReturn.Addresses;
+        var noReturnTargets = BuildEffectiveNoReturnTargets(s.NoReturn, s.PltSymbols, boundHelpers);
         var nativeBodies = new ImageNativeBodyResolver(_image, _decoder, _boundaries, noReturnTargets);
         _graphOptions = new ControlFlowGraphOptions
         {
+            Image = _image,
             NoReturnTargets = noReturnTargets,
             ExceptionRegions = s.ExceptionRegions,
-            OutlinedThunks = new ImageOutlinedThunkResolver(_image, _decoder),
-            CallClones = new ImageCallCloneResolver(
+            OutlinedThunks = _backend.CreateOutlinedThunkResolver(_image, _decoder),
+            CallClones = _backend.CreateCallCloneResolver(
                 _image,
                 _decoder,
                 _boundaries,
                 address => boundHelpers.TryGetFact(address, out _, out _),
-                noReturnTargets),
-            JumpTables = new ImageJumpTableResolver(_image),
+                noReturnTargets,
+                _unwindReader),
+            JumpTables = _backend.CreateJumpTableResolver(_image),
             JumpTableRegistry = jumpTables
         };
+        _voidGraphOptions = _graphOptions with { ReturnsVoid = true };
         var passThrough = FirstArgumentReturn.ForImage(_image, _decoder, _graphOptions.NoReturnTargets);
         adapters.ReturnsFirstArgument = passThrough.Holds;
         _closures = new ClosureMethodResolver();
@@ -775,16 +839,9 @@ public sealed class NativeDecompilerSession : IDisposable
 
         _sharedCalleeBodies = s.CalleeBodies;
         _callees = new CalleeTemplateResolver(adapters, s.MetadataTables.Members, _boundaries, _allMethods, s.CalleeBodies, s.CalleeStructuredBodies);
-        var dispatchResolver = new FactDbVirtualDispatchResolver(
-            _facts,
-            s.DispatchLayout,
-            adapters.TypeFromIndex,
-            s.DelegateLayout,
-            adapters,
-            (typeIndex, classArgs, methodArgs) => adapters.ResolveInstantiatedType(typeIndex, classArgs, methodArgs, default));
-        adapters.InternalCallNames = new InternalCallNames(new ElfConstantMemoryReader(_image), dispatchResolver).At;
-        var machineExtents = ElfPointerExtent.ForImage(_image);
-        var declaredObjects = new DeclaredArgumentObjects(s.ScriptMethods, typeModel, adapters, adapters);
+        adapters.InternalCallNames = new InternalCallNames(new ElfConstantMemoryReader(_image), dispatchResolver, adapters.AbiDescriptor.PointerSize).At;
+        var machineExtents = ElfPointerExtent.ForImage(_image, _backend, abiDescriptor);
+        var declaredObjects = new DeclaredArgumentObjects(s.ScriptMethods, typeModel, adapters, adapters, _abiSpec, _target.AbiClassifier);
         Analysis.PointerExtent? ArgumentExtent(ulong target, string register)
         {
             if (machineExtents.Extent(target, register) is not { } found)
@@ -797,8 +854,11 @@ public sealed class NativeDecompilerSession : IDisposable
                 : found;
         }
 
+        IMachineAnalysisStage machineStage = _abi.Architecture == TargetArchitecture.Arm64
+            ? new Arm64MachineAnalysisStage(_decoder)
+            : new DefaultMachineAnalysisStage(_backend);
         _pipeline = new DecompilerPipeline(
-            new Arm64MachineAnalysisStage(_decoder),
+            machineStage,
             new DefaultSsaAnalysisStage(entryUses: resolvers.EntryUses, pointerExtents: ArgumentExtent),
             new DefaultSemanticAnalysisStage(
                 typeModel,
@@ -833,6 +893,7 @@ public sealed class NativeDecompilerSession : IDisposable
         _closures.Attach(this);
         adapters.AccessorBodyLifter = AnalyzeAccessorSemantic;
         adapters.StructuredAccessorBodyLifter = AnalyzeAccessorStructured;
+        adapters.FastAccessorInspector = s.FastAccessorInspector;
         adapters.InstructionReader = ReadInstruction;
         adapters.InstantiationAddresses = s.InstantiationAddresses;
         _callees.Attach(this);
@@ -884,7 +945,12 @@ public sealed class NativeDecompilerSession : IDisposable
         _liftingAccessors.Add(record.Address);
         try
         {
-            var body = Analyze(record, tokenToUse, structure: false).Unit.Semantic;
+            // 非泛型具体小访问器（get_X / set_X / 转发器）无运行时泛型特化需求，跳过 Specialize 避免在核验几十个小 getter 时白耗时间。
+            var specializeAccessor = !record.ClassArguments.IsDefaultOrEmpty
+                || !record.MethodArguments.IsDefaultOrEmpty
+                || record.Name.Contains('<', StringComparison.Ordinal)
+                || record.Name.Contains('`', StringComparison.Ordinal);
+            var body = Analyze(record, tokenToUse, structure: false, specialize: specializeAccessor).Unit.Semantic;
             if (_sharedCalleeBodies.Count < MaxSharedAccessorBodies)
             {
                 _sharedCalleeBodies[record.Address] = body;
@@ -927,7 +993,7 @@ public sealed class NativeDecompilerSession : IDisposable
         using var instance = _adapters.AnalyzingInstance(record.ClassArguments, record.MethodArguments);
         try
         {
-            AttachEmitHooks();
+            using var emitHooks = EnterEmitHooksScope();
             return _pipeline.StructureSemantic(semantic, tokenToUse);
         }
         finally
@@ -949,8 +1015,9 @@ public sealed class NativeDecompilerSession : IDisposable
     /// </summary>
     private static int AccessorInstantiationRank(ScriptMethodRecord record)
     {
-        var separator = record.Name.LastIndexOf("$$", StringComparison.Ordinal);
-        var owner = separator < 0 ? record.Name : record.Name[..separator];
+        var owner = ScriptMethodNames.TrySplitTypeAndMethod(record.Name, out var ownerPart, out _, record.SeparatorIndex)
+            ? ownerPart
+            : record.Name;
         var open = owner.IndexOf('<');
         if (open < 0 || !owner.EndsWith('>'))
         {
@@ -986,55 +1053,164 @@ public sealed class NativeDecompilerSession : IDisposable
     public bool SelectImage(string imageName)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(imageName);
-        var (byAddress, byToken) = BuildImageMethodMaps(_allMethods, _synthesizedRecords, _validStarts, imageName);
+        var (imageMethods, recordsByAddress, byAddress, byToken) = BuildImageMethodMaps(_allMethods, _synthesizedRecords, _validStarts, imageName);
+        _imageMethods = imageMethods;
+        _recordsByAddress = recordsByAddress;
         _methodsByAddress = byAddress;
         _methodsByToken = byToken;
         return byAddress.Count > 0;
     }
 
-    private static (Dictionary<ulong, ScriptMethodRecord> ByAddress, Dictionary<uint, ScriptMethodRecord> ByToken) BuildImageMethodMaps(
+    internal static (
+        ImmutableArray<ScriptMethodRecord> ImageMethods,
+        Dictionary<ulong, ImmutableArray<ScriptMethodRecord>> RecordsByAddress,
+        Dictionary<ulong, ScriptMethodRecord> ByAddress,
+        Dictionary<uint, ScriptMethodRecord> ByToken) BuildImageMethodMaps(
         ScriptMethodRecord[] allMethods,
         ImmutableArray<ScriptMethodRecord> synthesizedRecords,
         HashSet<ulong> validStarts,
         string imageName)
     {
-        var methods = allMethods
-            .Where(record => string.Equals(record.ImageName, imageName, StringComparison.OrdinalIgnoreCase)
-                && validStarts.Contains(record.Address))
-            .OrderBy(record => record.Address)
-            .ThenBy(record => record.Name, StringComparer.Ordinal)
-            .ToArray();
-        var canonical = methods
-            .GroupBy(method => method.Address)
-            .Select(group => group.First())
-            .ToArray();
-        var byAddress = canonical.ToDictionary(method => method.Address);
-        var byToken = methods
-            .Where(method => method.Token is not null and not 0)
-            .GroupBy(method => method.Token!.Value)
-            .ToDictionary(group => group.Key, group => group.First());
-        foreach (var record in synthesizedRecords
-                     .Where(record => string.Equals(record.ImageName, imageName, StringComparison.OrdinalIgnoreCase)
-                         && validStarts.Contains(record.Address))
-                     .OrderBy(record => record.Address)
-                     .ThenBy(record => record.Name, StringComparer.Ordinal))
+        var seenRecords = new HashSet<(ulong Address, string Name, uint Token)>();
+        var list = new List<ScriptMethodRecord>();
+        foreach (var record in allMethods.Concat(synthesizedRecords))
         {
-            byAddress.TryAdd(record.Address, record);
-            if (record.Token is { } token and not 0)
+            if (string.Equals(record.ImageName, imageName, StringComparison.OrdinalIgnoreCase)
+                && validStarts.Contains(record.Address)
+                && seenRecords.Add((record.Address, record.Name, record.Token ?? 0u)))
             {
-                byToken.TryAdd(token, record);
+                list.Add(record);
             }
         }
 
-        return (byAddress, byToken);
+        var ordered = list
+            .OrderBy(record => record.Address)
+            .ThenBy(RankRecord)
+            .ThenBy(record => record.Token ?? uint.MaxValue)
+            .ThenBy(record => record.Name, StringComparer.Ordinal)
+            .ToImmutableArray();
+
+        var recordsByAddress = ordered
+            .GroupBy(method => method.Address)
+            .ToDictionary(group => group.Key, group => group.ToImmutableArray());
+
+        var byAddress = recordsByAddress
+            .ToDictionary(pair => pair.Key, pair => pair.Value[0]);
+
+        var byToken = ordered
+            .Where(method => method.Token is not null and not 0)
+            .GroupBy(method => method.Token!.Value)
+            .ToDictionary(group => group.Key, group => group.MinBy(RankRecord)!);
+
+        return (ordered, recordsByAddress, byAddress, byToken);
     }
 
-    public IEnumerable<ScriptMethodRecord> Methods =>
-        _methodsByAddress.Values;
+    /// <summary>
+    /// 同一地址或同一 token 下多个 ICF/泛型记录的确定性排序键（与输入顺序无关）：
+    /// 非泛型/非合成 &gt; 纯引用共享 <c>&lt;object&gt;</c> &gt; 值特化非 FGS &gt; 部分共享 &gt; 完全共享；有签名优先于无签名；token 升序；名字字典序。
+    /// </summary>
+    private static (int SharingTier, int SignatureTier, uint Token, string Name) RankRecord(ScriptMethodRecord record)
+    {
+        var hasFgs = record.Name.Contains("__Il2CppFullySharedGeneric", StringComparison.Ordinal);
+        var hasGenerics = record.Name.Contains('<', StringComparison.Ordinal)
+            || !record.ClassArguments.IsDefaultOrEmpty
+            || !record.MethodArguments.IsDefaultOrEmpty;
+        int sharingTier;
+        if (!hasGenerics && !hasFgs)
+        {
+            sharingTier = 0;
+        }
+        else if (!hasFgs)
+        {
+            var args = CalleeTemplateResolver.InstantiationArguments(record.Name);
+            var methodArgs = CalleeTemplateResolver.MethodInstantiationArguments(record.Name);
+            var isRefShared = (args is null || args.All(a => a == "object"))
+                && (methodArgs is null || methodArgs.All(a => a == "object"));
+            sharingTier = isRefShared ? 1 : 2;
+        }
+        else
+        {
+            var args = CalleeTemplateResolver.InstantiationArguments(record.Name);
+            var isPureFgs = args is not null && args.All(a => a.Contains("__Il2CppFullySharedGeneric", StringComparison.Ordinal));
+            sharingTier = isPureFgs ? 4 : 3;
+        }
 
-    /// <summary>这个入口地址上的方法记录（诊断用：导出时看某个泛型定义取的是哪一份实例的机器码）。</summary>
+        var signatureTier = string.IsNullOrEmpty(record.Signature) ? 1 : 0;
+        return (sharingTier, signatureTier, record.Token ?? uint.MaxValue, record.Name);
+    }
+
+    /// <summary>当前镜像中保留完整 ICF 身份的全部方法记录。</summary>
+    public IEnumerable<ScriptMethodRecord> Methods => _imageMethods;
+
+    /// <summary>这个入口地址上的代表方法记录（诊断与兼容性用）。</summary>
     public ScriptMethodRecord? RecordAt(ulong address) =>
         _methodsByAddress.GetValueOrDefault(address);
+
+    /// <summary>这个入口地址上全部 ICF 折叠合并的方法记录（按确定性优先级排序）。</summary>
+    public IReadOnlyList<ScriptMethodRecord> RecordsAt(ulong address) =>
+        _recordsByAddress.TryGetValue(address, out var list) ? list : [];
+
+    public ScriptMethodRecord? RecordForBody(ulong address, MetadataMethodMember method) =>
+        SelectBodyRecord(RecordsAt(address), method.Index, method.Token);
+
+    // RecordsAt already restricts candidates to the selected image and ranks generic instances.
+    internal static ScriptMethodRecord? SelectBodyRecord(
+        IReadOnlyList<ScriptMethodRecord> candidates, int definitionIndex, uint token)
+    {
+        ScriptMethodRecord? byToken = null;
+        foreach (var candidate in candidates)
+        {
+            if (candidate.Token is { } explicitToken and not 0 && explicitToken != token)
+            {
+                continue;
+            }
+
+            if (candidate.MethodDefinitionIndex == definitionIndex)
+            {
+                return candidate;
+            }
+
+            if (candidate.MethodDefinitionIndex is null && token != 0 && candidate.Token == token)
+            {
+                byToken ??= candidate;
+            }
+        }
+
+        return byToken;
+    }
+
+    /// <summary>按 <see cref="MethodKey"/> 精确查找其对应的方法记录（保留 ICF 同址兄弟记录的独立身份）。</summary>
+    public ScriptMethodRecord? RecordFor(MethodKey method)
+    {
+        foreach (var record in _imageMethods)
+        {
+            if (record.Method == method)
+            {
+                return record;
+            }
+        }
+
+        if (method.Token is { } token and not 0)
+        {
+            var record = _methodsByToken.GetValueOrDefault(token);
+            if (record is not null && string.Equals(StripDll(record.ImageName),
+                    StripDll(method.DeclaringType.Assembly), StringComparison.OrdinalIgnoreCase))
+            {
+                return record;
+            }
+        }
+
+        return null;
+    }
+
+    public MethodAnalysisResult AnalyzeRecord(
+        ScriptMethodRecord record,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return Analyze(record, cancellationToken);
+    }
 
     /// <summary>
     /// 导出时每个方法定义（metadata 下标）取哪份机器码当方法体。metadata 的方法下标是全程序唯一的，地址这一侧
@@ -1046,11 +1222,12 @@ public sealed class NativeDecompilerSession : IDisposable
     {
         ArgumentNullException.ThrowIfNull(model);
         ArgumentNullException.ThrowIfNull(naming);
-        // 必须按 (镜像名, Token) 联合索引，杜绝跨程序集 ECMA-335 0x06xxxxxx Token 串绑。
+        // 必须按 (镜像名, Token) 联合索引，杜绝跨程序集 ECMA-335 0x06xxxxxx Token 串绑；
+        // 遍历保留完整 ICF 身份的 _imageMethods（按 RankRecord 确定性选址），避免同址孪生记录因地址去重丢失。
         var byImageToken = new Dictionary<(string Image, uint Token), ulong>();
-        foreach (var record in Methods)
+        foreach (var record in _imageMethods.OrderBy(RankRecord))
         {
-            if (record.Token is { } token)
+            if (record.Token is { } token and not 0)
             {
                 byImageToken.TryAdd((StripDll(record.ImageName).ToUpperInvariant(), token), record.Address);
             }
@@ -1146,8 +1323,17 @@ public sealed class NativeDecompilerSession : IDisposable
     /// <summary>语义适配器（诊断命令用：按偏移/按类型查字段、查用法等）。</summary>
     public FactDbSemanticAdapters Adapters => _adapters;
 
-    /// <summary>目标镜像。诊断要顺着 GOT 重定位往下查，绕不开它。</summary>
-    public ElfImage Image => _image;
+    /// <summary>目标 ELF 镜像（兼容旧调用方；非 ELF 镜像时请改用 <see cref="BinaryImage"/>）。</summary>
+    public ElfImage Image => _image as ElfImage
+        ?? throw new NotSupportedException($"当前镜像格式为 {_image.Format}，非 ELF；请改用 BinaryImage。");
+
+    /// <summary>多格式二进制镜像抽象（ELF / PE / Mach-O）。</summary>
+    public IBinaryImage BinaryImage => _image;
+
+    internal IInstructionDecoder InstructionDecoder => _decoder;
+
+    /// <summary>目标 ABI（架构、指针宽度、字节序、调用约定）。</summary>
+    public TargetAbi TargetAbi => _abi;
 
     /// <summary>
     /// 枚举值→成员名。按类型导出时方法体走 <see cref="CSharpEmitter.EmitBody"/>，
@@ -1191,17 +1377,27 @@ public sealed class NativeDecompilerSession : IDisposable
     internal SemanticMethod? AnalyzeNativeFunction(ulong address, TypeConstraint? returnType, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        address = _shared.CalleeSummarizer.ResolveCanonicalTarget(address);
         if (_methodsByAddress.ContainsKey(address))
         {
             return null;
         }
 
-        _nativeFunctions ??= EhFrameReader.Parse(_image).Fdes
-            .GroupBy(fde => fde.StartAddress)
-            .ToDictionary(group => group.Key, group => group.Min(fde => fde.EndAddress));
+        _nativeFunctions ??= _unwindReader.ReadFunctionBounds(_image);
         if (!_nativeFunctions.TryGetValue(address, out var end) || end <= address || end - address > MaximumNativeFunctionBytes)
         {
-            return null;
+            if (_shared.CalleeSummarizer.Summarize(address) is
+                {
+                    Kind: NativeCalleeBehaviorKind.PureLeaf or NativeCalleeBehaviorKind.ConstantReturn or NativeCalleeBehaviorKind.NoOp,
+                    InstructionCount: > 0 and <= 32
+                } leafSummary)
+            {
+                end = address + (ulong)(leafSummary.InstructionCount * 4);
+            }
+            else
+            {
+                return null;
+            }
         }
 
         var bytes = _image.ReadBytes(address, checked((int)(end - address)));
@@ -1214,8 +1410,8 @@ public sealed class NativeDecompilerSession : IDisposable
                 key,
                 address,
                 bytes,
-                TargetAbi.Aapcs64,
-                new Arm64AnalysisContext(_boundaries, _graphOptions, ReadInstruction, ClassifyEmptyRetCallee)),
+                _abi,
+                new MachineAnalysisContext(_boundaries, _graphOptions, ReadInstruction, ClassifyEmptyRetCallee)),
             cancellationToken,
             structure: false).Unit.Semantic;
     }
@@ -1223,17 +1419,27 @@ public sealed class NativeDecompilerSession : IDisposable
     internal SemanticMethod? AnalyzeNativeFloatLanes(ulong address, int laneCount, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        address = _shared.CalleeSummarizer.ResolveCanonicalTarget(address);
         if (laneCount is < 2 or > 4 || _methodsByAddress.ContainsKey(address))
         {
             return null;
         }
 
-        _nativeFunctions ??= EhFrameReader.Parse(_image).Fdes
-            .GroupBy(fde => fde.StartAddress)
-            .ToDictionary(group => group.Key, group => group.Min(fde => fde.EndAddress));
+        _nativeFunctions ??= _unwindReader.ReadFunctionBounds(_image);
         if (!_nativeFunctions.TryGetValue(address, out var end) || end <= address || end - address > MaximumNativeFunctionBytes)
         {
-            return null;
+            if (_shared.CalleeSummarizer.Summarize(address) is
+                {
+                    Kind: NativeCalleeBehaviorKind.PureLeaf or NativeCalleeBehaviorKind.ConstantReturn or NativeCalleeBehaviorKind.NoOp,
+                    InstructionCount: > 0 and <= 32
+                } leafSummary)
+            {
+                end = address + (ulong)(leafSummary.InstructionCount * 4);
+            }
+            else
+            {
+                return null;
+            }
         }
 
         var bytes = _image.ReadBytes(address, checked((int)(end - address)));
@@ -1246,23 +1452,21 @@ public sealed class NativeDecompilerSession : IDisposable
                 key,
                 address,
                 bytes,
-                TargetAbi.Aapcs64,
-                new Arm64AnalysisContext(_boundaries, _graphOptions, ReadInstruction, ClassifyEmptyRetCallee)),
+                _abi,
+                new MachineAnalysisContext(_boundaries, _graphOptions, ReadInstruction, ClassifyEmptyRetCallee)),
             cancellationToken,
             structure: false).Unit.Semantic;
     }
 
-    /// <summary>原生函数内联的体积上限：128 条指令（覆盖描出的清理桩及 Vector3.Angle / Quaternion 乘法等 _inline 本地副本）。</summary>
-    private const ulong MaximumNativeFunctionBytes = 512;
+    /// <summary>原生函数内联的体积上限：2048 条指令（覆盖大型 C++ FinallyHelper/Fault 捕获清理桩及 _inline 本地副本；实际准入由 NativeCalleeInlining 按块数/语句数严格门禁）。</summary>
+    private const ulong MaximumNativeFunctionBytes = 8192;
 
     private IReadOnlyDictionary<ulong, ulong>? _nativeFunctions;
 
-    /// <summary>按 <c>.eh_frame</c> 的 FDE 取函数终点：起点恰好是某条 FDE 的起点时有，不然为 null。</summary>
+    /// <summary>按展开表（<see cref="IUnwindReader"/>）取函数终点：起点恰好是某条 FDE/PData/CompactUnwind 起点时有，不然为 null。</summary>
     private ulong? NativeFunctionEnd(ulong address)
     {
-        _nativeFunctions ??= EhFrameReader.Parse(_image).Fdes
-            .GroupBy(fde => fde.StartAddress)
-            .ToDictionary(group => group.Key, group => group.Min(fde => fde.EndAddress));
+        _nativeFunctions ??= _unwindReader.ReadFunctionBounds(_image);
         return _nativeFunctions.TryGetValue(address, out var end) && end > address ? end : null;
     }
 
@@ -1293,6 +1497,24 @@ public sealed class NativeDecompilerSession : IDisposable
     /// </summary>
     internal bool TryReadCode(ulong address, out uint word) => _image.TryReadUInt32(address, out word);
 
+    internal ReadOnlyMemory<byte>? TryReadCodeBytes(ulong address, int size)
+    {
+        if (size <= 0 || !_image.IsReadableVirtualAddress(address))
+        {
+            return null;
+        }
+
+        try
+        {
+            var bytes = _image.ReadBytes(address, size);
+            return bytes.Length > 0 ? bytes : null;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or ArgumentOutOfRangeException or OverflowException)
+        {
+            return null;
+        }
+    }
+
     internal Structuring.StructuredStatement.Block? AnalyzeStructuredRecord(ScriptMethodRecord record, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -1307,7 +1529,7 @@ public sealed class NativeDecompilerSession : IDisposable
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        AttachEmitHooks();
+        using var emitHooks = EnterEmitHooksScope();
         var effective = cancellationToken.CanBeCanceled ? cancellationToken : _activeCancellation.Value;
         effective.ThrowIfCancellationRequested();
         _closures.EnterHost(record.Name);
@@ -1338,7 +1560,9 @@ public sealed class NativeDecompilerSession : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         receiverOnly = false;
         reads = [];
-        if (!_boundaries.TryGetMethod(address, out var boundary) || boundary.StartAddress != address)
+        if (_abi.Architecture != TargetArchitecture.Arm64
+            || !_boundaries.TryGetMethod(address, out var boundary)
+            || boundary.StartAddress != address)
         {
             return false;
         }
@@ -1442,12 +1666,13 @@ public sealed class NativeDecompilerSession : IDisposable
     /// </summary>
     internal SemanticMethod? AnalyzeSemanticRecord(
         ScriptMethodRecord record,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool forClosureInlining = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var effective = cancellationToken.CanBeCanceled ? cancellationToken : _activeCancellation.Value;
         effective.ThrowIfCancellationRequested();
-        return Analyze(record, effective, structure: false).Unit.Semantic;
+        return Analyze(record, effective, structure: false, forClosureInlining: forClosureInlining).Unit.Semantic;
     }
 
     /// <summary>
@@ -1456,12 +1681,18 @@ public sealed class NativeDecompilerSession : IDisposable
     /// </summary>
     private uint? ReadInstruction(ulong address)
     {
+        var original = Disassembly.TailUnmerging.OriginalAddress(address);
+        if (original == 0 || !_image.IsReadableVirtualAddress(original))
+        {
+            return null;
+        }
+
         try
         {
             // 拆尾拷贝出来的指令占的是镜像之外的地址：指令字在它的原地址上。
-            return _image.ReadUInt32(Disassembly.TailUnmerging.OriginalAddress(address));
+            return _image.TryReadUInt32(original, out var word) ? word : null;
         }
-        catch (InvalidDataException)
+        catch (Exception ex) when (ex is InvalidDataException or ArgumentOutOfRangeException or OverflowException)
         {
             return null;
         }
@@ -1653,7 +1884,57 @@ public sealed class NativeDecompilerSession : IDisposable
                 return matched;
             },
             FieldType: key => Live()?._adapters.FindInstanceFieldByName(key.DeclaringType, key.Name)?.Type,
-            ReturnType: key => Live()?._adapters.MethodReturnType(key));
+            ReturnType: key => Live()?._adapters.MethodReturnType(key),
+            HasUserConversion: (from, to) => Live()?._parameterDefaults is ParameterDefaultLookup lookup
+                ? lookup.GetUserConversion(from, to)
+                : null,
+            IsGenericParameter: key => Live()?._parameterDefaults is IMethodSignatureLookup sigs
+                ? sigs.IsGenericParameter(key)
+                : null,
+            IsEmptyStruct: key =>
+            {
+                if (Live()?._adapters is not { } adapters)
+                {
+                    return false;
+                }
+
+                static bool HasZeroLeafFields(FactDbSemanticAdapters ad, TypeKey candidate, int depth)
+                {
+                    if (depth > 4 || ad.IsValueType(candidate) != true || FactDbSemanticAdapters.IsPrimitiveValueType(candidate))
+                    {
+                        return false;
+                    }
+
+                    if (((IInstanceFieldLookup)ad).CompleteUnboxedInstanceFields(candidate) is not { } fields)
+                    {
+                        return false;
+                    }
+
+                    if (fields.Count == 0)
+                    {
+                        return true;
+                    }
+
+                    foreach (var (_, f) in fields)
+                    {
+                        if (f.Key.Name == "value__"
+                            || f.Type is not TypeConstraint.ManagedValue { Type: var nested }
+                            || !HasZeroLeafFields(ad, nested, depth + 1))
+                        {
+                            return false;
+                        }
+                    }
+
+                    return true;
+                }
+
+                return HasZeroLeafFields(adapters, key, 0);
+            },
+            FirstFieldName: key => Live()?._adapters is { } adapters
+                && adapters.IsValueType(key) == true
+                && !FactDbSemanticAdapters.IsPrimitiveValueType(key)
+                    ? ((IInstanceFieldLookup)adapters).FindInstanceField(key, 0)?.Key.Name
+                    : null);
     }
 
     /// <summary>
@@ -1884,6 +2165,9 @@ public sealed class NativeDecompilerSession : IDisposable
         CSharpCoercion.MatchingUnionField = hooks.MatchingUnionField;
         CSharpCoercion.FieldType = hooks.FieldType;
         CSharpCoercion.ReturnType = hooks.ReturnType;
+        CSharpCoercion.HasUserConversion = hooks.HasUserConversion;
+        CSharpCoercion.IsGenericParameter = hooks.IsGenericParameter;
+        DeclaredMemberCollector.IsStaticType = key => Live()?._parameterDefaults is IMethodSignatureLookup sigs && sigs.IsStaticType(key);
         CSharpNames.OwnGenericArity = fullName => Live()?._adapters.OwnGenericArity(fullName);
         CSharpNames.OwnArityChain = (ns, name, arity) => Live()?._adapters.OwnArityChain(ns, name, arity);
         CSharpNames.AnonymousTypeProperties = (type, arity) => Live()?._adapters.AnonymousTypeProperties(type, arity);
@@ -1899,15 +2183,17 @@ public sealed class NativeDecompilerSession : IDisposable
         var prevArity = CSharpNames.OwnGenericArity;
         var prevChain = CSharpNames.OwnArityChain;
         var prevAnon = CSharpNames.AnonymousTypeProperties;
+        var prevStaticType = DeclaredMemberCollector.IsStaticType;
         var coercionScope = CSharpCoercion.EnterScope(BuildCoercionHooks());
         var weak = new WeakReference<NativeDecompilerSession>(this);
         NativeDecompilerSession? Live() =>
             weak.TryGetTarget(out var target) && !target._disposed ? target : null;
+        DeclaredMemberCollector.IsStaticType = key => Live()?._parameterDefaults is IMethodSignatureLookup sigs && sigs.IsStaticType(key);
         CSharpNames.OwnGenericArity = fullName => Live()?._adapters.OwnGenericArity(fullName);
         CSharpNames.OwnArityChain = (ns, name, arity) => Live()?._adapters.OwnArityChain(ns, name, arity);
         CSharpNames.AnonymousTypeProperties = (type, arity) => Live()?._adapters.AnonymousTypeProperties(type, arity);
         s_emitHooksOwner.Value = weak;
-        return new EmitHooksScope(coercionScope, prevOwner, prevArity, prevChain, prevAnon);
+        return new EmitHooksScope(coercionScope, prevOwner, prevArity, prevChain, prevAnon, prevStaticType);
     }
 
     private sealed class EmitHooksScope(
@@ -1915,11 +2201,13 @@ public sealed class NativeDecompilerSession : IDisposable
         WeakReference<NativeDecompilerSession>? prevOwner,
         Func<string, int?>? prevArity,
         Func<string, string, int, int[]?>? prevChain,
-        Func<TypeKey, int, ImmutableArray<string>?>? prevAnon) : IDisposable
+        Func<TypeKey, int, ImmutableArray<string>?>? prevAnon,
+        Func<TypeKey, bool>? prevStaticType) : IDisposable
     {
         public void Dispose()
         {
             coercionScope.Dispose();
+            DeclaredMemberCollector.IsStaticType = prevStaticType;
             CSharpNames.OwnGenericArity = prevArity;
             CSharpNames.OwnArityChain = prevChain;
             CSharpNames.AnonymousTypeProperties = prevAnon;
@@ -1945,6 +2233,9 @@ public sealed class NativeDecompilerSession : IDisposable
         CSharpCoercion.MatchingUnionField = null;
         CSharpCoercion.FieldType = null;
         CSharpCoercion.ReturnType = null;
+        CSharpCoercion.HasUserConversion = null;
+        CSharpCoercion.IsGenericParameter = null;
+        DeclaredMemberCollector.IsStaticType = null;
         CSharpNames.OwnGenericArity = null;
         CSharpNames.OwnArityChain = null;
         CSharpNames.AnonymousTypeProperties = null;
@@ -1954,9 +2245,11 @@ public sealed class NativeDecompilerSession : IDisposable
     private MethodAnalysisResult Analyze(
         ScriptMethodRecord method,
         CancellationToken cancellationToken,
-        bool structure = true)
+        bool structure = true,
+        bool specialize = true,
+        bool forClosureInlining = false)
     {
-        AttachEmitHooks();
+        using var emitHooks = EnterEmitHooksScope();
         if (!_boundaries.TryGetMethod(method.Address, out var boundary)
             || boundary.StartAddress != method.Address)
         {
@@ -1979,16 +2272,20 @@ public sealed class NativeDecompilerSession : IDisposable
 
         try
         {
+            var graphOptions = _adapters.HasProvenVoidReturn(method.Address, method.Method)
+                ? _voidGraphOptions
+                : _graphOptions;
             return _pipeline.Analyze(
                 new MethodAnalysisRequest(
                     method.Method,
                     method.Address,
                     bytes,
-                    TargetAbi.Aapcs64,
-                    new Arm64AnalysisContext(_boundaries, _graphOptions, ReadInstruction, ClassifyEmptyRetCallee),
-                    Export: structure),
+                    _abi,
+                    new MachineAnalysisContext(_boundaries, graphOptions, ReadInstruction, ClassifyEmptyRetCallee),
+                    Export: structure) { ForClosureInlining = forClosureInlining },
                 cancellationToken,
-                structure);
+                structure,
+                specialize);
         }
         finally
         {
@@ -2017,28 +2314,24 @@ public sealed class NativeDecompilerSession : IDisposable
     /// 被误报成"逻辑不完整"。<c>.eh_frame</c> 的 FDE 是编译器写下的函数真实边界，用它
     /// 收紧。只收紧、不放宽：FDE 缺失或反而更长时保持原样。
     /// </summary>
-    private static ImmutableArray<MethodBoundary> ClampToEhFrame(
+    private static ImmutableArray<MethodBoundary> ClampToUnwind(
         ImmutableArray<MethodBoundary> boundaries,
-        ElfImage image,
+        IReadOnlyDictionary<ulong, ulong> unwindEnds,
         int maximumMethodBytes)
     {
-        var fdeEnds = EhFrameReader.Parse(image).Fdes
-            .GroupBy(fde => fde.StartAddress)
-            .ToDictionary(group => group.Key, group => group.Min(fde => fde.EndAddress));
-
         return boundaries
             .Select(boundary =>
             {
-                if (fdeEnds.TryGetValue(boundary.StartAddress, out var end)
+                if (unwindEnds.TryGetValue(boundary.StartAddress, out var end)
                     && end > boundary.StartAddress
                     && end < boundary.EndAddress)
                 {
                     return boundary with { EndAddress = end };
                 }
 
-                // 没有 FDE 可对账时才套体积上限：起点缺失会让"下一个方法起点"一路延伸。
+                // 没有展开边界可对账时才套体积上限：起点缺失会让"下一个方法起点"一路延伸。
                 var capped = checked(boundary.StartAddress + (ulong)maximumMethodBytes);
-                return !fdeEnds.ContainsKey(boundary.StartAddress) && capped < boundary.EndAddress
+                return !unwindEnds.ContainsKey(boundary.StartAddress) && capped < boundary.EndAddress
                     ? boundary with { EndAddress = capped }
                     : boundary;
             })
@@ -2054,19 +2347,23 @@ public sealed class NativeDecompilerSession : IDisposable
         ulong? metadataRegistrationAddress,
         string? runtimeFactEvidencePath,
         string imageName,
-        ElfImage image,
+        IBinaryImage image,
+        IInstructionDecoder? decoder,
+        TargetAbi abi,
+        TargetAbiSpec abiSpec,
         GlobalMetadata metadata,
+        MetadataMemberModel? memberModel,
         FactDb facts,
         IReadOnlyList<ScriptMethodRecord> scriptMethods,
         IReadOnlyList<ScriptStringRecord> scriptStrings,
         IMetadataCodec codec,
         out Il2CppRuntimeLayout? runtimeLayout,
-        out SourceProfileBundle? activeProfile,
-        out string? activeProfilePath)
+        out ulong? defaultsAddress,
+        out CustomAttributeCatalog? customAttributes)
     {
         runtimeLayout = null;
-        activeProfile = null;
-        activeProfilePath = null;
+        defaultsAddress = null;
+        customAttributes = null;
         var explicitAuto = string.Equals(sourceProfilePath, "auto", StringComparison.OrdinalIgnoreCase);
         var anyProfileInput = !string.IsNullOrWhiteSpace(sourceProfilePath)
             || codeRegistrationAddress.HasValue
@@ -2083,14 +2380,15 @@ public sealed class NativeDecompilerSession : IDisposable
                 "两个 registration 地址必须同时显式提供或同时省略。");
         }
 
-        SourceProfileBundle profile;
+        var imageCount = memberModel?.Images.Length ?? ImageCount(metadata);
+        SourceProfileBundle rawProfile;
         if (explicitAuto || string.IsNullOrWhiteSpace(sourceProfilePath))
         {
             var auto = SourceProfileCatalog.SelectBest(
                 image,
                 metadata,
                 facts.Types.Count,
-                ImageCount(metadata),
+                imageCount,
                 scriptMethods.Select(record => record.Address));
             if (auto is null)
             {
@@ -2103,64 +2401,29 @@ public sealed class NativeDecompilerSession : IDisposable
                 return new HelperAddressBindingTable();
             }
 
-            profile = auto.Profile;
+            rawProfile = auto.Profile;
             sourceProfilePath = auto.Path;
             facts.Diagnostics.Info("PROFILE_AUTO", auto.Summary);
             Console.Error.WriteLine("[profile] " + auto.Summary);
         }
         else
         {
-            profile = SourceProfileJson.Deserialize<SourceProfileBundle>(
+            rawProfile = SourceProfileJson.Deserialize<SourceProfileBundle>(
                 File.ReadAllText(sourceProfilePath));
-            if (!string.Equals(profile.Schema, SourceProfileSchemas.Bundle, StringComparison.Ordinal)
+            if (!string.Equals(rawProfile.Schema, SourceProfileSchemas.Bundle, StringComparison.Ordinal)
                 || !string.Equals(
-                    SourceProfileJson.WithContentHash(profile).ContentHash,
-                    profile.ContentHash,
+                    SourceProfileJson.WithContentHash(rawProfile).ContentHash,
+                    rawProfile.ContentHash,
                     StringComparison.OrdinalIgnoreCase))
             {
                 throw new InvalidDataException("source profile schema 或内容哈希无效。");
             }
         }
 
-        // 画像对不对，问目标自己：Il2CppClass 偏移（cctor / interface_offsets_count / typeHierarchyDepth）与画像不符时，
-        // 改用同目录里同一 metadata 版本、偏移全部吻合的那份。
-        if (scriptMethods.Count > 0 && Environment.GetEnvironmentVariable("IL2CPP_KEEP_PROFILE") != "1")
-        {
-            var starts = scriptMethods
-                .Select(record => record.Address)
-                .Where(address => address != 0)
-                .Distinct()
-                .Order()
-                .ToArray();
-            var observed = ProfileFingerprint.ObservedClassInitOffset(image, starts);
-            var observedIfaceCount = ProfileFingerprint.ObservedInterfaceOffsetsCount(image, starts);
-            var observedDepth = ProfileFingerprint.ObservedTypeHierarchyDepth(image, starts);
-            var reconciled = ProfileFingerprint.Reconcile(
-                profile,
-                sourceProfilePath!,
-                observed,
-                metadata.Version,
-                observedIfaceCount,
-                observedDepth);
-            if (reconciled.Note is { } note)
-            {
-                facts.Diagnostics.Warn("PROFILE_FINGERPRINT", note);
-                Console.Error.WriteLine("[profile] " + note);
-            }
-
-            profile = reconciled.Profile;
-            sourceProfilePath = reconciled.Path;
-        }
-
-        activeProfile = profile;
-        activeProfilePath = sourceProfilePath;
-
-        var exactSource = profile.MetadataVersion == metadata.Version;
-        profile = PortableRegistrationLayout.Attach(profile);
-        // 运行时结构（Il2CppClass / MethodInfo）跟的是源码画像，不是 metadata 文件版本。
-        // metadata 29 与 31 可以共用同一份 2022.3 头文件布局。helper 由 catalog 授权
-        // 的操作 + dynsym C API 绑定，不再要求 metadata 版本数字相等。
-        runtimeLayout = Il2CppRuntimeLayout.FromProfile(profile);
+        var exactSource = rawProfile.MetadataVersion == metadata.Version;
+        var profile = PortableRegistrationLayout.Attach(rawProfile, abiSpec);
+        // 运行时结构（Il2CppClass / MethodInfo）跟的是源码画像与目标 ABI，不是 metadata 文件版本。
+        runtimeLayout = Il2CppRuntimeLayout.FromProfile(profile, image.PointerSize, abi);
         if (runtimeLayout is not null)
         {
             runtimeLayout = runtimeLayout with { PointerSize = image.PointerSize };
@@ -2172,19 +2435,28 @@ public sealed class NativeDecompilerSession : IDisposable
                 elfPath,
                 metadataPath,
                 scriptJsonPath,
-                sourceProfilePath,
+                ref sourceProfilePath,
                 codeRegistrationAddress,
                 metadataRegistrationAddress,
                 runtimeFactEvidencePath,
                 imageName,
                 image,
+                decoder,
+                abi,
+                abiSpec,
                 metadata,
+                memberModel,
+                imageCount,
                 facts,
                 scriptMethods,
                 scriptStrings,
                 codec,
-                profile,
-                exactSource);
+                rawProfile,
+                ref profile,
+                ref exactSource,
+                ref runtimeLayout,
+                out defaultsAddress,
+                out customAttributes);
         }
         catch (InvalidDataException exception)
         {
@@ -2199,20 +2471,31 @@ public sealed class NativeDecompilerSession : IDisposable
         string elfPath,
         string metadataPath,
         string scriptJsonPath,
-        string? sourceProfilePath,
+        ref string? sourceProfilePath,
         ulong? codeRegistrationAddress,
         ulong? metadataRegistrationAddress,
         string? runtimeFactEvidencePath,
         string imageName,
-        ElfImage image,
+        IBinaryImage image,
+        IInstructionDecoder? decoder,
+        TargetAbi abi,
+        TargetAbiSpec abiSpec,
         GlobalMetadata metadata,
+        MetadataMemberModel? memberModel,
+        int imageCount,
         FactDb facts,
         IReadOnlyList<ScriptMethodRecord> scriptMethods,
         IReadOnlyList<ScriptStringRecord> scriptStrings,
         IMetadataCodec codec,
-        SourceProfileBundle profile,
-        bool exactSource)
+        SourceProfileBundle rawProfile,
+        ref SourceProfileBundle profile,
+        ref bool exactSource,
+        ref Il2CppRuntimeLayout? runtimeLayout,
+        out ulong? defaultsAddress,
+        out CustomAttributeCatalog? customAttributes)
     {
+        defaultsAddress = null;
+        customAttributes = null;
         var reader = new RegistrationReader(
             image,
             profile,
@@ -2249,6 +2532,106 @@ public sealed class NativeDecompilerSession : IDisposable
                 $"source profile 未通过目标 registration 验收：{string.Join("; ", failures)}");
         }
 
+        // 在触发任何全镜像扫描（MetadataUsageSlotScanner / TypeModelBinder / MethodSpecBinder / RgctxBinder）之前，
+        // 先直接从 scriptMethods 或 CodeRegistration.codeGenModules 提取有序方法起点完成 4 维运行时画像对账，
+        // 确保 250 MB+ 镜像永远只做单次扫描。
+        if (!string.IsNullOrEmpty(sourceProfilePath)
+            && Environment.GetEnvironmentVariable("IL2CPP_KEEP_PROFILE") != "1")
+        {
+            var methodAddresses = CollectSortedMethodAddressesForFingerprint(image, reader, code.Value, scriptMethods);
+            if (methodAddresses.Length > 0)
+            {
+                var observedCctor = ProfileFingerprint.ObservedClassInitOffset(image, methodAddresses);
+                var observedIfaceCount = ProfileFingerprint.ObservedInterfaceOffsetsCount(image, methodAddresses);
+                var observedDepth = ProfileFingerprint.ObservedTypeHierarchyDepth(image, methodAddresses);
+                bool? observedRgctxPtr = null;
+                if (code.Value.CodeGenModules is { Count: > 0 } modules)
+                {
+                    var probeReader = new RegistrationReader(image, profile, EvidenceConfidence.Candidate);
+                    observedRgctxPtr = ProfileFingerprint.ObservedRgctxUsesDataPointer(image, probeReader, modules);
+                }
+
+                var reconciled = ProfileFingerprint.Reconcile(
+                    rawProfile,
+                    sourceProfilePath,
+                    observedCctor,
+                    metadata.Version,
+                    observedIfaceCount,
+                    observedDepth,
+                    observedRgctxPtr,
+                    targetAbi: abi);
+                if (!ReferenceEquals(reconciled.Profile, rawProfile))
+                {
+                    var candidateProfile = PortableRegistrationLayout.Attach(reconciled.Profile, abiSpec);
+                    var candidateExact = candidateProfile.MetadataVersion == metadata.Version;
+                    var candidateReader = new RegistrationReader(
+                        image,
+                        candidateProfile,
+                        candidateExact ? EvidenceConfidence.Fact : EvidenceConfidence.Candidate);
+                    ProvenFact<CodeRegistration>? candidateCode = null;
+                    ProvenFact<MetadataRegistration>? candidateReg = null;
+                    try
+                    {
+                        if (code.Value.Address != 0 && registration.Value.Address != 0)
+                        {
+                            var reReadCode = candidateReader.ReadCodeRegistration(code.Value.Address);
+                            var reReadReg = candidateReader.ReadMetadataRegistration(registration.Value.Address);
+                            if (candidateReader.ValidatePointerGraph(reReadCode.Value, reReadReg.Value, out _))
+                            {
+                                candidateCode = reReadCode;
+                                candidateReg = reReadReg;
+                            }
+                        }
+
+                        if (candidateCode is null || candidateReg is null)
+                        {
+                            var rediscovered = RegistrationDiscovery.Discover(
+                                image,
+                                candidateProfile,
+                                facts.Types.Count,
+                                candidateExact ? EvidenceConfidence.Fact : EvidenceConfidence.Candidate);
+                            if (candidateReader.ValidatePointerGraph(rediscovered.Code.Value, rediscovered.Metadata.Value, out _))
+                            {
+                                candidateCode = rediscovered.Code;
+                                candidateReg = rediscovered.Metadata;
+                            }
+                        }
+                    }
+                    catch (InvalidDataException)
+                    {
+                        candidateCode = null;
+                        candidateReg = null;
+                    }
+
+                    if (candidateCode is not null && candidateReg is not null)
+                    {
+                        rawProfile = reconciled.Profile;
+                        sourceProfilePath = reconciled.Path;
+                        profile = candidateProfile;
+                        exactSource = candidateExact;
+                        reader = candidateReader;
+                        code = candidateCode;
+                        registration = candidateReg;
+                        var updatedLayout = Il2CppRuntimeLayout.FromProfile(profile, image.PointerSize, abi);
+                        if (updatedLayout is not null)
+                        {
+                            runtimeLayout = updatedLayout with { PointerSize = image.PointerSize };
+                        }
+
+                        if (reconciled.Note is { } note)
+                        {
+                            facts.Diagnostics.Warn("PROFILE_FINGERPRINT", note);
+                            Console.Error.WriteLine("[profile] " + note);
+                        }
+                    }
+                }
+            }
+        }
+
+        defaultsAddress = runtimeLayout?.DefaultsCorlib is { } corlib && decoder is not null
+            ? Il2CppDefaultsLocator.Find(image, decoder, corlib)
+            : null;
+
         // 先验来自哪个 Unity 版本只决定“怎么找到候选”；能不能当事实用，由目标自身的
         // 不变量说了算。全部成立就换成纯目标侧证据升格，否则保持 Candidate。
         var acceptance = TargetRegistrationAcceptance.Evaluate(
@@ -2257,7 +2640,7 @@ public sealed class NativeDecompilerSession : IDisposable
             registration.Value,
             graphValid,
             facts.Types.Count,
-            ImageCount(metadata));
+            imageCount);
         var prior = $"{profile.UnityVersion}/md{profile.MetadataVersion}";
         code = TargetRegistrationAcceptance.Promote(code, acceptance, prior);
         registration = TargetRegistrationAcceptance.Promote(registration, acceptance, prior);
@@ -2320,6 +2703,7 @@ public sealed class NativeDecompilerSession : IDisposable
                 registration,
                 facts,
                 scriptStrings.Select(item => (item.Address, item.Value))));
+        var excludedDefaultsSlot = defaultsAddress;
         TryBind(
             facts,
             "METADATA_USAGE_SLOTS",
@@ -2329,8 +2713,8 @@ public sealed class NativeDecompilerSession : IDisposable
                 registration,
                 facts,
                 codec,
-                CompiledLayoutLookup.SizeOf(profile.CompiledLayouts, "Il2CppFieldRef")
-                    ?? MetadataUsageSlotScanner.Il2CppFieldRefEntrySize));
+                MetadataUsageSlotScanner.ResolveFieldRefEntrySize(metadata),
+                excludedDefaultsSlot));
         TryBind(
             facts,
             "METHOD_SPEC",
@@ -2343,22 +2727,29 @@ public sealed class NativeDecompilerSession : IDisposable
             facts,
             "GENERIC_INST",
             () => GenericInstBinder.Bind(image, registration, facts));
+        CustomAttributeCatalog? builtAttributes = null;
         TryBind(
             facts,
             "INSTANCE_FIELD_LAYOUT",
             () =>
             {
-                var attributes = MetadataMemberReader.TryRead(metadata, out var memberModel, out _)
-                    && memberModel is not null
-                        ? CustomAttributeCatalog.Read(metadata, memberModel)
-                        : null;
+                builtAttributes = memberModel is not null
+                    ? CustomAttributeCatalog.Read(
+                        metadata,
+                        memberModel,
+                        facts.MetadataRegistration?.Value.Types is { Count: > 0 } types
+                            ? new Il2CppTypeGraph(image, types, memberModel.Types.Length)
+                            : null)
+                    : null;
                 InstanceFieldLayoutBinder.Bind(
                     facts,
                     image.PointerSize,
                     image.PointerSize * 2,
-                    attributes);
+                    builtAttributes);
             });
-        TryBind(facts, "RGCTX", () => RgctxBinder.Bind(image, facts, profile, metadata));
+        customAttributes = builtAttributes;
+        var boundProfile = profile;
+        TryBind(facts, "RGCTX", () => RgctxBinder.Bind(image, facts, boundProfile, metadata));
         var configuration = new BenchmarkGameConfiguration(
             "native",
             elfPath,
@@ -2389,6 +2780,201 @@ public sealed class NativeDecompilerSession : IDisposable
                 profile,
                 image),
             symbols);
+    }
+
+    private static ulong[] CollectSortedMethodAddressesForFingerprint(
+        IBinaryImage image,
+        RegistrationReader reader,
+        CodeRegistration code,
+        IReadOnlyList<ScriptMethodRecord> scriptMethods)
+    {
+        if (scriptMethods.Count > 0)
+        {
+            return scriptMethods
+                .Select(record => record.Address)
+                .Where(address => address != 0)
+                .Distinct()
+                .Order()
+                .ToArray();
+        }
+
+        if (code.CodeGenModules is not { Count: > 0 } modules)
+        {
+            return [];
+        }
+
+        var seen = new HashSet<ulong>();
+        var pointerSize = (ulong)image.PointerSize;
+        var moduleCount = (int)Math.Min(modules.Count, 4096UL);
+        for (var m = 0; m < moduleCount; m++)
+        {
+            try
+            {
+                var modAddr = image.ReadRelocatedPointer(checked(modules.Address + (ulong)m * pointerSize));
+                if (modAddr == 0)
+                {
+                    continue;
+                }
+
+                var module = reader.ReadCodeGenModule(modAddr).Value;
+                var ptrCount = (int)Math.Min(module.MethodPointers.Count, 1_000_000UL);
+                var baseAddr = module.MethodPointers.Address;
+                for (var i = 0; i < ptrCount; i++)
+                {
+                    var ptr = image.ReadRelocatedPointer(checked(baseAddr + (ulong)i * pointerSize));
+                    if (ptr != 0)
+                    {
+                        seen.Add(ptr);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is InvalidDataException or OverflowException or ArgumentOutOfRangeException)
+            {
+            }
+        }
+
+        if (seen.Count == 0)
+        {
+            return [];
+        }
+
+        var sorted = seen.ToArray();
+        Array.Sort(sorted);
+        return sorted;
+    }
+
+    private static ImmutableHashSet<ulong> BuildEffectiveNoReturnTargets(
+        NoReturnAnalysisResult noReturn,
+        IReadOnlyDictionary<ulong, string> pltSymbols,
+        HelperAddressBindingTable helperBindings)
+    {
+        var baseSet = noReturn.Addresses;
+        ImmutableHashSet<ulong>.Builder? builder = null;
+        foreach (var (addr, sym) in pltSymbols)
+        {
+            if (NoReturnAnalysis.AbiNoReturnImports.Contains(sym) && !baseSet.Contains(addr))
+            {
+                builder ??= baseSet.ToBuilder();
+                builder.Add(addr);
+            }
+        }
+
+        foreach (var addr in helperBindings.Addresses)
+        {
+            if (helperBindings.TryGetFact(addr, out var bound, out _)
+                && bound.Effects.HasFlag(HelperEffect.NoReturn)
+                && !baseSet.Contains(addr))
+            {
+                builder ??= baseSet.ToBuilder();
+                builder.Add(addr);
+            }
+        }
+
+        return builder is null ? baseSet : builder.ToImmutable();
+    }
+
+    private static IReadOnlyDictionary<ulong, string> ReconcilePltSymbolsWithNoReturn(
+        IReadOnlyDictionary<ulong, string> pltSymbols,
+        NoReturnAnalysisResult noReturn)
+    {
+        if (pltSymbols.Count == 0 || noReturn.Functions.IsEmpty)
+        {
+            return pltSymbols;
+        }
+
+        var hasExplicitStackChkFail = pltSymbols.Any(kv =>
+            kv.Value == "__stack_chk_fail" && noReturn.Functions.ContainsKey(kv.Key));
+        Dictionary<ulong, string>? patched = null;
+        foreach (var (stubAddr, symName) in pltSymbols)
+        {
+            if (!noReturn.Functions.TryGetValue(stubAddr, out var proof)
+                || proof == NoReturnProof.AbiNoReturnImport
+                || NoReturnAnalysis.AbiNoReturnImports.Contains(symName))
+            {
+                continue;
+            }
+
+            // A PLT stub proven NoReturn by FdeTailCallTrap / NoReachableReturn cannot be a returning
+            // memory/math libc routine (e.g. libanort.so poisoning __stack_chk_fail's PLT slot as "memset").
+            patched ??= new Dictionary<ulong, string>(pltSymbols);
+            patched[stubAddr] = hasExplicitStackChkFail ? "abort" : "__stack_chk_fail";
+        }
+
+        return patched ?? pltSymbols;
+    }
+
+    private static HelperAddressBindingTable SeedPltHelperBindings(
+        HelperAddressBindingTable existing,
+        IReadOnlyDictionary<ulong, string> pltSymbols)
+    {
+        if (pltSymbols.Count == 0)
+        {
+            return existing;
+        }
+
+        List<HelperAddressBinding>? added = null;
+        foreach (var (address, symbol) in pltSymbols)
+        {
+            if (address == 0
+                || string.IsNullOrEmpty(symbol)
+                || existing.TryGetFact(address, out _, out _)
+                || HelperOperationMap.FromName(symbol) is not { } operation)
+            {
+                continue;
+            }
+
+            added ??= [];
+            var identity = new HelperIdentity(operation, symbol, HelperOperationMap.DefaultEffects(operation));
+            var evidence = new EvidenceSet(
+            [
+                new EvidenceRef(
+                    EvidenceSourceKind.Derived,
+                    EvidenceConfidence.Fact,
+                    "helper.plt",
+                    $"plt {symbol} = {operation.CanonicalName()}",
+                    AddressStart: address,
+                    AddressEnd: address)
+            ]);
+            added.Add(new HelperAddressBinding(address, identity, EvidenceConfidence.Fact, evidence));
+        }
+
+        return added is null
+            ? existing
+            : MergeHelperBindings(existing, new HelperAddressBindingTable(added));
+    }
+
+    private static HelperAddressBindingTable PropagateCanonicalHelperTargets(
+        HelperAddressBindingTable existing,
+        NativeCalleeSummarizer summarizer)
+    {
+        List<HelperAddressBinding>? added = null;
+        var seenCanon = new HashSet<ulong>();
+        foreach (var address in existing.Addresses)
+        {
+            if (address == 0)
+            {
+                continue;
+            }
+
+            var canonical = summarizer.ResolveCanonicalTarget(address);
+            if (canonical == 0
+                || canonical == address
+                || existing.TryGetFact(canonical, out _, out _)
+                || !seenCanon.Add(canonical))
+            {
+                continue;
+            }
+
+            foreach (var binding in existing.GetBindings(address))
+            {
+                added ??= [];
+                added.Add(new HelperAddressBinding(canonical, binding.Identity, binding.Confidence, binding.Evidence));
+            }
+        }
+
+        return added is null
+            ? existing
+            : MergeHelperBindings(existing, new HelperAddressBindingTable(added));
     }
 
     private static void TryBind(FactDb facts, string code, Action action)
@@ -2447,52 +3033,40 @@ public sealed class NativeDecompilerSession : IDisposable
         return builder.ToImmutable();
     }
 
-    private static ImmutableArray<ScriptMethodRecord>? AnnotateGenericInstances(
+    private static (ImmutableArray<ScriptMethodRecord> Annotated, ImmutableArray<ScriptMethodRecord> Synthesized) AnnotateAndSynthesizeGenericInstances(
         GlobalMetadata metadata,
+        MetadataMemberModel? preloadedModel,
         FactDb facts,
-        ElfImage image,
-        ImmutableArray<ScriptMethodRecord> records)
-    {
-        if (facts.MetadataRegistration?.Value.Types is not { Count: > 0 } types
-            || !MetadataMemberReader.TryRead(metadata, out var model, out _)
-            || model is null)
-        {
-            return null;
-        }
-
-        var naming = new MetadataTypeNaming(model, new Il2CppTypeGraph(image, types, model.Types.Length));
-        return GenericMethodPointerCatalog.Annotate(image, facts, naming, records, metadata);
-    }
-
-    private static ImmutableArray<ScriptMethodRecord> SynthesizeGenericInstances(
-        GlobalMetadata metadata,
-        FactDb facts,
-        ElfImage image,
+        IBinaryImage image,
+        ImmutableArray<ScriptMethodRecord> records,
         IReadOnlyList<ScriptMethodRecord> known)
     {
+        var model = preloadedModel ?? (MetadataMemberReader.TryRead(metadata, out var loaded, out _) ? loaded : null);
         if (facts.MetadataRegistration?.Value.Types is not { Count: > 0 } types
-            || !MetadataMemberReader.TryRead(metadata, out var model, out _)
             || model is null)
         {
-            return [];
+            return (records, []);
         }
 
         var naming = new MetadataTypeNaming(model, new Il2CppTypeGraph(image, types, model.Types.Length));
-        return GenericMethodPointerCatalog.Synthesize(
+        return GenericMethodPointerCatalog.AnnotateAndSynthesize(
             image,
             facts,
             naming,
+            records,
             known.Select(record => (record.Address, record.Name)).ToHashSet(),
             metadata);
     }
 
     private static (IEnumMemberNamer? Enums, IParameterDefaultLookup? Defaults, CSharpShellUsings? Usings, MetadataMemberModel? Members, CustomAttributeCatalog? Attributes) TryCreateMetadataTables(
         GlobalMetadata metadata,
+        MetadataMemberModel? preloadedModel,
+        CustomAttributeCatalog? preloadedAttributes,
         FactDb facts,
-        ElfImage image)
+        IBinaryImage image)
     {
-        if (!MetadataMemberReader.TryRead(metadata, out var model, out _)
-            || model is null)
+        var model = preloadedModel ?? (MetadataMemberReader.TryRead(metadata, out var loaded, out _) ? loaded : null);
+        if (model is null)
         {
             return (null, null, null, null, null);
         }
@@ -2502,13 +3076,67 @@ public sealed class NativeDecompilerSession : IDisposable
             ? new Il2CppTypeGraph(image, types.Value, model.Types.Length)
             : null;
         var naming = new MetadataTypeNaming(model, graph);
-        var attributes = CustomAttributeCatalog.Read(metadata, model, graph);
+        var attributes = preloadedAttributes ?? CustomAttributeCatalog.Read(metadata, model, graph);
+        var explicitOffsets = BuildExplicitFieldOffsets(model, facts, image.PointerSize);
+        var fixedSizes = ImmutableDictionary.CreateBuilder<int, int>();
+        var header = image.PointerSize * 2;
+        foreach (var type in model.Types)
+        {
+            if (type.IsValueType && type.Name.EndsWith("e__FixedBuffer", StringComparison.Ordinal)
+                && model.DeclaringTypes.ContainsKey(type.Index)
+                && facts.Types.TryGetValue(type.Index, out var fact) && fact.CanRewrite
+                && fact.Value.InstanceSize is { } size && size > header)
+            {
+                fixedSizes[type.Index] = size - header;
+            }
+        }
+        if (!explicitOffsets.IsEmpty || fixedSizes.Count > 0)
+        {
+            model = model with { ExplicitFieldOffsets = explicitOffsets, FixedBufferSizes = fixedSizes.ToImmutable() };
+        }
+
         return (
             EnumMemberNamer.FromMetadata(model, naming, attributes.GetFlagsEnums()),
             ParameterDefaultLookup.FromMetadata(model, naming, attributes),
             new CSharpShellUsings(model, naming),
             model,
             attributes);
+    }
+
+    private static ImmutableDictionary<int, int> BuildExplicitFieldOffsets(
+        MetadataMemberModel model,
+        FactDb facts,
+        int pointerSize)
+    {
+        var objectHeader = 2 * pointerSize;
+        var builder = ImmutableDictionary.CreateBuilder<int, int>();
+        foreach (var type in model.Types)
+        {
+            if (!type.IsExplicitLayout)
+            {
+                continue;
+            }
+
+            var end = Math.Min(type.Fields.End, model.Fields.Length);
+            for (var index = Math.Max(type.Fields.Start, 0); index < end; index++)
+            {
+                if (!facts.Fields.TryGetValue(index, out var fieldFact)
+                    || !fieldFact.CanRewrite
+                    || fieldFact.Value.Offset is not { } rawOffset
+                    || Il2CppFieldOffsets.IsThreadLocalStatic(rawOffset))
+                {
+                    continue;
+                }
+
+                var relative = type.IsValueType ? rawOffset - objectHeader : rawOffset;
+                if (relative >= 0)
+                {
+                    builder[index] = relative;
+                }
+            }
+        }
+
+        return builder.ToImmutable();
     }
 
     public void Dispose()
@@ -2518,7 +3146,7 @@ public sealed class NativeDecompilerSession : IDisposable
             return;
         }
 
-        _decoder.Dispose();
+        _target.Dispose();
         if (s_emitHooksOwner.Value is { } weak && weak.TryGetTarget(out var owner) && ReferenceEquals(owner, this))
         {
             DetachEmitHooks();

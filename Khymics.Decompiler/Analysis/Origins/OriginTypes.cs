@@ -146,9 +146,46 @@ public sealed partial class OriginTypes(
     Func<TypeKey, bool?>? referenceShapeOf = null)
 {
     /// <summary>当前在用的定性表：平时是最终的那张；建基础帧期间换成临时的（那时的定性不带「从帧格读回」这条事实，不能留下）。</summary>
-    private Dictionary<OriginRoot, RootType> _types = [];
-    private HashSet<OriginRoot> _visiting = [];
+    private OriginTypeWorklist _types = new();
     private readonly TypeKey _context = facts.Method.Method.DeclaringType;
+    private readonly TargetAbiDescriptor _abiDesc = facts.Abi;
+    private readonly TargetAbiSpec _abiSpec = facts.AbiSpec;
+    private int PointerSize => (int)(runtime?.RuntimeLayout?.PointerSize ?? _abiDesc.PointerSize);
+    private int PointerBits => _abiDesc.PointerBits;
+
+    private static bool IsPowerOfTwo(int value) => value > 0 && (value & (value - 1)) == 0;
+
+    private bool IsDedicatedIndirectReturnSlot(string slot) =>
+        _abiDesc.DedicatedIndirectReturnRegister is { } indReg
+        && string.Equals(slot, indReg, StringComparison.OrdinalIgnoreCase);
+
+    private int? IntArgSlotIndex(string slot)
+    {
+        var canonical = _abiDesc.CanonicalArgumentRegister(slot) ?? slot;
+        for (var i = 0; i < _abiSpec.IntArgumentRegisters.Count; i++)
+        {
+            if (string.Equals(_abiSpec.IntArgumentRegisters[i], canonical, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return null;
+    }
+
+    private static int FindRegisterSlot(string[] slots, TargetAbiDescriptor abiDesc, string targetRegister)
+    {
+        for (var i = 0; i < slots.Length; i++)
+        {
+            if (string.Equals(slots[i], targetRegister, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(abiDesc.CanonicalArgumentRegister(slots[i]), targetRegister, StringComparison.OrdinalIgnoreCase))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
 
     /// <summary>
     /// 线性形里「从帧格整格读回的值」换成存进去的那颗值（<see cref="FrameContents.Resolve"/>：到达定义给的等式）。
@@ -157,7 +194,7 @@ public sealed partial class OriginTypes(
     /// </summary>
     public LinearForm Through(LinearForm form)
     {
-        if (form.Width != 64 || form.Terms.All(term => term.Key.Kind != OriginRootKind.Memory))
+        if (form.Width != PointerBits || form.Terms.All(term => term.Key.Kind != OriginRootKind.Memory))
         {
             return form;
         }
@@ -166,28 +203,7 @@ public sealed partial class OriginTypes(
         return contents is null ? form : contents.Resolve(form);
     }
 
-    public RootType TypeOf(OriginRoot root)
-    {
-        if (_types.TryGetValue(root, out var known))
-        {
-            return known;
-        }
-
-        // 汇合成环（循环里的 φ）：环上的这一路先不表态，由别的路定；全是环就说不清。
-        if (!_visiting.Add(root))
-        {
-            return RootType.Unknown("cycle");
-        }
-
-        var result = Compute(root);
-        _visiting.Remove(root);
-        if (result.Reason != "cycle")
-        {
-            _types[root] = result;
-        }
-
-        return result;
-    }
+    public RootType TypeOf(OriginRoot root) => _types.Resolve(root, this);
 
     /// <summary>一个访存点落在哪个实例字段上（兼容旧的调用方）；别的情形给原因。</summary>
     public (FieldKey? Field, string? Reason) FieldAt(MemorySite site)
@@ -290,11 +306,13 @@ public sealed partial class OriginTypes(
         return null;
     }
 
-    /// <summary>按值的形参交的是不是地址：AAPCS64 B.4，大于 16 字节的非 HFA 复合类型由调用方拷贝一份、把拷贝的地址放进寄存器。</summary>
+    /// <summary>按值的形参交的是不是地址：超过直传上限（或要求 2 的幂而尺寸不合）的非 HFA 复合类型由调用方拷贝一份、把拷贝的地址放进寄存器。</summary>
     private bool PassedByAddress(TypeConstraint.ManagedValue type)
     {
+        var limit = _abiSpec.MaxDirectAggregateReturnBytes;
         var classified = (abi ?? lookup as IAbiLayoutClassifier)?.Classify(type);
-        if (classified is { Kind: Disassembly.Aapcs64TypeKind.Aggregate, IsHomogeneousFloatingAggregate: false, Size: > 16 })
+        if (classified is { Kind: Disassembly.Aapcs64TypeKind.Aggregate, IsHomogeneousFloatingAggregate: false }
+            && (classified.Size > limit || (_abiSpec.RequirePowerOfTwoAggregateReturn && !IsPowerOfTwo(classified.Size))))
         {
             return true;
         }
@@ -303,11 +321,13 @@ public sealed partial class OriginTypes(
         return classified is { IsHomogeneousFloatingAggregate: false }
             && !FactDbSemanticAdapters.IsPrimitiveValueType(type.Type)
             && lookup.IsValueType(type.Type, _context) is true
-            && lookup.UnboxedInstanceSize(type.Type, _context) is > 16;
+            && lookup.UnboxedInstanceSize(type.Type, _context) is { } unboxedSize
+            && (unboxedSize > limit || (_abiSpec.RequirePowerOfTwoAggregateReturn && !IsPowerOfTwo(unboxedSize)));
     }
 
     private IReadOnlyList<(int Index, long Offset, int Size, bool Indirect)>? _stackHomes;
     private IReadOnlyList<(long BaseOffset, int Size, TypeKey Type)>? _frameStructs;
+    private bool _collectingFrameStructs;
 
     /// <summary>
     /// 扫描方法内全部已解析直接调用的栈帧地址参数（<c>x8</c> sret 结构体返回值、值类型实例方法的 <c>this</c>、
@@ -321,7 +341,15 @@ public sealed partial class OriginTypes(
             return null;
         }
 
-        _frameStructs ??= CollectFrameStructs();
+        if (_frameStructs is null)
+        {
+            if (_collectingFrameStructs)
+            {
+                return null;
+            }
+
+            _frameStructs = CollectFrameStructs();
+        }
         foreach (var (baseOffset, size, structType) in _frameStructs)
         {
             if (offset < baseOffset || offset + width > baseOffset + size)
@@ -336,6 +364,257 @@ public sealed partial class OriginTypes(
         }
 
         return null;
+    }
+
+    private bool IsWholeStructReferenceCompatible(TypeKey structType, int size)
+    {
+        if (size != PointerSize)
+        {
+            return false;
+        }
+
+        var current = structType;
+        for (var depth = 0; depth <= 4; depth++)
+        {
+            if (lookup.FindInstanceField(current, 0, _context) is not { } field)
+            {
+                return false;
+            }
+
+            if (field.Type is TypeConstraint.ManagedValue { Type: var nested })
+            {
+                current = nested;
+                continue;
+            }
+
+            return field.Type is TypeConstraint.ManagedReference or TypeConstraint.ManagedByRef or TypeConstraint.NativePointer;
+        }
+
+        return false;
+    }
+
+    private bool IsWholeStructFloatCompatible(TypeKey structType, int size, int floatBitWidth = 0)
+    {
+        if (floatBitWidth > 0 && floatBitWidth != size * 8)
+        {
+            return false;
+        }
+
+        var current = structType;
+        for (var depth = 0; depth <= 4; depth++)
+        {
+            if (lookup.FindInstanceField(current, 0, _context) is not { } field)
+            {
+                return false;
+            }
+
+            if (field.Type is TypeConstraint.ManagedValue { Type: var nested })
+            {
+                current = nested;
+                continue;
+            }
+
+            return field.Type is TypeConstraint.Float && FieldMatchesLoadWidth(field.Type, size);
+        }
+
+        return false;
+    }
+
+    private bool IsFieldReferenceCompatible(TypeConstraint? field, int width) =>
+        field is TypeConstraint.ManagedReference or TypeConstraint.ManagedByRef or TypeConstraint.NativePointer
+        || (field is TypeConstraint.ManagedValue { Type: var nested }
+            && IsWholeStructReferenceCompatible(nested, width));
+
+    private bool IsFieldFloatCompatible(TypeConstraint? field, int width, int floatBitWidth = 0) =>
+        (field is TypeConstraint.Float fieldFloat
+            && FieldMatchesLoadWidth(fieldFloat, width)
+            && (floatBitWidth <= 0 || fieldFloat.Width <= 0 || fieldFloat.Width == floatBitWidth))
+        || (field is TypeConstraint.ManagedValue { Type: var nested }
+            && IsWholeStructFloatCompatible(nested, width, floatBitWidth));
+
+    private const int MaxConflictWalkNodes = 128;
+
+    private bool HasConflictingArm(
+        OriginRoot root,
+        Func<RootType, bool> rootConflicts,
+        Func<SsaValueId, LinearForm, bool> armValueConflicts,
+        HashSet<OriginRoot> visited,
+        FrameContents? usableFrame = null)
+    {
+        if (visited.Count > MaxConflictWalkNodes)
+        {
+            return false;
+        }
+
+        var sType = TypeOf(root);
+        if (rootConflicts(sType))
+        {
+            return true;
+        }
+
+        if (armValueConflicts(root.Value, LinearForm.Root(root, PointerBits)))
+        {
+            return true;
+        }
+
+        if (root.Kind == OriginRootKind.Memory)
+        {
+            var unwrapped = Through(LinearForm.Root(root, PointerBits));
+            if (unwrapped.IsConstant && armValueConflicts(root.Value, unwrapped))
+            {
+                return true;
+            }
+
+            if (unwrapped.TrySingleRoot(out var storedRoot, out var storedMoved)
+                && storedMoved == 0
+                && storedRoot != root
+                && visited.Add(storedRoot)
+                && HasConflictingArm(storedRoot, rootConflicts, armValueConflicts, visited, usableFrame))
+            {
+                return true;
+            }
+
+            if (usableFrame is { IsUsable: true }
+                && facts.LoadOf(root.Value) is { } loadSite
+                && loadSite.Values.IndexOf(root.Value) is >= 0 and var laneIdx)
+            {
+                long laneStart;
+                long laneEnd;
+                if (usableFrame.AccessOf(loadSite.Operation) is { } accessLanes && laneIdx < accessLanes.Count)
+                {
+                    (laneStart, laneEnd) = accessLanes[laneIdx];
+                }
+                else if (facts.Classify(loadSite.Address) is { Kind: AddressKind.Frame, Offset: var frameOffset }
+                    && loadSite.Size > 0
+                    && loadSite.Values.Length > 0
+                    && loadSite.Size % loadSite.Values.Length == 0)
+                {
+                    var laneWidth = loadSite.Size / loadSite.Values.Length;
+                    laneStart = frameOffset + (long)laneIdx * laneWidth;
+                    laneEnd = laneStart + laneWidth;
+                }
+                else
+                {
+                    return false;
+                }
+
+                foreach (var def in usableFrame.ReachingAt(loadSite.Operation, laneStart, laneEnd))
+                {
+                    if (def is { Kind: FrameDefinitionKind.Store, Value: { } defVal } && CheckArmValue(defVal))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        if (root.Kind is not (OriginRootKind.Phi or OriginRootKind.Select or OriginRootKind.Computed)
+            || facts.DefinitionOf(root.Value) is not var (op, _))
+        {
+            return false;
+        }
+
+        if (op.Opcode == MachineOpcode.Phi)
+        {
+            foreach (var input in op.PhiInputs)
+            {
+                if (CheckArmValue(input.Value))
+                {
+                    return true;
+                }
+            }
+        }
+        else if (op.Opcode == MachineOpcode.Select && op.Inputs.Length >= 2)
+        {
+            for (var i = 1; i < op.Inputs.Length; i++)
+            {
+                if (CheckArmValue(op.Inputs[i]))
+                {
+                    return true;
+                }
+            }
+        }
+        else if (root.Kind == OriginRootKind.Computed
+            && op.Opcode == MachineOpcode.And
+            && op.Inputs.Length == 2
+            && !RegisterOperandModifier.Has(op, facts.Method.Abi))
+        {
+            var leftForm = Through(facts.FormOf(op.Inputs[0]));
+            var rightForm = Through(facts.FormOf(op.Inputs[1]));
+            var invert = op.Attributes?.GetValueOrDefault("invert-rhs") == "true";
+            if (leftForm.IsConstant ^ rightForm.IsConstant)
+            {
+                var constForm = rightForm.IsConstant ? rightForm : leftForm;
+                var nonConstForm = rightForm.IsConstant ? leftForm : rightForm;
+                var nonConstInput = rightForm.IsConstant ? op.Inputs[0] : op.Inputs[1];
+                if ((!invert || rightForm.IsConstant)
+                    && nonConstForm.Width == PointerBits)
+                {
+                    var effectiveMask = invert ? ~constForm.Constant : constForm.Constant;
+                    var clearBits = PointerBits == 64 ? ~effectiveMask : (~effectiveMask) & ((1L << PointerBits) - 1);
+                    if (clearBits > 0
+                        && (clearBits & (clearBits + 1)) == 0
+                        && clearBits < PointerSize)
+                    {
+                        if (armValueConflicts(nonConstInput, nonConstForm))
+                        {
+                            return true;
+                        }
+
+                        if (nonConstForm.TrySingleRoot(out var inner, out var offset)
+                            && offset == 0
+                            && visited.Add(inner)
+                            && HasConflictingArm(inner, rootConflicts, armValueConflicts, visited, usableFrame))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            else if (leftForm.IsConstant && rightForm.IsConstant)
+            {
+                var maskedConst = leftForm.Constant & (invert ? ~rightForm.Constant : rightForm.Constant);
+                if (maskedConst != 0
+                    && armValueConflicts(op.Inputs[0], LinearForm.Const(maskedConst, PointerBits)))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+
+        bool CheckArmValue(SsaValueId armValue)
+        {
+            var rawForm = facts.FormOf(armValue);
+            if (rawForm.IsConstant && rawForm.Constant == 0)
+            {
+                return false;
+            }
+
+            var armForm = Through(rawForm);
+            if (armForm.IsConstant && armForm.Constant == 0)
+            {
+                return false;
+            }
+
+            if (armValueConflicts(armValue, armForm))
+            {
+                return true;
+            }
+
+            if (armForm.TrySingleRoot(out var armRoot, out var armMoved)
+                && armMoved == 0
+                && visited.Add(armRoot)
+                && HasConflictingArm(armRoot, rootConflicts, armValueConflicts, visited, usableFrame))
+            {
+                return true;
+            }
+
+            return false;
+        }
     }
 
     private TypeConstraint? ResolveUnboxedFieldAt(TypeKey structType, long innerOffset, int width, int depth = 0)
@@ -379,7 +658,7 @@ public sealed partial class OriginTypes(
 
     private bool FieldMatchesLoadWidth(TypeConstraint fieldType, int loadWidth)
     {
-        var pointerSize = runtime?.RuntimeLayout?.PointerSize ?? 8;
+        var pointerSize = PointerSize;
         return fieldType switch
         {
             TypeConstraint.ManagedReference or TypeConstraint.ManagedByRef or TypeConstraint.NativePointer => loadWidth == pointerSize,
@@ -402,7 +681,7 @@ public sealed partial class OriginTypes(
         var raw = new List<(long BaseOffset, int Size, TypeKey Type)>();
         foreach (var operation in facts.Method.Blocks.Values.SelectMany(block => block.Operations))
         {
-            if (operation.Opcode != MachineOpcode.Call
+            if (operation.Opcode is not (MachineOpcode.Call or MachineOpcode.TailCall)
                 || CallSlots.Registers(operation) is not { } slots
                 || calls.ResolveCall(facts.Method, operation) is not { CanRewrite: true, Value: var target })
             {
@@ -420,7 +699,7 @@ public sealed partial class OriginTypes(
 
                 TypeKey? structType = null;
                 int size = 0;
-                if (slots[input] == "x8"
+                if (IsDedicatedIndirectReturnSlot(slots[input])
                     && target.ReturnType is TypeConstraint.ManagedValue { Type: var retType } retVal
                     && IndirectReturnSize(retVal) is { } retSize and > 0)
                 {
@@ -485,7 +764,43 @@ public sealed partial class OriginTypes(
             }
         }
 
-        var safe = new List<(long BaseOffset, int Size, TypeKey Type)>();
+        // 收集所有落在帧上的直接/间接标量 Store 车道，过滤掉被重叠标量写复用（stack coloring）的候选结构体区间。
+        var storeLanes = new List<(long Start, long End, SsaValueId? Value)>();
+        var usableFrame = !_building && Frame is { IsUsable: true } builtFrame ? builtFrame : null;
+        foreach (var site in facts.Sites)
+        {
+            if (!site.IsStore)
+            {
+                continue;
+            }
+
+            if (facts.Classify(site.Address) is { Kind: AddressKind.Frame, Offset: var frameOff })
+            {
+                if (site.Size <= 0 || site.Values.Length == 0 || site.Size % site.Values.Length != 0)
+                {
+                    storeLanes.Add((frameOff, long.MaxValue, null));
+                    continue;
+                }
+
+                var laneBytes = site.Size / site.Values.Length;
+                for (var l = 0; l < site.Values.Length; l++)
+                {
+                    var s = frameOff + (long)l * laneBytes;
+                    storeLanes.Add((s, s + laneBytes, site.Values[l]));
+                }
+            }
+            else if (usableFrame?.AccessOf(site.Operation) is { } indirectLanes)
+            {
+                for (var l = 0; l < indirectLanes.Count; l++)
+                {
+                    var val = l < site.Values.Length ? site.Values[l] : (SsaValueId?)null;
+                    storeLanes.Add((indirectLanes[l].Start, indirectLanes[l].End, val));
+                }
+            }
+        }
+
+        // 第 1 步：只做不依赖 TypeOf 的区间/宽度/浮点域/常数检查，同时收集后续需借临时 _frameStructs 核对的 TypeOf 检查项。
+        var safe = new List<((long BaseOffset, int Size, TypeKey Type) Item, List<(bool IsWhole, TypeConstraint? Field, OriginRoot Root, int Width)> Checks)>();
         foreach (var item in unique)
         {
             var end = item.BaseOffset + item.Size;
@@ -493,13 +808,199 @@ public sealed partial class OriginTypes(
                 other.BaseOffset < end
                 && item.BaseOffset < other.BaseOffset + other.Size
                 && !(other.BaseOffset == item.BaseOffset && other.Size == item.Size && AccessPathFacts.SameType(other.Type, item.Type)));
+
+            List<(bool IsWhole, TypeConstraint? Field, OriginRoot Root, int Width)>? checks = null;
             if (!conflicts)
             {
-                safe.Add(item);
+                foreach (var (sStart, sEnd, sVal) in storeLanes)
+                {
+                    if (sStart >= end || item.BaseOffset >= sEnd)
+                    {
+                        continue;
+                    }
+
+                    if (sStart < item.BaseOffset || sEnd > end || sVal is null)
+                    {
+                        conflicts = true;
+                        break;
+                    }
+
+                    var storeWidth = (int)(sEnd - sStart);
+                    var valForm = facts.FormOf(sVal.Value);
+                    var throughForm = Through(valForm);
+                    var isZeroConst = throughForm is { IsConstant: true, Constant: 0 };
+                    if (sStart == item.BaseOffset && sEnd == end)
+                    {
+                        if (!isZeroConst)
+                        {
+                            var field0 = ResolveUnboxedFieldAt(item.Type, 0, storeWidth);
+                            if (facts.Method.Values.TryGetValue(sVal.Value, out var sv)
+                                && sv.Shape.Domain is MachineValueDomain.Float
+                                && !IsWholeStructFloatCompatible(item.Type, item.Size, sv.ViewWidth))
+                            {
+                                conflicts = true;
+                                break;
+                            }
+
+                            if (throughForm.IsConstant
+                                && (field0 is TypeConstraint.ManagedReference or TypeConstraint.ManagedByRef
+                                    || IsWholeStructReferenceCompatible(item.Type, item.Size)))
+                            {
+                                conflicts = true;
+                                break;
+                            }
+
+                            if (throughForm.TrySingleRoot(out var sRoot, out var sMoved) && sMoved == 0)
+                            {
+                                (checks ??= []).Add((true, field0, sRoot, storeWidth));
+                            }
+                        }
+
+                        continue;
+                    }
+
+                    var fieldType = ResolveUnboxedFieldAt(item.Type, sStart - item.BaseOffset, storeWidth);
+                    if (fieldType is null)
+                    {
+                        if (!isZeroConst)
+                        {
+                            conflicts = true;
+                            break;
+                        }
+
+                        continue;
+                    }
+
+                    if (!isZeroConst)
+                    {
+                        if (facts.Method.Values.TryGetValue(sVal.Value, out var sv)
+                            && sv.Shape.Domain is MachineValueDomain.Float
+                            && !IsFieldFloatCompatible(fieldType, storeWidth, sv.ViewWidth))
+                        {
+                            conflicts = true;
+                            break;
+                        }
+
+                        if (throughForm.IsConstant
+                            && (fieldType is TypeConstraint.ManagedReference or TypeConstraint.ManagedByRef
+                                || (fieldType is TypeConstraint.ManagedValue { Type: var nestedRef }
+                                    && IsWholeStructReferenceCompatible(nestedRef, storeWidth))))
+                        {
+                            conflicts = true;
+                            break;
+                        }
+
+                        if (throughForm.TrySingleRoot(out var sRoot, out var sMoved) && sMoved == 0)
+                        {
+                            (checks ??= []).Add((false, fieldType, sRoot, storeWidth));
+                        }
+                    }
+                }
+            }
+
+            if (!conflicts)
+            {
+                safe.Add((item, checks ?? []));
             }
         }
 
-        return safe;
+        if (safe.Count == 0 || !safe.Any(entry => entry.Checks.Count > 0))
+        {
+            return safe.ConvertAll(entry => entry.Item);
+        }
+
+        // 候选布局收窄时重新求解，禁止临时类型进入调用者的工作队列。
+        var savedTypes = _types;
+        _collectingFrameStructs = true;
+        try
+        {
+            var maxRounds = safe.Count;
+            for (var round = 0; round < maxRounds; round++)
+            {
+                _types = new();
+                _frameStructs = safe.ConvertAll(entry => entry.Item);
+
+                var prunedAny = false;
+                var nextSafe = new List<((long BaseOffset, int Size, TypeKey Type) Item, List<(bool IsWhole, TypeConstraint? Field, OriginRoot Root, int Width)> Checks)>(safe.Count);
+                foreach (var entry in safe)
+                {
+                    var conflicted = false;
+                    foreach (var check in entry.Checks)
+                    {
+                        var isWhole = check.IsWhole;
+                        var checkField = check.Field;
+                        var checkWidth = check.Width;
+                        var structType = entry.Item.Type;
+                        var structSize = entry.Item.Size;
+
+                        bool RootConflicts(RootType sType) =>
+                            isWhole
+                                ? (sType.Object is not null && !IsWholeStructReferenceCompatible(structType, structSize))
+                                    || (sType.Type is TypeConstraint.Float wholeFloat && !IsWholeStructFloatCompatible(structType, structSize, wholeFloat.Width))
+                                : (sType.Object is not null && !IsFieldReferenceCompatible(checkField, checkWidth))
+                                    || (sType.Type is TypeConstraint.Float fieldFloat && !IsFieldFloatCompatible(checkField, checkWidth, fieldFloat.Width));
+
+                        bool ArmValueConflicts(SsaValueId armValue, LinearForm armForm)
+                        {
+                            if (facts.Method.Values.TryGetValue(armValue, out var armSv)
+                                && armSv.Shape.Domain is MachineValueDomain.Float
+                                && (isWhole
+                                    ? !IsWholeStructFloatCompatible(structType, structSize, armSv.ViewWidth)
+                                    : !IsFieldFloatCompatible(checkField, checkWidth, armSv.ViewWidth)))
+                            {
+                                return true;
+                            }
+
+                            if (armForm.IsConstant && armForm.Constant != 0)
+                            {
+                                var expectsRef = isWhole
+                                    ? (checkField is TypeConstraint.ManagedReference or TypeConstraint.ManagedByRef
+                                        || IsWholeStructReferenceCompatible(structType, structSize))
+                                    : (checkField is TypeConstraint.ManagedReference or TypeConstraint.ManagedByRef
+                                        || (checkField is TypeConstraint.ManagedValue { Type: var nestedRef }
+                                            && IsWholeStructReferenceCompatible(nestedRef, checkWidth)));
+                                if (expectsRef)
+                                {
+                                    return true;
+                                }
+                            }
+
+                            return false;
+                        }
+
+                        var visited = new HashSet<OriginRoot> { check.Root };
+                        if (HasConflictingArm(check.Root, RootConflicts, ArmValueConflicts, visited, usableFrame))
+                        {
+                            conflicted = true;
+                            break;
+                        }
+                    }
+
+                    if (conflicted)
+                    {
+                        prunedAny = true;
+                    }
+                    else
+                    {
+                        nextSafe.Add(entry);
+                    }
+                }
+
+                safe = nextSafe;
+                if (!prunedAny || safe.Count == 0)
+                {
+                    break;
+                }
+            }
+
+            return safe.ConvertAll(entry => entry.Item);
+        }
+        finally
+        {
+            _collectingFrameStructs = false;
+            _frameStructs = null;
+            _types = savedTypes;
+        }
     }
 
     /// <summary>
@@ -508,7 +1009,7 @@ public sealed partial class OriginTypes(
     /// </summary>
     public (SemanticParameterModel Parameter, long Inner, int Size, bool Indirect)? StackHomeCovering(long offset, int size)
     {
-        if (offset < 0 || size <= 0)
+        if (offset < 0 || size <= 0 || _abiDesc.Architecture != TargetArchitecture.Arm64)
         {
             return null;
         }
@@ -603,11 +1104,28 @@ public sealed partial class OriginTypes(
             return IndirectDispatchFrameEffect(call, slots[input], offset);
         }
 
-        if (slots[input] == "x8")
+        if (IsDedicatedIndirectReturnSlot(slots[input]))
         {
             return target.ReturnType is TypeConstraint.ManagedValue result && IndirectReturnSize(result) is { } size
                 ? (FrameCallEffect.Defines, size)
                 : null;
+        }
+
+        // 完全共享泛型隐藏返回缓冲（il2cppRetVal，在 AAPCS64 上位于常规实参之后、隐藏 MethodInfo 之前）：
+        // 被调方把整颗返回值写进这块缓冲，必须标成 Defines，否则 FrameContents 与 OriginResultBufferPromotion
+        // 既不知道这次调用覆盖了该帧槽（会错误前递循环前的 default 零值），也无法把结果提升回 `var item = enumerator.Current`。
+        if (target.SharedGenericReturnInputIndex == input)
+        {
+            var retSize = target.ReturnType switch
+            {
+                TypeConstraint.ManagedValue { Type: var valueType }
+                    when (lookup.UnboxedInstanceSize(valueType, _context) ?? storageSizeOf?.Invoke(valueType)) is { } bytes and > 0 => bytes,
+                TypeConstraint.ManagedReference { Type: { } openType }
+                    when storageSizeOf?.Invoke(openType) is { } openBytes and > 0 => openBytes,
+                { } returned => ReturnBytes(returned),
+                _ => FrameContents.UnknownExtent
+            };
+            return (FrameCallEffect.Defines, retSize);
         }
 
         // 值类型实例方法的 this：指向接收者那颗值的托管指针；
@@ -615,7 +1133,7 @@ public sealed partial class OriginTypes(
         if (target.ReceiverInputIndex == input && target.Method is { DeclaringType: var declaring } directMethod)
         {
             if (lookup.IsValueType(declaring, _context) is true
-                && lookup.UnboxedInstanceSize(declaring, _context) is { } own and > 0)
+                && (lookup.UnboxedInstanceSize(declaring, _context) ?? storageSizeOf?.Invoke(declaring)) is { } own and > 0)
             {
                 return CallMayRetainByRefAddress(declaring, target.ReturnType, target.ParameterTypes)
                     ? null
@@ -725,19 +1243,21 @@ public sealed partial class OriginTypes(
     private (FrameCallEffect Effect, int Size)? InvokerEffect(string slot, Profiles.MethodInfoInvokeLayout layout, MethodKey? method)
     {
         var signatures = lookup as IMethodReturnTypeLookup;
-        switch (slot)
+        var ptrBytes = PointerSize;
+        var argIdx = IntArgSlotIndex(slot);
+        switch (argIdx)
         {
-            case "x3":
+            case 3:
                 // 形参表说得出：一列指针，每格怎么用按那个形参的类型（InvokerArgument）；没有形参时那一列根本不读，按读一格算。
                 // 起步那一轮（方法还不知道）先按「一列只读被指的值的指针」算，认出方法之后按它真的签名重算、重新核对（见 BuildFrame）。
                 return method is { } listed && (signatures?.MethodParameterTypes(listed) ?? signatures?.MethodParameterTypesInScope(listed)) is { } parameters
-                    ? parameters.Length == 0 ? (FrameCallEffect.Reads, 8) : (FrameCallEffect.ReadsPointers, 8 * parameters.Length)
-                    : _optimisticInvokers ? (FrameCallEffect.ReadsPointers, 8 * OptimisticArguments) : (FrameCallEffect.Reads, FrameContents.UnknownExtent);
-            case "x4" when layout.HasReturnPointer:
+                    ? parameters.Length == 0 ? (FrameCallEffect.Reads, ptrBytes) : (FrameCallEffect.ReadsPointers, ptrBytes * parameters.Length)
+                    : _optimisticInvokers ? (FrameCallEffect.ReadsPointers, ptrBytes * OptimisticArguments) : (FrameCallEffect.Reads, FrameContents.UnknownExtent);
+            case 4 when layout.HasReturnPointer:
                 return (FrameCallEffect.MayWrite, method is { } returning
                     ? ReturnBytes(signatures?.MethodReturnType(returning) ?? signatures?.MethodReturnTypeInScope(returning))
-                    : _optimisticInvokers ? 8 : FrameContents.UnknownExtent);
-            case "x2":
+                    : _optimisticInvokers ? ptrBytes : FrameContents.UnknownExtent);
+            case 2:
                 return (FrameCallEffect.MayWrite, method is { DeclaringType: var declaring }
                     && lookup.IsValueType(declaring, _context) is true
                     && lookup.UnboxedInstanceSize(declaring, _context) is { } own and > 0
@@ -755,17 +1275,18 @@ public sealed partial class OriginTypes(
     private bool _optimisticInvokers;
 
     /// <summary>
-    /// invoker 的 args 那一列里第 <paramref name="offset"/> / 8 格的指针被怎么用（<see cref="FrameContents"/> 的 pointees）：
+    /// invoker 的 args 那一列里第 <paramref name="offset"/> / PointerSize 格的指针被怎么用（<see cref="FrameContents"/> 的 pointees）：
     /// 按被调方法那个形参的类型——按值的值类型只读那颗值（invoker 把它拷给被调方）；<c>ref</c> / <c>out</c> 可能改被指的那一颗；
     /// 引用类型的格里放的是引用本身。说不出的为空（那一格里若是帧地址就按交给了说不清的被调方算）。
     /// 形参里有按引用的、返回值又可能把地址带出来时（<c>ref T M(ref T x)</c>）不答。
     /// </summary>
     public (FrameCallEffect Effect, int Size)? InvokerArgument(SsaOperation call, int input, long offset)
     {
+        var ptrBytes = PointerSize;
         if (CallSlots.Registers(call) is not { } slots
             || input < 0
             || input >= slots.Length
-            || slots[input] != "x3"
+            || IntArgSlotIndex(slots[input]) != 3
             || InvokerOf(call) is not var (_, invoked))
         {
             return null;
@@ -773,24 +1294,25 @@ public sealed partial class OriginTypes(
 
         if (invoked is not { } method)
         {
-            return _optimisticInvokers ? (FrameCallEffect.Reads, 8) : null;
+            return _optimisticInvokers ? (FrameCallEffect.Reads, ptrBytes) : null;
         }
 
         var signatures = lookup as IMethodReturnTypeLookup;
         if ((signatures?.MethodParameterTypes(method) ?? signatures?.MethodParameterTypesInScope(method)) is not { } parameters
             || offset < 0
-            || offset % 8 != 0
-            || offset / 8 >= parameters.Length)
+            || offset % ptrBytes != 0
+            || offset / ptrBytes >= parameters.Length)
         {
             return null;
         }
 
-        switch (parameters[(int)(offset / 8)])
+        switch (parameters[(int)(offset / ptrBytes)])
         {
             case TypeConstraint.ManagedByRef byReference:
                 var returned = signatures?.MethodReturnType(method) ?? signatures?.MethodReturnTypeInScope(method);
                 return ReturnBytes(returned) == FrameContents.UnknownExtent
-                    || returned is TypeConstraint.ManagedByRef or TypeConstraint.NativePointer or TypeConstraint.Integer { Width: 64 }
+                    || returned is TypeConstraint.ManagedByRef or TypeConstraint.NativePointer
+                    || returned is TypeConstraint.Integer { Width: var retBits } && retBits == PointerBits
                     || CallMayRetainByRefAddress(method.DeclaringType, returned, parameters)
                     ? null
                     : ByReference(byReference) is (var effect, var size and not FrameContents.UnknownExtent) ? (effect, size) : null;
@@ -804,39 +1326,36 @@ public sealed partial class OriginTypes(
                 return (FrameCallEffect.Reads, bytes);
             // 引用类型：格里是引用本身；类型形参（值类型还是引用要看实例）落在静态帧上的只能是装着引用的那一格。都按读一格算。
             case TypeConstraint.ManagedReference:
-                return (FrameCallEffect.Reads, 8);
+                return (FrameCallEffect.Reads, ptrBytes);
             default:
                 return null;
         }
     }
 
-    /// <summary>返回值写进 ret 的字节数：标量按宽度、引用 / 指针 8、大小定得出的值类型按实例大小；随类型形参变的、说不出的按「往上」。</summary>
+    /// <summary>返回值写进 ret 的字节数：标量按宽度、引用 / 指针按指针宽度、大小定得出的值类型按实例大小；随类型形参变的、说不出的按「往上」。</summary>
     private int ReturnBytes(TypeConstraint? returned) => returned switch
     {
         TypeConstraint.Integer { Width: var bits } => Math.Max(1, (bits + 7) / 8),
         TypeConstraint.Float { Width: var bits } => bits / 8,
         TypeConstraint.Enum { Underlying.Width: var bits } => Math.Max(1, (bits + 7) / 8),
-        TypeConstraint.ManagedReference or TypeConstraint.NativePointer or TypeConstraint.ManagedByRef => 8,
-        TypeConstraint.ManagedValue { Type: var type } when lookup.IsValueType(type, _context) is true && lookup.UnboxedInstanceSize(type, _context) is { } size and > 0 => size,
+        TypeConstraint.ManagedReference or TypeConstraint.NativePointer or TypeConstraint.ManagedByRef => PointerSize,
+        TypeConstraint.ManagedValue { Type: var type } when lookup.IsValueType(type, _context) is true && (lookup.UnboxedInstanceSize(type, _context) ?? storageSizeOf?.Invoke(type)) is { } size and > 0 => size,
         _ => FrameContents.UnknownExtent
     };
 
-    /// <summary>
-    /// 运行时 helper 拿到帧地址时对它做什么（helper 的规范实参按 <see cref="HelperIdentity.ArgumentMap"/> 对回调用点的第几颗通用寄存器）：
-    /// <list type="bullet">
-    /// <item><c>Box(klass, data)</c>：把 data 指着的那颗值拷进新对象——只读 klass 的值那么多字节（类从 x 寄存器里那颗 <c>Il2CppClass*</c> 的定性来），不留地址。</item>
-    /// <item>写屏障 <c>(dest, value)</c> / <c>(type, dest, value)</c>：只拿 dest 做卡表登记，不读不写被指的内容之外的东西——按读 8 字节算。</item>
-    /// <item><c>CompareExchange(dest, exchange, comparand)</c>：dest 那一格 8 字节可能被换。</item>
-    /// </list>
-    /// 别的 helper、类 / 大小说不出的为空（按不可知算）。
-    /// </summary>
     private (FrameCallEffect Effect, int Size)? HelperFrameEffect(SsaOperation call, HelperIdentity helper, string[] slots, int input)
     {
-        // 规范实参 → 调用点的第几个实参（通用寄存器 x0、x1……）。
+        // 规范实参 → 调用点的第几个实参（按目标 ABI 整型实参寄存器列表定位）。
         int? Canonical(int position)
         {
             var site = helper.ArgumentMap.IsDefaultOrEmpty ? position : position < helper.ArgumentMap.Length ? helper.ArgumentMap[position] : -1;
-            return site is >= 0 and <= 7 ? Array.IndexOf(slots, "x" + site) is >= 0 and var index && index < call.Inputs.Length ? index : null : null;
+            if (site < 0 || site >= _abiSpec.IntArgumentRegisters.Count)
+            {
+                return null;
+            }
+
+            var index = FindRegisterSlot(slots, _abiDesc, _abiSpec.IntArgumentRegisters[site]);
+            return index >= 0 && index < call.Inputs.Length ? index : null;
         }
 
         switch (helper.Operation)
@@ -856,18 +1375,118 @@ public sealed partial class OriginTypes(
                 return IsReferenceHere(boxed) switch
                 {
                     false when lookup.UnboxedInstanceSize(boxed, _context) is { } size and > 0 => (FrameCallEffect.Reads, size),
-                    true => (FrameCallEffect.Reads, (int)(runtime?.RuntimeLayout?.PointerSize ?? 8)),
+                    true => (FrameCallEffect.Reads, PointerSize),
                     _ => null
                 };
             }
+            case RuntimeOperation.Unbox when Canonical(2) == input && Canonical(1) is { } unboxKlass:
+            {
+                // 3 参 il2cpp_codegen_unbox_any / unbox_nullable(obj, klass, outBuf)：把拆箱值写进 outBuf。
+                var form = facts.FormOf(call.Inputs[unboxKlass]);
+                if (form.TrySingleRoot(out var root, out var offset)
+                    && offset == 0
+                    && TypeOf(root) is { Runtime: RuntimeKind.Klass, Subject: { } target })
+                {
+                    return IsReferenceHere(target) switch
+                    {
+                        false when lookup.UnboxedInstanceSize(target, _context) is { } size and > 0 => (FrameCallEffect.MayWrite, size),
+                        true => (FrameCallEffect.MayWrite, PointerSize),
+                        _ => (FrameCallEffect.MayWrite, FrameContents.UnknownExtent)
+                    };
+                }
+
+                return (FrameCallEffect.MayWrite, FrameContents.UnknownExtent);
+            }
+            case RuntimeOperation.ConstrainedCall:
+            {
+                // Unity 6000.3–6000.4: il2cpp_codegen_runtime_constrained_call(type, constrainedMethod, boxBuffer, objBuffer, args, retVal)
+                if (Canonical(2) == input)
+                {
+                    // FakeBoxBuffer：仅由运行时内部临时写头与拷值，不向上越界。
+                    return (FrameCallEffect.MayWrite, FrameContents.UnknownExtent);
+                }
+
+                if (Canonical(3) == input)
+                {
+                    // objBuffer：结构体受限调用可能修改 this，但不会越出 T 的槽范围。
+                    if (Canonical(0) is { } typeArg
+                        && facts.FormOf(call.Inputs[typeArg]).TrySingleRoot(out var root, out var offset)
+                        && offset == 0
+                        && TypeOf(root) is { Runtime: RuntimeKind.Klass, Subject: { } receiverType })
+                    {
+                        return IsReferenceHere(receiverType) switch
+                        {
+                            false when lookup.UnboxedInstanceSize(receiverType, _context) is { } size and > 0 => (FrameCallEffect.MayWrite, size),
+                            true => (FrameCallEffect.Reads, PointerSize),
+                            _ => (FrameCallEffect.MayWrite, FrameContents.UnknownExtent)
+                        };
+                    }
+
+                    return (FrameCallEffect.MayWrite, FrameContents.UnknownExtent);
+                }
+
+                if (Canonical(4) == input)
+                {
+                    return (FrameCallEffect.ReadsPointers, FrameContents.UnknownExtent);
+                }
+
+                if (Canonical(5) == input)
+                {
+                    return (FrameCallEffect.MayWrite, FrameContents.UnknownExtent);
+                }
+
+                return null;
+            }
+            case RuntimeOperation.ConstrainedCallData:
+            {
+                // Unity 6000.5–6000.6: il2cpp_codegen_get_runtime_constrained_call_data(type, constrainedMethod, objBuffer, data, boxBuffer)
+                if (Canonical(2) == input)
+                {
+                    return (FrameCallEffect.Reads, PointerSize);
+                }
+
+                if (Canonical(3) == input)
+                {
+                    // Il2CppConstrainedCallData { void* thisPtr; const MethodInfo* method; } = 2 * PointerSize。
+                    return (FrameCallEffect.MayWrite, PointerSize * 2);
+                }
+
+                if (Canonical(4) == input)
+                {
+                    return (FrameCallEffect.MayWrite, FrameContents.UnknownExtent);
+                }
+
+                return null;
+            }
+            case RuntimeOperation.StaticConstrainedCallData when Canonical(2) == input:
+                // Unity 6000.5–6000.6: il2cpp_codegen_get_runtime_static_constrained_call_data(type, constrainedMethod, &resolvedMethod)
+                return (FrameCallEffect.MayWrite, PointerSize);
+            case RuntimeOperation.BoxUnbox:
+            {
+                // Unity 6000.5+: il2cpp_codegen_box_unbox[_change_class](from, to, size, fromClass, toClass)
+                if (Canonical(0) == input)
+                {
+                    return (FrameCallEffect.Reads, FrameContents.UnknownExtent);
+                }
+
+                if (Canonical(1) == input)
+                {
+                    return (FrameCallEffect.MayWrite, FrameContents.UnknownExtent);
+                }
+
+                return null;
+            }
+            case RuntimeOperation.IsInstRuntime when Canonical(2) == input:
+                // Unity 6000.5+: il2cpp_codegen_isinst_runtime[_check][_class|_sealed](fromClass, toClass, objBuffer)
+                return (FrameCallEffect.Reads, PointerSize);
             case RuntimeOperation.WriteBarrier:
             {
                 var destination = helper.ArgumentMap.IsDefaultOrEmpty ? 0 : Array.IndexOf([.. helper.ArgumentMap], 0) is >= 0 and var mapped ? mapped : -1;
                 // 规范实参 0 是 dest。
-                return Canonical(0) == input || destination >= 0 && Canonical(destination) == input ? (FrameCallEffect.Reads, 8) : null;
+                return Canonical(0) == input || destination >= 0 && Canonical(destination) == input ? (FrameCallEffect.Reads, PointerSize) : null;
             }
             case RuntimeOperation.CompareExchange or RuntimeOperation.Exchange when Canonical(0) == input:
-                return (FrameCallEffect.MayWrite, 8);
+                return (FrameCallEffect.MayWrite, PointerSize);
             default:
                 return null;
         }
@@ -900,12 +1519,12 @@ public sealed partial class OriginTypes(
             {
                 // 同一个 MethodInfo 不一定是同一次读出来的：编译器常在两次类初始化检查之间把同一个 RGCTX 格各读一遍，一遍取方法指针、一遍作隐藏实参。
                 // 按定性比——寄存器里是被调的那个方法（连同泛型实参）的 MethodInfo。
-                if (slots[index] is ['x', >= '0' and <= '7']
+                if (IntArgSlotIndex(slots[index]) is { } argIdx
                     && Through(facts.FormOf(call.Inputs[index])).TrySingleRoot(out var passed, out var offset)
                     && offset == 0
                     && (passed == holder || TypeOf(passed) is { Runtime: RuntimeKind.Method, Method: { } same } && same.Equals(invoked)))
                 {
-                    register = slots[index][1] - '0';
+                    register = argIdx;
                 }
             }
         }
@@ -913,13 +1532,6 @@ public sealed partial class OriginTypes(
         return (invoked, register);
     }
 
-    /// <summary>
-    /// 目标地址未编入方法表（同一份共享泛型体编入不同编译单元形成的副本）的直接 <c>bl</c> 调用：
-    /// il2cpp 直接 ABI 将被调方法的 <c>MethodInfo*</c> 放在用户整型实参之后的隐藏通用寄存器里（<c>x1–x7</c>）。
-    /// 排除调用方入口留下的自有 <c>MethodInfo*</c>（<see cref="OriginRootKind.Entry"/>），并要求通用实参寄存器中仅有一处非入口
-    /// <c>MethodInfo*</c> 且不在 <c>x0</c>（避免与接收 <c>MethodInfo*</c> 为首参的原生运行时 helper 混淆）；其位置是否正好落在
-    /// AAPCS64 预期的隐藏槽由 <see cref="IndirectDispatchSignature"/> 核对。
-    /// </summary>
     private (MethodKey Method, int MethodRegister)? CalledDirectWithMethodInfo(SsaOperation call)
     {
         if (call.Opcode is not (MachineOpcode.Call or MachineOpcode.TailCall)
@@ -934,7 +1546,7 @@ public sealed partial class OriginTypes(
         (MethodKey Method, int MethodRegister)? found = null;
         for (var index = 0; index < slots.Length && index < call.Inputs.Length; index++)
         {
-            if (slots[index] is not ['x', >= '0' and <= '7'])
+            if (IntArgSlotIndex(slots[index]) is not { } argIdx)
             {
                 continue;
             }
@@ -952,25 +1564,22 @@ public sealed partial class OriginTypes(
                 return null;
             }
 
-            found = (invoked, slots[index][1] - '0');
+            found = (invoked, argIdx);
         }
 
         return found is { MethodRegister: >= 1 } match ? match : null;
     }
 
-    /// <summary>
-    /// helper 的类实参（<c>object_new(klass)</c> 的第 0 个、<c>castclass / isinst(obj, klass)</c> 的第 1 个规范实参）在调用点上是一颗
-    /// 认得出所指的 <c>Il2CppClass*</c> 时，给出那个类。
-    /// </summary>
     private TypeKey? HelperClassArgument(SsaOperation call, HelperIdentity helper)
     {
-        var position = helper.Operation == RuntimeOperation.ObjectNew ? 0 : 1;
+        var position = helper.Operation is RuntimeOperation.ObjectNew or RuntimeOperation.Box ? 0 : 1;
         var register = helper.ArgumentMap.IsDefaultOrEmpty ? position : position < helper.ArgumentMap.Length ? helper.ArgumentMap[position] : -1;
-        return register is >= 0 and <= 7
+        return register >= 0
+            && register < _abiSpec.IntArgumentRegisters.Count
             && CallSlots.Registers(call) is { } slots
-            && Array.IndexOf(slots, "x" + register) is >= 0 and var index
+            && FindRegisterSlot(slots, _abiDesc, _abiSpec.IntArgumentRegisters[register]) is >= 0 and var index
             && index < call.Inputs.Length
-            && facts.FormOf(call.Inputs[index]).TrySingleRoot(out var root, out var offset)
+            && Through(facts.FormOf(call.Inputs[index])).TrySingleRoot(out var root, out var offset)
             && offset == 0
             && TypeOf(root) is { Runtime: RuntimeKind.Klass, Subject: { } type }
                 ? type
@@ -1044,25 +1653,26 @@ public sealed partial class OriginTypes(
     private (FrameCallEffect Effect, int Size)? ByReference(TypeConstraint.ManagedByRef parameter) =>
         parameter.Type is not { } pointee
             // 类擦掉了但确定是引用（共享实例的 out T、Il2CppObject**）：那一格就是一枚指针。
-            ? (FrameCallEffect.MayWrite, parameter.ErasedReference ? (int)(runtime?.RuntimeLayout?.PointerSize ?? 8) : FrameContents.UnknownExtent)
+            ? (FrameCallEffect.MayWrite, parameter.ErasedReference ? PointerSize : FrameContents.UnknownExtent)
             : lookup.IsValueType(pointee, _context) switch
             {
                 true when lookup.UnboxedInstanceSize(pointee, _context) is { } pointed and > 0 => (FrameCallEffect.MayWrite, pointed),
-                false => (FrameCallEffect.MayWrite, 8),
+                false => (FrameCallEffect.MayWrite, PointerSize),
                 _ => (FrameCallEffect.MayWrite, storageSizeOf?.Invoke(pointee) is { } bytes and > 0 ? bytes : FrameContents.UnknownExtent)
             };
 
     /// <summary>
-    /// 这次调用是 memcpy / memmove / memset（按导入名认：libc 的标准函数，调用走 PLT）：目的在 x0，源 / 填充值在 x1，字节数在 x2（是常数时给出）。
+    /// 这次调用是 memcpy / memmove / memset（按导入名认：libc 的标准函数，调用走 PLT）：目的在首参，源 / 填充值在次参，字节数在第三参（是常数时给出）。
     /// </summary>
     public FrameMemoryCall? MemoryCall(SsaOperation call)
     {
         var name = importOf?.Invoke(call);
         if (name is not ("memcpy" or "memmove" or "memset" or "__memcpy_chk" or "__memmove_chk" or "__memset_chk")
+            || _abiSpec.IntArgumentRegisters.Count < 3
             || CallSlots.Registers(call) is not { } slots
-            || Array.IndexOf(slots, "x0") is not (>= 0 and var destination)
-            || Array.IndexOf(slots, "x1") is not (>= 0 and var source)
-            || Array.IndexOf(slots, "x2") is not (>= 0 and var count)
+            || FindRegisterSlot(slots, _abiDesc, _abiSpec.IntArgumentRegisters[0]) is not (>= 0 and var destination)
+            || FindRegisterSlot(slots, _abiDesc, _abiSpec.IntArgumentRegisters[1]) is not (>= 0 and var source)
+            || FindRegisterSlot(slots, _abiDesc, _abiSpec.IntArgumentRegisters[2]) is not (>= 0 and var count)
             || Math.Max(destination, Math.Max(source, count)) >= call.Inputs.Length)
         {
             return null;
@@ -1075,15 +1685,12 @@ public sealed partial class OriginTypes(
     }
 
     /// <summary>
-    /// 返回值经内存返回（x8 指着结果缓冲）时它占多少字节：ABI 布局验收过（事实不足不答）、是「间接返回」那一类，布局大小与 metadata 的实例大小一致。
-    /// 泛型定义的键（没带实参的 <c>UniTask`1</c>）布局是按引用实参排的；实参里有值类型的实例大小不同——这种键只在大小不随实参变（没有类型形参的字段）
-    /// 时才对得上，所以两个来源不一致就不答。
+    /// 返回值经内存返回（间接返回缓冲区指针）时它占多少字节：ABI 布局验收过（事实不足不答）、是「间接返回」那一类，布局大小与 metadata 的实例大小一致。
     /// </summary>
     public int? IndirectReturnSize(TypeConstraint.ManagedValue returned)
     {
         if ((abi ?? lookup as IAbiLayoutClassifier)?.TryClassifyValueTypeReturn(returned) is not { } layout
-            || !Metadata.ValueTypeAbiLayout.IsIndirectStructureReturn(layout)
-            || layout.Size <= 16)
+            || !Metadata.ValueTypeAbiLayout.For(_abiDesc.Abi).IsIndirectStructureReturn(layout))
         {
             return null;
         }
@@ -1155,6 +1762,11 @@ public sealed partial class OriginTypes(
 
         if (methodRegister is { } observedMethodRegister)
         {
+            if (_abiDesc.Architecture != TargetArchitecture.Arm64)
+            {
+                return null;
+            }
+
             if (returnType is TypeConstraint.ManagedValue { Type: var retMv } && FullySharedGenericAbi.LayoutVariesWithShared(retMv, lookup, _context)
                 || parameters.Any(type => type is TypeConstraint.ManagedValue { Type: var paramMv } && FullySharedGenericAbi.LayoutVariesWithShared(paramMv, lookup, _context)))
             {
@@ -1182,9 +1794,9 @@ public sealed partial class OriginTypes(
 
                 foreach (var register in location.Registers)
                 {
-                    if (register is ['x', >= '0' and <= '7'])
+                    if (IntArgSlotIndex(register) is { } regIdx)
                     {
-                        maxGeneral = Math.Max(maxGeneral, register[1] - '0');
+                        maxGeneral = Math.Max(maxGeneral, regIdx);
                     }
                 }
             }
@@ -1205,14 +1817,19 @@ public sealed partial class OriginTypes(
             return null;
         }
 
-        if (slot == "x8")
+        if (_abiDesc.Architecture != TargetArchitecture.Arm64)
+        {
+            return TryPortableRegisterParamEffect(call, slot, isStatic, returnType, method, parameters, offset);
+        }
+
+        if (IsDedicatedIndirectReturnSlot(slot))
         {
             return returnType is TypeConstraint.ManagedValue result && IndirectReturnSize(result) is { } size
                 ? (FrameCallEffect.Defines, size)
                 : null;
         }
 
-        if (!isStatic && slot == "x0")
+        if (!isStatic && IntArgSlotIndex(slot) == 0)
         {
             if (lookup.IsValueType(method.DeclaringType, _context) is true
                 && lookup.UnboxedInstanceSize(method.DeclaringType, _context) is { } own and > 0)
@@ -1256,7 +1873,8 @@ public sealed partial class OriginTypes(
 
     private bool IsNotPassedToIndirectDispatch(SsaOperation call, int input)
     {
-        if (CallSlots.Registers(call) is not { } slots
+        if (_abiDesc.Architecture != TargetArchitecture.Arm64
+            || CallSlots.Registers(call) is not { } slots
             || input < 0
             || input >= slots.Length
             || IndirectDispatchSignature(call) is not var (_, isStatic, returnType, parameters))
@@ -1266,7 +1884,7 @@ public sealed partial class OriginTypes(
 
         var slot = slots[input];
         var classifier = abi ?? lookup as IAbiLayoutClassifier;
-        if (slot == "x8")
+        if (IsDedicatedIndirectReturnSlot(slot))
         {
             if (returnType is not TypeConstraint.ManagedValue managed)
             {
@@ -1274,10 +1892,10 @@ public sealed partial class OriginTypes(
             }
 
             return classifier?.TryClassifyValueTypeReturn(managed) is { } retLayout
-                && !Metadata.ValueTypeAbiLayout.IsIndirectStructureReturn(retLayout);
+                && !Metadata.ValueTypeAbiLayout.For(_abiDesc.Abi).IsIndirectStructureReturn(retLayout);
         }
 
-        if (slot is not ['x', >= '0' and <= '7'])
+        if (IntArgSlotIndex(slot) is not { } slotArgIndex)
         {
             return false;
         }
@@ -1297,7 +1915,7 @@ public sealed partial class OriginTypes(
             return false;
         }
 
-        // 实例方法 x0 是 this；各形参占用的通用寄存器之后紧接一个隐藏的 MethodInfo* 实参寄存器，其后的通用寄存器不传参。
+        // 实例方法首参是 this；各形参占用的通用寄存器之后紧接一个隐藏的 MethodInfo* 实参寄存器，其后的通用寄存器不传参。
         var maxGeneral = isStatic ? -1 : 0;
         foreach (var (_, location) in locations)
         {
@@ -1308,14 +1926,14 @@ public sealed partial class OriginTypes(
 
             foreach (var register in location.Registers)
             {
-                if (register is ['x', >= '0' and <= '7'])
+                if (IntArgSlotIndex(register) is { } regIdx)
                 {
-                    maxGeneral = Math.Max(maxGeneral, register[1] - '0');
+                    maxGeneral = Math.Max(maxGeneral, regIdx);
                 }
             }
         }
 
-        return (slot[1] - '0') > maxGeneral + 1;
+        return slotArgIndex > maxGeneral + 1;
     }
 
     /// <summary>
@@ -1345,7 +1963,8 @@ public sealed partial class OriginTypes(
     {
         if (_resolver is { IsUsable: true } resolver)
         {
-            var reaching = resolver.ReachingAt(call, offset, offset + 8);
+            var ptrBytes = PointerSize;
+            var reaching = resolver.ReachingAt(call, offset, offset + ptrBytes);
             TypeKey? agreed = null;
             if (reaching.Count > 0)
             {
@@ -1353,7 +1972,7 @@ public sealed partial class OriginTypes(
                 {
                     if (definition is not { Kind: FrameDefinitionKind.Store, Value: { } stored }
                         || definition.Start != offset
-                        || definition.End != offset + 8
+                        || definition.End != offset + ptrBytes
                         || !Through(facts.FormOf(stored)).TrySingleRoot(out var root, out var disp)
                         || disp != 0
                         || TypeOf(root) is not { Runtime: RuntimeKind.Klass, Subject: { } klass })
@@ -1473,6 +2092,15 @@ public sealed partial class OriginTypes(
                     : null;
         }
 
+        if (_abiDesc.Architecture != TargetArchitecture.Arm64)
+        {
+            // x64 (SysV/Win64) 与 ARM32：当所有形参均为单槽标量/引用/按引用且连同 this 与隐藏实参均装进整型参数寄存器时，
+            // 确定没有溢出到出参栈区的实参，返回 0 避免保守污染整个调用方栈帧。
+            var portableSingle = parameterTypes.All(type => type is TypeConstraint.Integer or TypeConstraint.Enum or TypeConstraint.Float
+                or TypeConstraint.ManagedReference or TypeConstraint.ManagedByRef or TypeConstraint.NativePointer);
+            return portableSingle && parameterTypes.Length + (isStatic ? 0 : 1) + 2 <= _abiSpec.IntArgumentRegisters.Count ? 0 : null;
+        }
+
         var classifier = abi ?? lookup as IAbiLayoutClassifier;
         var homes = IncomingStackArgumentFolding.StackLocations(
             isStatic,
@@ -1481,14 +2109,14 @@ public sealed partial class OriginTypes(
             classifier);
         if (homes.Count > 0)
         {
-            return checked((int)homes.Max(home => home.Offset + home.Size)) + 16;
+            return checked((int)homes.Max(home => home.Offset + home.Size)) + (2 * PointerSize);
         }
 
         // 空表有两种：确实没有栈传形参，或排不出来。只有每个形参都各占一颗寄存器（标量 / 引用 / 按引用）、
-        // 连 this 和两个隐藏实参（il2cppRetVal、MethodInfo*）算上也不超过八颗通用寄存器时，才说得死出参区是空的。
+        // 连 this 和两个隐藏实参（il2cppRetVal、MethodInfo*）算上也不超过可用通用寄存器数时，才说得死出参区是空的。
         var single = parameterTypes.All(type => type is TypeConstraint.Integer or TypeConstraint.Enum or TypeConstraint.Float
             or TypeConstraint.ManagedReference or TypeConstraint.ManagedByRef or TypeConstraint.NativePointer);
-        return single && parameterTypes.Length + (isStatic ? 0 : 1) + 2 <= 8 ? 0 : null;
+        return single && parameterTypes.Length + (isStatic ? 0 : 1) + 2 <= _abiSpec.IntArgumentRegisters.Count ? 0 : null;
     }
 
     /// <summary>
@@ -1526,15 +2154,15 @@ public sealed partial class OriginTypes(
             return false;
         }
 
-        var role = CallResultRoles.Of(returned, register, abi ?? lookup as IAbiLayoutClassifier);
+        var role = CallResultRoles.Of(returned, register, abi ?? lookup as IAbiLayoutClassifier, _abiDesc);
         return role.Kind switch
         {
             ResultRoleKind.None => true,
             ResultRoleKind.Whole => returned is TypeConstraint.Float
                 or TypeConstraint.ManagedReference
-                or TypeConstraint.Integer { Width: < 64 }
-                or TypeConstraint.Enum { Underlying.Width: < 64 }
-                || returned is TypeConstraint.ManagedValue { Type: var wholeType } && ValueContainsNoNativeAddress(wholeType, 0),
+                || (returned is TypeConstraint.Integer { Width: var iw } && iw < PointerBits)
+                || (returned is TypeConstraint.Enum { Underlying.Width: var ew } && ew < PointerBits)
+                || (returned is TypeConstraint.ManagedValue { Type: var wholeType } && ValueContainsNoNativeAddress(wholeType, 0)),
             ResultRoleKind.Word => returned is TypeConstraint.ManagedValue { Type: var wordType } && ValueContainsNoNativeAddress(wordType, 0),
             ResultRoleKind.Element => true,
             _ => false
@@ -1557,8 +2185,8 @@ public sealed partial class OriginTypes(
             {
                 TypeConstraint.ManagedReference => true,
                 TypeConstraint.Float => true,
-                TypeConstraint.Integer { Width: < 64 } => true,
-                TypeConstraint.Enum { Underlying.Width: < 64 } => true,
+                TypeConstraint.Integer { Width: var iw } when iw < PointerBits => true,
+                TypeConstraint.Enum { Underlying.Width: var ew } when ew < PointerBits => true,
                 TypeConstraint.ManagedValue { Type: var nested } => ValueContainsNoNativeAddress(nested, depth + 1),
                 _ => false
             };
@@ -1573,14 +2201,30 @@ public sealed partial class OriginTypes(
 
     private (FrameCallEffect Effect, int Size)? ResolvedEffect(SsaOperation call, int input, SemanticExpression.Call node)
     {
-        if (CallSlots.Registers(call) is not { } slots || input < 0 || input >= slots.Length)
+        if (CallSlots.Registers(call) is not { } slots
+            || input < 0
+            || input >= slots.Length)
         {
             return null;
         }
 
         var slot = slots[input];
         var returned = node.InstanceValueReturn is { } instance ? new TypeConstraint.ManagedValue(instance, node.Evidence) : node.Type;
-        if (slot == "x8")
+        if (_abiDesc.Architecture != TargetArchitecture.Arm64)
+        {
+            if (node.Method is not { } portableMethod
+                || FullySharedGenericAbi.IsFullySharedGenericMethod(portableMethod)
+                || node.ParameterTypes.IsDefault
+                || node.ParameterTypes.Length != node.Arguments.Length
+                || returned is TypeConstraint.Unknown or TypeConstraint.Conflict
+                || node.ParameterTypes.Any(type => type is TypeConstraint.Unknown or TypeConstraint.Conflict))
+            {
+                return null;
+            }
+
+            return TryPortableRegisterParamEffect(call, slot, node.Receiver is null, returned, portableMethod, node.ParameterTypes, offset: 0);
+        }
+        if (IsDedicatedIndirectReturnSlot(slot))
         {
             return returned is TypeConstraint.ManagedValue result && IndirectReturnSize(result) is { } size ? (FrameCallEffect.Defines, size) : null;
         }
@@ -1604,8 +2248,8 @@ public sealed partial class OriginTypes(
             return null;
         }
 
-        // 值类型实例方法的 this 在 x0；System.Enum / System.ValueType / System.Object 的直接方法收到的帧地址是 Il2CppFakeBox<T>。
-        if (node.Receiver is not null && slot == "x0")
+        // 值类型实例方法的 this 在首参；System.Enum / System.ValueType / System.Object 的直接方法收到的帧地址是 Il2CppFakeBox<T>。
+        if (node.Receiver is not null && IntArgSlotIndex(slot) == 0)
         {
             if (lookup.IsValueType(method.DeclaringType, _context) is true
                 && lookup.UnboxedInstanceSize(method.DeclaringType, _context) is { } own and > 0)
@@ -1656,6 +2300,105 @@ public sealed partial class OriginTypes(
         return null;
     }
 
+    /// <summary>
+    /// 跨架构（x64 SysV/Win64、ARM32 AAPCS32）寄存器传参帧效应模型（Dimension 3）：
+    /// 按目标 ABI 的 <see cref="TargetAbiSpec.IntArgumentRegisters"/> 逐槽对齐间接返回槽（sret）、<c>this</c> 与 <c>ref/out/in</c> 形参，
+    /// 仅在每个前置形参占用固定单槽时才精确回答帧读写效应，绝不对复合值类型寄存器分配做猜测。
+    /// </summary>
+    private (FrameCallEffect Effect, int Size)? TryPortableRegisterParamEffect(
+        SsaOperation call,
+        string slot,
+        bool isStatic,
+        TypeConstraint returned,
+        MethodKey method,
+        ImmutableArray<TypeConstraint> parameterTypes,
+        long offset)
+    {
+        if (IntArgSlotIndex(slot) is not { } slotIndex)
+        {
+            return null;
+        }
+
+        var classifier = abi ?? lookup as IAbiLayoutClassifier;
+        var hasHiddenSretSlot0 = returned is TypeConstraint.ManagedValue retMv
+            && classifier?.TryClassifyValueTypeReturn(retMv) is { } retLayout
+            && Metadata.ValueTypeAbiLayout.For(_abiDesc.Abi).IsIndirectStructureReturn(retLayout);
+        var nextIntSlot = 0;
+        if (hasHiddenSretSlot0)
+        {
+            if (slotIndex == 0 && returned is TypeConstraint.ManagedValue sretMv && IndirectReturnSize(sretMv) is { } sretSize)
+            {
+                return (FrameCallEffect.Defines, sretSize);
+            }
+
+            nextIntSlot = 1;
+        }
+
+        if (!isStatic)
+        {
+            if (slotIndex == nextIntSlot)
+            {
+                if (lookup.IsValueType(method.DeclaringType, _context) is true
+                    && lookup.UnboxedInstanceSize(method.DeclaringType, _context) is { } own and > 0)
+                {
+                    return CallMayRetainByRefAddress(method.DeclaringType, returned, parameterTypes)
+                        ? null
+                        : (FrameCallEffect.MayWrite, own);
+                }
+
+                return FakeBoxReceiverEffect(call, method, offset) is { } fake
+                    ? (fake.Effect, FrameContents.UnknownExtent)
+                    : null;
+            }
+
+            nextIntSlot++;
+        }
+
+        var isWin64 = _abiDesc.Abi == TargetAbi.Win64;
+        foreach (var param in parameterTypes)
+        {
+            if (nextIntSlot >= _abiSpec.IntArgumentRegisters.Count)
+            {
+                return null;
+            }
+
+            if (param is TypeConstraint.Float)
+            {
+                // Win64 整型与浮点共享 4 槽位号；SysV x64 浮点走独立 XMM 寄存器，不占用整型槽；ARM32 软浮点/VFP 保守停止。
+                if (isWin64)
+                {
+                    nextIntSlot++;
+                    continue;
+                }
+
+                if (_abiDesc.Architecture == TargetArchitecture.X64)
+                {
+                    continue;
+                }
+
+                return null;
+            }
+
+            if (param is TypeConstraint.ManagedValue)
+            {
+                // 非 ARM64 值类型传参布局因大小/聚合规则变化，保守停止后续槽位映射。
+                return null;
+            }
+
+            if (slotIndex == nextIntSlot)
+            {
+                return param is TypeConstraint.ManagedByRef byReference
+                    && !CallMayRetainByRefAddress(method.DeclaringType, returned, parameterTypes)
+                        ? ByReference(byReference)
+                        : null;
+            }
+
+            nextIntSlot++;
+        }
+
+        return null;
+    }
+
     /// <summary>这个方法的帧内容（按需算一次）。</summary>
     public FrameContents Frame => _frame ??= BuildFrame();
 
@@ -1692,7 +2435,7 @@ public sealed partial class OriginTypes(
         // 核对：用给定的帧内容解析帧读，哪些调用的目标确实是某个 MethodInfo 的 invoker、是哪个方法。
         Dictionary<SsaOperation, MethodKey?> Verify(IEnumerable<SsaOperation> candidates, FrameContents? contents)
         {
-            (_types, _visiting, _resolver, _assumedInvokers) = ([], [], contents, null);
+            ResetTypeState(contents, null);
             var verified = new Dictionary<SsaOperation, MethodKey?>(ReferenceEqualityComparer.Instance);
             foreach (var call in candidates)
             {
@@ -1705,7 +2448,7 @@ public sealed partial class OriginTypes(
             return verified;
         }
 
-        var (types, visiting) = (_types, _visiting);
+        var savedTypes = _types;
         _building = true;
         try
         {
@@ -1721,7 +2464,7 @@ public sealed partial class OriginTypes(
                 // 起步那一轮方法都还不知道：按最常见的用法算（一列只读被指的值的指针）。这一轮的帧内容只用来认方法，不当结论——
                 // 结论出自后面某一轮：那一轮里每个调用都按认出来的方法的真签名算，而且算出来的帧内容反过来核对得上这些认定。
                 _optimisticInvokers = round == 0;
-                (_types, _visiting, _resolver, _assumedInvokers) = ([], [], null, assumed);
+                ResetTypeState(null, assumed);
                 var frame = Run();
                 _optimisticInvokers = false;
                 if (assumed.Count == 0)
@@ -1739,17 +2482,28 @@ public sealed partial class OriginTypes(
                 assumed = round < 4 ? verified : Verify(verified.Keys, null);
                 if (round >= 4)
                 {
-                    (_types, _visiting, _resolver, _assumedInvokers) = ([], [], null, assumed);
+                    ResetTypeState(null, assumed);
                     return Tightened(Run());
                 }
             }
         }
         finally
         {
-            (_types, _visiting, _resolver, _assumedInvokers) = (types, visiting, null, null);
+            _types = savedTypes;
+            _frameStructs = null;
+            _resolver = null;
+            _assumedInvokers = null;
             _optimisticInvokers = false;
             _building = false;
         }
+    }
+
+    private void ResetTypeState(FrameContents? resolver, Dictionary<SsaOperation, MethodKey?>? assumedInvokers)
+    {
+        _types = new();
+        _frameStructs = null;
+        _resolver = resolver;
+        _assumedInvokers = assumedInvokers;
     }
 
     /// <summary>
@@ -1796,8 +2550,9 @@ public sealed partial class OriginTypes(
             return baseline;
         }
 
-        (_types, _visiting, _resolver, _assumedInvokers) = ([], [], baseline, null);
+        ResetTypeState(baseline, null);
         _optimisticInvokers = true;
+        var ptrBytes = PointerSize;
         var resolver = FrameContents.Run(
             facts,
             (call, input, offset) => FrameEffect(call, input, offset) switch
@@ -1810,54 +2565,73 @@ public sealed partial class OriginTypes(
             IsNotPassed,
             ReturnsNoAddress,
             call => MemoryCall(call) is { } shape ? shape with { Size = shape.Size ?? 0 } : (FrameMemoryCall?)null,
-            (call, input, offset) => InvokerArgument(call, input, offset) ?? (FrameCallEffect.Reads, 8),
+            (call, input, offset) => InvokerArgument(call, input, offset) ?? (FrameCallEffect.Reads, ptrBytes),
             LoadIsNotAFrameAddress);
         _optimisticInvokers = false;
 
         for (var round = 0; round < MaximumTightenings && resolver.IsUsable; round++)
         {
-            (_types, _visiting, _resolver, _assumedInvokers) = ([], [], resolver, null);
-            var asked = new Dictionary<SsaOperation, Dictionary<(int Kind, int Input, long Offset), object?>>(ReferenceEqualityComparer.Instance);
-            T Noted<T>(SsaOperation call, int kind, int input, long offset, Func<T> ask)
+            ResetTypeState(resolver, null);
+            var asked = new Dictionary<SsaOperation, Dictionary<(int Kind, int Input, long Offset, string Register), object?>>(ReferenceEqualityComparer.Instance);
+            var askedLoads = new Dictionary<SsaOperation, (MemorySite Site, bool Result)>(ReferenceEqualityComparer.Instance);
+            T Noted<T>(SsaOperation call, int kind, int input, long offset, string? register, Func<T> ask)
             {
                 if (!asked.TryGetValue(call, out var answers))
                 {
                     asked[call] = answers = [];
                 }
 
-                if (answers.TryGetValue((kind, input, offset), out var earlier))
+                var key = (kind, input, offset, register ?? string.Empty);
+                if (answers.TryGetValue(key, out var earlier))
                 {
                     return (T)earlier!;
                 }
 
                 var answer = ask();
-                answers[(kind, input, offset)] = answer;
+                answers[key] = answer;
+                return answer;
+            }
+
+            bool NotedLoad(SsaOperation load, MemorySite site)
+            {
+                if (askedLoads.TryGetValue(load, out var earlier))
+                {
+                    return earlier.Result;
+                }
+
+                var answer = LoadIsNotAFrameAddress(load, site);
+                askedLoads[load] = (site, answer);
                 return answer;
             }
 
             var frame = FrameContents.Run(
                 facts,
-                (call, input, offset) => Noted(call, 0, input, offset, () => FrameEffect(call, input, offset)),
-                StackArgumentBytes,
-                IsNotPassed,
-                ReturnsNoAddress,
-                call => Noted(call, 1, 0, 0, () => MemoryCall(call)),
-                (call, input, offset) => Noted(call, 2, input, offset, () => InvokerArgument(call, input, offset)),
-                LoadIsNotAFrameAddress);
+                (call, input, offset) => Noted(call, 0, input, offset, null, () => FrameEffect(call, input, offset)),
+                call => Noted(call, 3, 0, 0, null, () => StackArgumentBytes(call)),
+                (call, input) => Noted(call, 4, input, 0, null, () => IsNotPassed(call, input)),
+                (call, register) => Noted(call, 5, 0, 0, register, () => ReturnsNoAddress(call, register)),
+                call => Noted(call, 1, 0, 0, null, () => MemoryCall(call)),
+                (call, input, offset) => Noted(call, 2, input, offset, null, () => InvokerArgument(call, input, offset)),
+                NotedLoad);
             if (!frame.IsUsable)
             {
                 break;
             }
 
-            (_types, _visiting, _resolver) = ([], [], frame);
+            ResetTypeState(frame, null);
             var settled = asked.All(pair => pair.Value.All(query => Equals(
                 query.Value,
                 query.Key.Kind switch
                 {
                     0 => (object?)FrameEffect(pair.Key, query.Key.Input, query.Key.Offset),
                     1 => MemoryCall(pair.Key),
-                    _ => InvokerArgument(pair.Key, query.Key.Input, query.Key.Offset)
-                })));
+                    2 => InvokerArgument(pair.Key, query.Key.Input, query.Key.Offset),
+                    3 => StackArgumentBytes(pair.Key),
+                    4 => IsNotPassed(pair.Key, query.Key.Input),
+                    5 => ReturnsNoAddress(pair.Key, query.Key.Register),
+                    _ => null
+                })))
+                && askedLoads.All(pair => LoadIsNotAFrameAddress(pair.Key, pair.Value.Site) == pair.Value.Result);
             if (s_traceEffects)
             {
                 Console.Error.WriteLine($"[frame-model-tighten] 第 {round} 轮：问了 {asked.Sum(pair => pair.Value.Count)} 句，{(settled ? "自洽" : "与上一轮不同")}；说不清的作用 {(frame.HasUnclearEffects ? "还有" : "没有了")}");
@@ -1865,10 +2639,14 @@ public sealed partial class OriginTypes(
                 {
                     foreach (var (query, answer) in answers)
                     {
-                        if (query.Kind != 1 && answer is null || answer is ValueTuple<FrameCallEffect, int> { Item2: FrameContents.UnknownExtent } or FrameMemoryCall { Size: null })
+                        if (query.Kind is 0 or 2 && answer is null || answer is ValueTuple<FrameCallEffect, int> { Item2: FrameContents.UnknownExtent } or FrameMemoryCall { Size: null })
                         {
                             Console.Error.WriteLine($"[frame-model-tighten]   答不出：0x{OriginFacts.CallAddress(call) ?? 0:X} {(query.Kind switch { 0 => "作用", 1 => "搬内存", _ => "指针列" })} 输入 {query.Input}（{(CallSlots.Registers(call) is { } slots && query.Input < slots.Length ? slots[query.Input] : "?")}）帧{query.Offset} = {answer ?? "空"}");
-                            if (answer is FrameMemoryCall && CallSlots.Registers(call) is { } registers && Array.IndexOf(registers, "x2") is >= 0 and var count && count < call.Inputs.Length)
+                            if (answer is FrameMemoryCall
+                                && _abiSpec.IntArgumentRegisters.Count >= 3
+                                && CallSlots.Registers(call) is { } registers
+                                && FindRegisterSlot(registers, _abiDesc, _abiSpec.IntArgumentRegisters[2]) is >= 0 and var count
+                                && count < call.Inputs.Length)
                             {
                                 var raw = facts.FormOf(call.Inputs[count]);
                                 Console.Error.WriteLine($"[frame-model-tighten]     字节数 = {raw} → {frame.Resolve(raw)}");
@@ -1913,7 +2691,7 @@ public sealed partial class OriginTypes(
                 && displacement == 0
                 && pointer.Kind == OriginRootKind.Memory
                 && facts.LoadOf(pointer.Value) is { } site
-                && site.Address.Width == 64
+                && site.Address.Width == PointerBits
                 && site.Address.Terms.Count > 0
                 && facts.Classify(site.Address) is { Kind: AddressKind.Rooted, Offset: var member }
                 && member + LaneOffset(site, pointer.Value) == layout.InvokerMethod)
@@ -2055,7 +2833,7 @@ public sealed partial class OriginTypes(
             }
 
             default:
-                return facts.Describe(LinearForm.Root(root, 64), 0);
+                return facts.Describe(LinearForm.Root(root, PointerBits), 0);
         }
     }
 
@@ -2084,26 +2862,40 @@ public sealed partial class OriginTypes(
         }
 
         var slot = slots[input];
-        var general = slot.Length >= 2 && slot[0] == 'x' && int.TryParse(slot.AsSpan(1), out var parsed) ? parsed : -1;
+        var general = IntArgSlotIndex(slot) ?? -1;
         if (helperOf?.Invoke(call) is { } helper)
         {
-            // helper 的操作数表是那条 IL 指令的操作数表，不是被调函数的形参表：`unbox T` 的类在 x1 里（前面内联的类检查留下的），
+            // 0 参辅助（如 MemoryBarrier、ReadMemoryBarrier、raise_null_reference_exception、raise_index_out_of_range_exception）
+            // 绝不把残留的 caller-saved x0/x1 误判为真用实参，避免冷抛异常汇合块上伪 φ 触发无意义拆尾。
+            if (helper.Operation is RuntimeOperation.MemoryBarrier or RuntimeOperation.ReadMemoryBarrier)
+            {
+                return false;
+            }
+
+            if (helper.Operation is RuntimeOperation.Throw or RuntimeOperation.ExceptionNew
+                && CallSlots.DirectTarget(call) is { } helperTarget
+                && entryUses?.EntryUse(helperTarget) is { } helperUse)
+            {
+                return helperUse.Reads(slot);
+            }
+
+            // helper 的操作数表是那条 IL 指令的操作数表，不是被调函数的形参表：`unbox T` 的类在第二实参里（前面内联的类检查留下的），
             // 哪怕被调的 Object::Unbox 只收一个对象。按运行时操作的 IL 元数算；helper 自己的元数 / 映射说得更多时照它。
-            // 别的通用寄存器里是残值（`object_new(klass)` 调用点上 x1 里还留着上一次转换用的类——拿它当证据会把后面一百多块按那两个类抄成两份）。
             var operands = helper.Operation switch
             {
+                RuntimeOperation.Throw or RuntimeOperation.ExceptionNew => helper.ArgumentCount ?? 0,
                 RuntimeOperation.Unbox or RuntimeOperation.CastClass or RuntimeOperation.IsInst or RuntimeOperation.Box
                     or RuntimeOperation.ArrayNew or RuntimeOperation.IsAssignableFrom or RuntimeOperation.Exchange
-                    or RuntimeOperation.ArrayElementLoad => 2,
+                    or RuntimeOperation.ArrayElementLoad or RuntimeOperation.GenericVirtualMethodLookup => 2,
                 RuntimeOperation.ObjectNew or RuntimeOperation.ClassInit or RuntimeOperation.TypeInit or RuntimeOperation.MetadataInit
-                    or RuntimeOperation.NullCheck or RuntimeOperation.MemoryBarrier or RuntimeOperation.Terminate or RuntimeOperation.UnwindResume => 1,
+                    or RuntimeOperation.NullCheck or RuntimeOperation.Terminate or RuntimeOperation.UnwindResume => 1,
                 RuntimeOperation.WriteBarrier or RuntimeOperation.CompareExchange or RuntimeOperation.Rgctx or RuntimeOperation.FieldData => 3,
                 _ => 2
             };
             operands = Math.Max(
                 operands,
                 Math.Max(helper.ArgumentCount ?? 0, helper.ArgumentMap.IsDefaultOrEmpty ? 0 : Math.Max(helper.ArgumentMap.Max() + 1, helper.ArgumentMap.Length)));
-            return general >= 0 && general < Math.Min(8, operands);
+            return general >= 0 && general < Math.Min(_abiSpec.IntArgumentRegisters.Count, operands);
         }
 
         if (CallSlots.DirectTarget(call) is { } direct && entryUses?.EntryUse(direct) is { } use)
@@ -2122,10 +2914,10 @@ public sealed partial class OriginTypes(
             // 签名里最后一颗通用寄存器之后的那一颗：隐藏的 MethodInfo*。
             var last = listed
                 .Append(target.ReceiverInputIndex ?? -1)
-                .Where(index => index >= 0 && index < slots.Length && slots[index].StartsWith('x') && slots[index] != "x8")
+                .Where(index => index >= 0 && index < slots.Length && IntArgSlotIndex(slots[index]) is not null && !IsDedicatedIndirectReturnSlot(slots[index]))
                 .DefaultIfEmpty(-1)
                 .Max();
-            return general is >= 0 and <= 7 && input == last + 1;
+            return general >= 0 && input == last + 1;
         }
 
         return CallSlots.DirectTarget(call) is not null;
@@ -2153,10 +2945,11 @@ public sealed partial class OriginTypes(
     /// </summary>
     public SsaValueId? ReturnedArgument(SsaOperation call) =>
         runtime is not null
+        && _abiSpec.IntArgumentRegisters.Count > 0
         && OriginFacts.CallAddress(call) is { } site
         && runtime.CallReturnsFirstArgument(site)
         && CallSlots.Registers(call) is { } slots
-        && Array.IndexOf(slots, "x0") is >= 0 and var first
+        && FindRegisterSlot(slots, _abiDesc, _abiSpec.IntArgumentRegisters[0]) is >= 0 and var first
         && first < call.Inputs.Length
             ? call.Inputs[first]
             : null;
@@ -2364,10 +3157,12 @@ public sealed partial class OriginTypes(
                         : cell;
                 }
 
-                // 入口栈上的隐藏实参（用户实参占满了八颗通用寄存器时 `MethodInfo*` / `il2cppRetVal` 接在栈传形参后面）：
+                // 入口栈上的隐藏实参（用户实参占满了寄存器时 `MethodInfo*` / `il2cppRetVal` 接在栈传形参后面）：
                 // 单路读 `ldr` 与成对读 `ldp` 的每一路均按各自位移 `address.Offset + within` 精确匹配。
-                var laneWidth = site.Values.Length > 0 ? site.Size / site.Values.Length : 0;
-                if (address.Kind == AddressKind.Frame && laneWidth == 8 && site.Size == laneWidth * site.Values.Length)
+                var laneWidth = site.Values.Length > 0 && site.Size > 0 && site.Size % site.Values.Length == 0
+                    ? site.Size / site.Values.Length
+                    : 0;
+                if (address.Kind == AddressKind.Frame && laneWidth == PointerSize)
                 {
                     var at = address.Offset + within;
                     if (model.RuntimeMethodStackOffset == at)
@@ -2399,12 +3194,12 @@ public sealed partial class OriginTypes(
                 // `_current` 在 `MoveNext(ref enumerator)` 内部写入，调用方无标量 store），按无冲突的栈上结构体布局查该偏移处的字段类型。
                 if (address.Kind == AddressKind.Frame)
                 {
-                    if (Through(LinearForm.Root(root, 64)).TrySingleRoot(out var stored, out var moved) && moved == 0 && stored != root)
+                    if (Through(LinearForm.Root(root, PointerBits)).TrySingleRoot(out var stored, out var moved) && moved == 0 && stored != root)
                     {
                         return TypeOf(stored);
                     }
 
-                    var fieldWidth = site.Values.Length > 0 ? site.Size / site.Values.Length : site.Size;
+                    var fieldWidth = laneWidth > 0 ? laneWidth : site.Size;
                     if (FrameStructFieldAt(address.Offset + within, fieldWidth) is { } frameField)
                     {
                         return frameField;
@@ -2437,20 +3232,53 @@ public sealed partial class OriginTypes(
                 var owner = TypeOf(address.Base);
                 if (owner is { Runtime: RuntimeKind.ValuePointer, Subject: { } pointed })
                 {
-                    return lookup.FindInstanceField(pointed, address.Offset, _context) is { } member
-                        ? RootType.Of(member.Type)
-                        : RootType.Unknown("via:value-field-missing");
+                    if (lookup.FindInstanceField(pointed, address.Offset, _context) is { } member)
+                    {
+                        return RootType.Of(member.Type);
+                    }
+
+                    if (address.Offset == 0
+                        && laneWidth > 0
+                        && (FactDbSemanticAdapters.IsPrimitiveValueType(pointed) || lookup.UnboxedInstanceSize(pointed, _context) == laneWidth))
+                    {
+                        return RootType.Of(new TypeConstraint.ManagedValue(pointed, Evidence.EvidenceSet.Empty));
+                    }
+
+                    return RootType.Unknown("via:value-field-missing");
                 }
 
-                // ref / out / in 指着一格引用类型的存储（局部、字段、数组元素——是哪一种不用知道）：整格读出来的就是那个类型的引用。
-                // 格子里的值可以被改写，类型不会变，所以与读的时刻无关。
-                if (owner.Type is TypeConstraint.ManagedByRef { Type: { Name.Length: > 0 } referent }
-                    && address.Offset == 0
-                    && site is { Values.Length: 1 }
-                    && site.Size == (runtime?.RuntimeLayout?.PointerSize ?? 8)
-                    && IsReferenceHere(referent) is true)
+                // ref / out / in 指着一格存储（引用、值类型、或未指定具体类的泛型 T / 擦除引用）。
+                if (owner.Type is TypeConstraint.ManagedByRef byRef && address.Offset == 0 && laneWidth > 0)
                 {
-                    return RootType.Of(new TypeConstraint.ManagedReference(referent, Evidence.EvidenceSet.Empty));
+                    if (byRef.Type is { Name.Length: > 0 } referent)
+                    {
+                        var isRef = IsReferenceHere(referent);
+                        if (isRef is true && laneWidth == PointerSize)
+                        {
+                            return RootType.Of(new TypeConstraint.ManagedReference(referent, Evidence.EvidenceSet.Empty));
+                        }
+
+                        if (isRef is false)
+                        {
+                            if (lookup.FindInstanceField(referent, 0, _context) is { } f0)
+                            {
+                                return RootType.Of(f0.Type);
+                            }
+
+                            if (FactDbSemanticAdapters.IsPrimitiveValueType(referent) || lookup.UnboxedInstanceSize(referent, _context) == laneWidth)
+                            {
+                                return RootType.Of(new TypeConstraint.ManagedValue(referent, Evidence.EvidenceSet.Empty));
+                            }
+                        }
+                        else if (isRef is null)
+                        {
+                            return RootType.Unknown("via:byref-generic");
+                        }
+                    }
+                    else if (byRef.ErasedReference && laneWidth == PointerSize)
+                    {
+                        return RootType.Of(new TypeConstraint.ManagedReference(new TypeKey("mscorlib.dll", "System", "Object"), Evidence.EvidenceSet.Empty));
+                    }
                 }
 
                 if (owner.Runtime is not null)
@@ -2473,8 +3301,8 @@ public sealed partial class OriginTypes(
                     }
                 }
 
-                // 对象头的第一格是它的 klass（Il2CppObject 的布局；实例字段从对象头之后起）。
-                if (address.Offset == 0 && site is { Values.Length: 1 } && site.Size == (runtime?.RuntimeLayout?.PointerSize ?? 8))
+                // 对象头的第一格是它的 klass（Il2CppObject 的布局；含成对读 `ldp` 第 0 路）。
+                if (address.Offset == 0 && laneWidth == PointerSize)
                 {
                     return RootType.OfRuntime(RuntimeKind.ObjectKlass, type);
                 }
@@ -2534,10 +3362,19 @@ public sealed partial class OriginTypes(
 
                         if (Shifted(arm, offset) is not { } moved)
                         {
-                            return RootType.Unknown("root:phi-of-interior");
+                            if (InvokeDataAt(Through(form)) is (var singleSlotted, 0))
+                            {
+                                arm = RootType.OfRuntime(RuntimeKind.InvokeData, method: singleSlotted);
+                            }
+                            else
+                            {
+                                return RootType.Unknown("root:phi-of-interior");
+                            }
                         }
-
-                        arm = moved;
+                        else
+                        {
+                            arm = moved;
+                        }
                     }
 
                     if (joined is { } seen && !seen.SameAs(arm))
@@ -2573,14 +3410,18 @@ public sealed partial class OriginTypes(
 
             case OriginRootKind.Call:
             {
-                // 被调方的机器码证明它把入口 x0 原样交回（类初始化 `klass = InitClass(klass)`——共享泛型里每次取 RGCTX 之前都有这样一个菱形，
-                // 汇合的两路是 klass 自己和这次调用的结果）：x0 里的结果就是交进去的那颗值，定性照它的。
+                var intReturnReg = _abiDesc.IntReturnRegister;
+                var callOf = facts.CallOf(root.Value);
+
+                // 被调方的机器码证明它把入口首参原样交回（类初始化 `klass = InitClass(klass)`）：结果就是交进去的那颗值，定性照它的。
                 if (runtime is not null
-                    && facts.CallOf(root.Value) is { Call: var returning, Register: "x0" }
+                    && _abiSpec.IntArgumentRegisters.Count > 0
+                    && callOf is { Call: var returning, Register: var retReg1 }
+                    && string.Equals(retReg1, intReturnReg, StringComparison.OrdinalIgnoreCase)
                     && OriginFacts.CallAddress(returning) is { } site
                     && runtime.CallReturnsFirstArgument(site)
                     && CallSlots.Registers(returning) is { } slots
-                    && Array.IndexOf(slots, "x0") is >= 0 and var first
+                    && FindRegisterSlot(slots, _abiDesc, _abiSpec.IntArgumentRegisters[0]) is >= 0 and var first
                     && first < returning.Inputs.Length)
                 {
                     return facts.FormOf(returning.Inputs[first]).TrySingleRoot(out var passed, out var displacement) && displacement == 0
@@ -2589,20 +3430,40 @@ public sealed partial class OriginTypes(
                 }
 
                 // 运行时 helper 的结果（按被调地址认定的 libil2cpp 函数，它交回什么是那个函数的定义）：
-                // 新分配的对象、转换 / 判型交回的引用，是类实参说的那个类的对象。
-                if (facts.CallOf(root.Value) is { Call: var made, Register: "x0" }
-                    && helperOf?.Invoke(made) is { Operation: RuntimeOperation.ObjectNew or RuntimeOperation.CastClass or RuntimeOperation.IsInst } helper
-                    && HelperClassArgument(made, helper) is { } created)
+                // 新分配的对象、转换 / 判型交回的引用，是类实参说的那个类的对象；拆箱交回的是指向未装箱值的 ValuePointer。
+                if (callOf is { Call: var made, Register: var retReg2 }
+                    && string.Equals(retReg2, intReturnReg, StringComparison.OrdinalIgnoreCase)
+                    && helperOf?.Invoke(made) is { } helper)
                 {
-                    return RootType.Of(new TypeConstraint.ManagedReference(created, Evidence.EvidenceSet.Empty));
+                    if (helper.Operation == RuntimeOperation.Box)
+                    {
+                        return RootType.Of(new TypeConstraint.ManagedReference(new TypeKey("mscorlib.dll", "System", "Object"), Evidence.EvidenceSet.Empty));
+                    }
+
+                    if (HelperClassArgument(made, helper) is { } helperClass)
+                    {
+                        if (helper.Operation is RuntimeOperation.ObjectNew or RuntimeOperation.CastClass or RuntimeOperation.IsInst)
+                        {
+                            return RootType.Of(new TypeConstraint.ManagedReference(helperClass, Evidence.EvidenceSet.Empty));
+                        }
+
+                        if (helper.Operation == RuntimeOperation.Unbox)
+                        {
+                            return RootType.OfRuntime(RuntimeKind.ValuePointer, helperClass);
+                        }
+                    }
                 }
 
                 // 元数据初始化 helper（<c>il2cpp_codegen_initialize_runtime_metadata(uintptr_t* slot)</c>）：把 usage 槽初始化好，交回槽里的那颗值——
                 // 与从那个槽读出来的是同一种东西（冷路径上，比如 catch 块里，编译器不再读槽，直接用它的返回值）。
-                if (facts.CallOf(root.Value) is { Call: var initializing, Register: "x0" }
+                if (callOf is { Call: var initializing, Register: var retReg3 }
+                    && string.Equals(retReg3, intReturnReg, StringComparison.OrdinalIgnoreCase)
                     && helperOf?.Invoke(initializing) is { Operation: RuntimeOperation.MetadataInit } initializer
                     && CallSlots.Registers(initializing) is { } given
-                    && Array.IndexOf(given, "x" + (initializer.ArgumentMap.IsDefaultOrEmpty ? 0 : initializer.ArgumentMap[0])) is >= 0 and var slotInput
+                    && (initializer.ArgumentMap.IsDefaultOrEmpty ? 0 : initializer.ArgumentMap[0]) is var initPos
+                    && initPos >= 0
+                    && initPos < _abiSpec.IntArgumentRegisters.Count
+                    && FindRegisterSlot(given, _abiDesc, _abiSpec.IntArgumentRegisters[initPos]) is >= 0 and var slotInput
                     && slotInput < initializing.Inputs.Length)
                 {
                     var slot = facts.Classify(Through(facts.FormOf(initializing.Inputs[slotInput])));
@@ -2616,10 +3477,12 @@ public sealed partial class OriginTypes(
 
                 // 取虚方法的 helper（<c>il2cpp_object_get_virtual_method(obj, method)</c>）：交回的是 obj 的类在 method 那一槽上的覆写，
                 // 与直接从虚表读出来的那颗同一种东西。
-                if (facts.CallOf(root.Value) is { Call: var dispatching, Register: "x0" }
+                if (callOf is { Call: var dispatching, Register: var retReg4 }
+                    && string.Equals(retReg4, intReturnReg, StringComparison.OrdinalIgnoreCase)
                     && helperOf?.Invoke(dispatching) is { Operation: RuntimeOperation.Virtual }
+                    && _abiSpec.IntArgumentRegisters.Count > 1
                     && CallSlots.Registers(dispatching) is { } handed
-                    && Array.IndexOf(handed, "x1") is >= 0 and var second
+                    && FindRegisterSlot(handed, _abiDesc, _abiSpec.IntArgumentRegisters[1]) is >= 0 and var second
                     && second < dispatching.Inputs.Length
                     && facts.Classify(Through(facts.FormOf(dispatching.Inputs[second]))) is { Kind: AddressKind.Rooted, Offset: 0 } declared
                     && TypeOf(declared.Base) is { Runtime: RuntimeKind.Method, Method: { } slotted })
@@ -2628,46 +3491,125 @@ public sealed partial class OriginTypes(
                 }
 
                 // 接口派发的查询 helper：交回的是虚表里那个接口方法的一格，与内联查找算出来的那个地址同一种东西。
-                if (facts.CallOf(root.Value) is { Call: var looking, Register: "x0" }
+                if (callOf is { Call: var looking, Register: var retReg5 }
+                    && string.Equals(retReg5, intReturnReg, StringComparison.OrdinalIgnoreCase)
                     && InterfaceLookupResult(looking) is { } looked)
                 {
                     return RootType.OfRuntime(RuntimeKind.InvokeData, method: looked);
                 }
 
-                // 调用结果按被调方的签名（目标由调用点的事实定：直接调用查方法表）。只认首个结果寄存器（x0 / v0）；
-                // 两寄存器 / HFA 的其余几路是同一颗值的后续字节，归寄存器字节模型（M5）。
-                if (facts.DefinitionOf(root.Value) is not var (call, index))
+                if (callOf is not var (call, register))
                 {
                     return RootType.Unknown("root:call-unresolved");
                 }
 
-                if (calls?.ResolveCall(facts.Method, call) is not { CanRewrite: true } target)
+                TypeConstraint? returnType = null;
+                if (calls?.ResolveCall(facts.Method, call) is { CanRewrite: true, Value.ReturnType: { } directRet })
                 {
-                    // 经 MethodInfo 调的（`blr method->methodPointer`，共享泛型里从 RGCTX 取的方法）：MethodInfo 认得出是哪个方法时，
-                    // 结果按它的签名。只认交回引用的（类型形参、值类型的结果在共享实现里另有传法，x0 里未必是那颗值）。
-                    return index == 0
-                        && (CalledThroughMethodInfo(call) ?? CalledThroughInvokeData(call)) is { } invoked
-                        && lookup is IMethodReturnTypeLookup signatures
-                        && (signatures.MethodReturnType(invoked) ?? signatures.MethodReturnTypeInScope(invoked)) is TypeConstraint.ManagedReference { Type: { } result } reference
-                        && lookup.IsValueType(result, _context) is false
-                            ? RootType.Of(reference)
-                            : RootType.Unknown("root:call-unresolved");
+                    returnType = directRet;
+                }
+                else if (lookup is IMethodReturnTypeLookup signatures)
+                {
+                    if (CalledThroughInvokeData(call) is { } virtMethod
+                        && !FullySharedGenericAbi.IsFullySharedGenericMethod(virtMethod))
+                    {
+                        var candidate = signatures.MethodReturnType(virtMethod) ?? signatures.MethodReturnTypeInScope(virtMethod);
+                        if (candidate is not TypeConstraint.ManagedValue { Type: var mv }
+                            || !FullySharedGenericAbi.LayoutVariesWithShared(mv, lookup, _context))
+                        {
+                            returnType = candidate;
+                        }
+                    }
+                    else if (IndirectDispatchSignature(call) is var (_, _, indRet, _))
+                    {
+                        returnType = indRet;
+                    }
+                    else if (CalledThroughMethodInfo(call) is { } miMethod
+                        && (signatures.MethodReturnType(miMethod) ?? signatures.MethodReturnTypeInScope(miMethod)) is TypeConstraint.ManagedReference { Type: { } miRefType } miRef
+                        && lookup.IsValueType(miRefType, _context) is false)
+                    {
+                        returnType = miRef;
+                    }
+                    else
+                    {
+                        return RootType.Unknown("root:call-unresolved");
+                    }
+                }
+                else
+                {
+                    return RootType.Unknown("root:call-unresolved");
                 }
 
-                if (index != 0)
+                if (returnType is null or TypeConstraint.Unknown or TypeConstraint.Conflict)
                 {
-                    return RootType.Unknown("root:call-second-register");
+                    return RootType.Unknown("root:call-untyped-result");
                 }
 
-                return target.Value.ReturnType is { } returned and not TypeConstraint.Unknown
-                    ? RootType.Of(returned)
-                    : RootType.Unknown("root:call-untyped-result");
+                var role = CallResultRoles.Of(returnType, register, abi ?? lookup as IAbiLayoutClassifier, _abiDesc);
+                switch (role.Kind)
+                {
+                    case ResultRoleKind.Whole:
+                        return RootType.Of(returnType);
+                    case ResultRoleKind.Element:
+                        return RootType.Of(new TypeConstraint.Float(role.Width, Evidence.EvidenceSet.Empty));
+                    case ResultRoleKind.Word:
+                        if (role.Index == 0)
+                        {
+                            return RootType.Of(returnType);
+                        }
+
+                        if (returnType is TypeConstraint.ManagedValue { Type: var mv }
+                            && lookup.FindInstanceField(mv, (long)role.Index * PointerSize, _context) is { } wordField
+                            && (FieldMatchesLoadWidth(wordField.Type, PointerSize)
+                                || (wordField.Type is TypeConstraint.ManagedValue { Type: var sub } && LeadingReferenceField(sub) is not null)))
+                        {
+                            return RootType.Of(wordField.Type);
+                        }
+
+                        return RootType.Unknown("root:call-second-register");
+                    case ResultRoleKind.None:
+                        return RootType.Unknown("root:call-unused-register");
+                    default:
+                        return RootType.Unknown("root:call-untyped-result");
+                }
             }
             case OriginRootKind.SignExtended:
             case OriginRootKind.ZeroExtended:
                 return RootType.Unknown("root:extended-scalar");
             case OriginRootKind.Computed:
+            {
+                if (facts.DefinitionOf(root.Value) is ({ Opcode: MachineOpcode.And, Inputs.Length: 2 } andOp, _)
+                    && !RegisterOperandModifier.Has(andOp, facts.Method.Abi))
+                {
+                    var leftForm = Through(facts.FormOf(andOp.Inputs[0]));
+                    var rightForm = Through(facts.FormOf(andOp.Inputs[1]));
+                    var invert = andOp.Attributes?.GetValueOrDefault("invert-rhs") == "true";
+                    if (leftForm.IsConstant ^ rightForm.IsConstant)
+                    {
+                        var constForm = rightForm.IsConstant ? rightForm : leftForm;
+                        var nonConstForm = rightForm.IsConstant ? leftForm : rightForm;
+                        if ((!invert || rightForm.IsConstant)
+                            && nonConstForm.Width == PointerBits
+                            && nonConstForm.TrySingleRoot(out var inner, out var offset)
+                            && offset == 0)
+                        {
+                            var effectiveMask = invert ? ~constForm.Constant : constForm.Constant;
+                            var clearBits = PointerBits == 64 ? ~effectiveMask : (~effectiveMask) & ((1L << PointerBits) - 1);
+                            if (clearBits > 0 && (clearBits & (clearBits + 1)) == 0 && clearBits < PointerSize)
+                            {
+                                var innerType = TypeOf(inner);
+                                if (innerType.Object is not null
+                                    || (innerType.Runtime is not null && innerType.Runtime != RuntimeKind.ValuePointer))
+                                {
+                                    return innerType;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 return RootType.Unknown("root:computed:" + (facts.DefinitionOf(root.Value) is var (computed, _) ? computed.Opcode.ToString() : "?"));
+            }
             case OriginRootKind.EntryStack:
                 return RootType.Unknown("root:stack");
             default:

@@ -5,6 +5,7 @@ using Khymics.Decompiler.Ir;
 using Khymics.Decompiler.Metadata;
 using Khymics.Decompiler.Model;
 using Khymics.Decompiler.Semantics;
+using Khymics.Decompiler.Semantics.JointSolver;
 
 namespace Khymics.Decompiler.Benchmarking;
 
@@ -13,16 +14,166 @@ namespace Khymics.Decompiler.Benchmarking;
 /// CodeGenModule method-pointer array exactly matches script file order and the
 /// token/name/type identity independently matches metadata facts.
 /// </summary>
-public sealed partial class ScriptSignatureTypeModel(
-    FactDb facts,
-    FactDbSemanticAdapters fallback,
-    IEnumerable<ScriptMethodRecord> records) : ISemanticTypeModel
+public sealed partial class ScriptSignatureTypeModel : ISemanticTypeModel
 {
-    private readonly FactDb _facts = facts ?? throw new ArgumentNullException(nameof(facts));
-    private readonly FactDbSemanticAdapters _fallback =
-        fallback ?? throw new ArgumentNullException(nameof(fallback));
-    private readonly IReadOnlyList<ScriptMethodRecord> _records =
-        records?.ToArray() ?? throw new ArgumentNullException(nameof(records));
+    private readonly FactDb _facts;
+    private readonly FactDbSemanticAdapters _fallback;
+    private readonly SharedIndex _shared;
+    private readonly string _coreLibAssembly;
+    private readonly TargetAbiSpec _abiSpec;
+
+    public ScriptSignatureTypeModel(
+        FactDb facts,
+        FactDbSemanticAdapters fallback,
+        IEnumerable<ScriptMethodRecord> records,
+        TargetAbiSpec? abiSpec = null)
+        : this(
+            facts ?? throw new ArgumentNullException(nameof(facts)),
+            fallback ?? throw new ArgumentNullException(nameof(fallback)),
+            CreateSharedIndex(facts, records ?? throw new ArgumentNullException(nameof(records))),
+            abiSpec)
+    {
+    }
+
+    internal ScriptSignatureTypeModel(
+        FactDb facts,
+        FactDbSemanticAdapters fallback,
+        SharedIndex sharedIndex,
+        TargetAbiSpec? abiSpec = null)
+    {
+        _facts = facts ?? throw new ArgumentNullException(nameof(facts));
+        _fallback = fallback ?? throw new ArgumentNullException(nameof(fallback));
+        _shared = sharedIndex ?? throw new ArgumentNullException(nameof(sharedIndex));
+        _coreLibAssembly = sharedIndex.CoreLibAssembly;
+        _abiSpec = abiSpec ?? TargetAbiSpec.Aapcs64;
+    }
+
+    internal static SharedIndex CreateSharedIndex(FactDb facts, IEnumerable<ScriptMethodRecord> records) =>
+        new(facts, records);
+
+    internal sealed class SharedIndex
+    {
+        private readonly FactDb _facts;
+        private CppTypeNameSnapshot? _cppTypeNameSnapshot;
+
+        public SharedIndex(FactDb facts, IEnumerable<ScriptMethodRecord> records)
+        {
+            _facts = facts ?? throw new ArgumentNullException(nameof(facts));
+            ArgumentNullException.ThrowIfNull(records);
+            CoreLibAssembly = ResolveCoreLibAssembly(facts);
+
+            var byAddress = new Dictionary<ulong, List<ScriptMethodRecord>>();
+            var byIdentity = new Dictionary<(uint? Token, TypeKey DeclaringType, string Name), List<ScriptMethodRecord>>();
+            foreach (var item in records)
+            {
+                if (item.Address == 0)
+                {
+                    continue;
+                }
+
+                if (!byAddress.TryGetValue(item.Address, out var addrList))
+                {
+                    byAddress[item.Address] = addrList = [];
+                }
+
+                addrList.Add(item);
+
+                var idKey = (item.Token, item.Method.DeclaringType, item.Method.Name);
+                if (!byIdentity.TryGetValue(idKey, out var idList))
+                {
+                    byIdentity[idKey] = idList = [];
+                }
+
+                idList.Add(item);
+            }
+
+            ByAddress = byAddress.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray());
+            ByIdentity = byIdentity.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray());
+        }
+
+        public string CoreLibAssembly { get; }
+
+        public IReadOnlyDictionary<ulong, ScriptMethodRecord[]> ByAddress { get; }
+
+        public IReadOnlyDictionary<(uint? Token, TypeKey DeclaringType, string Name), ScriptMethodRecord[]> ByIdentity { get; }
+
+        public void Warmup() => _ = GetCppTypeNameSnapshot();
+
+        public CppTypeNameSnapshot GetCppTypeNameSnapshot()
+        {
+            var count = _facts.Types.Count;
+            var snapshot = Volatile.Read(ref _cppTypeNameSnapshot);
+            if (snapshot is not null && snapshot.Version == count)
+            {
+                return snapshot;
+            }
+
+            var index = new Dictionary<string, List<ProvenFact<TypeDefinition>>>(StringComparer.Ordinal);
+            var uniqueSuffix = new Dictionary<string, TypeDefinition?>(StringComparer.Ordinal);
+            foreach (var candidate in _facts.Types.Values)
+            {
+                if (!candidate.CanRewrite)
+                {
+                    continue;
+                }
+
+                var fullName = string.IsNullOrWhiteSpace(candidate.Value.Namespace)
+                    ? candidate.Value.Name
+                    : $"{candidate.Value.Namespace}.{candidate.Value.Name}";
+                var key = fullName
+                    .Replace('.', '_')
+                    .Replace('/', '_')
+                    .Replace('+', '_');
+                AddCppName(index, key, candidate);
+                var nested = CppIdentifier(_facts, candidate.Value);
+                if (!string.Equals(nested, key, StringComparison.Ordinal))
+                {
+                    AddCppName(index, nested, candidate);
+                }
+
+                RegisterSuffixes(uniqueSuffix, nested, candidate.Value);
+            }
+
+            snapshot = new CppTypeNameSnapshot(
+                count,
+                index.ToDictionary(entry => entry.Key, entry => entry.Value.ToArray(), StringComparer.Ordinal),
+                uniqueSuffix);
+            Volatile.Write(ref _cppTypeNameSnapshot, snapshot);
+            return snapshot;
+        }
+
+        private static void RegisterSuffixes(
+            Dictionary<string, TypeDefinition?> uniqueSuffix,
+            string identifier,
+            TypeDefinition definition)
+        {
+            RecordSuffix(uniqueSuffix, identifier, definition);
+            for (var i = 0; i < identifier.Length; i++)
+            {
+                if (identifier[i] == '_' && i + 1 < identifier.Length)
+                {
+                    RecordSuffix(uniqueSuffix, identifier[(i + 1)..], definition);
+                }
+            }
+        }
+
+        private static void RecordSuffix(
+            Dictionary<string, TypeDefinition?> uniqueSuffix,
+            string token,
+            TypeDefinition definition)
+        {
+            if (!uniqueSuffix.TryGetValue(token, out var existing))
+            {
+                uniqueSuffix[token] = definition;
+            }
+            else if (existing is not null && existing.Index != definition.Index)
+            {
+                uniqueSuffix[token] = null;
+            }
+        }
+    }
+
+    public TargetAbiSpec AbiSpec => _abiSpec;
 
     /// <summary>
     /// 调用实参的寄存器下标必须用同一套 ABI 分类器。生产路径里
@@ -32,15 +183,45 @@ public sealed partial class ScriptSignatureTypeModel(
 
     public SemanticMethodModel DescribeMethod(SsaMethod method)
     {
-        var record = _records
-            .Where(item =>
-                method.EntryAddress is null
-                || item.Address == method.EntryAddress.Value)
-            .Where(item => item.Token == method.Method.Token)
-            .Where(item => item.Method.DeclaringType == method.Method.DeclaringType)
-            .Where(item => item.Method.Name == method.Method.Name)
-            .Where(item => item.Address != 0)
-            .ToArray();
+        ScriptMethodRecord[] record;
+        if (method.EntryAddress is { } entryAddress)
+        {
+            if (entryAddress == 0 || !_shared.ByAddress.TryGetValue(entryAddress, out var atAddress))
+            {
+                record = [];
+            }
+            else if (atAddress.Length == 1
+                && atAddress[0].Token == method.Method.Token
+                && atAddress[0].Method.DeclaringType == method.Method.DeclaringType
+                && string.Equals(atAddress[0].Method.Name, method.Method.Name, StringComparison.Ordinal))
+            {
+                record = atAddress;
+            }
+            else
+            {
+                List<ScriptMethodRecord>? matches = null;
+                foreach (var item in atAddress)
+                {
+                    if (item.Token == method.Method.Token
+                        && item.Method.DeclaringType == method.Method.DeclaringType
+                        && string.Equals(item.Method.Name, method.Method.Name, StringComparison.Ordinal))
+                    {
+                        (matches ??= []).Add(item);
+                    }
+                }
+
+                record = matches is null ? [] : [.. matches];
+            }
+        }
+        else
+        {
+            record = _shared.ByIdentity.TryGetValue(
+                (method.Method.Token, method.Method.DeclaringType, method.Method.Name),
+                out var byId)
+                ? byId
+                : [];
+        }
+
         if (record.Length != 1)
         {
             method.Diagnostics.Warn(
@@ -65,17 +246,22 @@ public sealed partial class ScriptSignatureTypeModel(
         var metadata = _fallback.DescribeMethod(method, record[0].ClassArguments, record[0].MethodArguments);
         var general = signature.IsStatic ? 0 : 1;
         var vector = 0;
+        var slot = signature.IsStatic ? 0 : 1;
+        var intRegs = _abiSpec.IntArgumentRegisters;
+        var floatRegs = _abiSpec.FloatArgumentRegisters;
+        var unifiedSlots = _abiSpec.ShadowSpaceBytes > 0;
+        var ptrStride = _abiSpec.PointerSize;
         // 形参个数与 metadata 对得上时，寄存器分配（含 struct/HFA 的多寄存器摊分）直接沿用
-        // metadata 模型——它已按 Aapcs64Abi + 值类型布局把 Color 这类摊到 v0-v3。这里只把类型
-        // 覆盖成 script 更精确的那个；自己按 Float→v/其它→x 重算会把 struct 参数压回单寄存器。
+        // metadata 模型——它已按目标 ABI + 值类型布局把 Color 这类摊到寄存器。这里只把类型
+        // 覆盖成 script 更精确的那个；自己按 Float→浮点寄存器/其它→通用寄存器重算会把 struct 参数压回单寄存器。
         var reuseAbi = signature.Parameters.Length == metadata.Parameters.Length;
-        // 自己排寄存器时，排到栈上的实参按 AAPCS64 各占一个 8 字节槽（整数、指针、标量浮点）；按值的结构体槽宽说不清，之后的栈位移就不给。
-        long? stack = 0;
+        // 自己排寄存器时，排到栈上的实参按目标指针宽各占一个槽（整数、指针、标量浮点）；按值的结构体槽宽说不清，之后的栈位移就不给。
+        long? stack = _abiSpec.ShadowSpaceBytes;
         var parameters = ImmutableArray.CreateBuilder<SemanticParameterModel>();
         for (var index = 0; index < signature.Parameters.Length; index++)
         {
             var parameter = signature.Parameters[index];
-            var type = Preferred(parameter.Type, MetadataType(metadata, signature, index));
+            var type = PreferredEntry(parameter.Type, MetadataType(metadata, signature, index));
             if (reuseAbi)
             {
                 var abi = metadata.Parameters[index];
@@ -88,12 +274,24 @@ public sealed partial class ScriptSignatureTypeModel(
                 continue;
             }
 
-            var register = type is TypeConstraint.Float
-                ? vector < 8 ? $"v{vector++}" : null
-                : general < 8 ? $"x{general++}" : null;
+            string? register;
+            if (unifiedSlots)
+            {
+                register = slot < intRegs.Count
+                    ? (type is TypeConstraint.Float ? floatRegs[slot] : intRegs[slot])
+                    : null;
+                slot++;
+            }
+            else
+            {
+                register = type is TypeConstraint.Float
+                    ? vector < floatRegs.Count ? floatRegs[vector++] : null
+                    : general < intRegs.Count ? intRegs[general++] : null;
+            }
+
             if (register is null)
             {
-                stack = type is TypeConstraint.ManagedValue or TypeConstraint.Unknown ? null : stack + 8;
+                stack = type is TypeConstraint.ManagedValue or TypeConstraint.Unknown ? null : stack + ptrStride;
             }
 
             parameters.Add(new SemanticParameterModel(
@@ -105,7 +303,7 @@ public sealed partial class ScriptSignatureTypeModel(
 
         SsaValueId? runtimeMethodValue;
         SsaValueId? sharedGenericReturnValue = metadata.SharedGenericReturnValue;
-        // 隐藏实参排到入口栈上时（前面的实参把 x0–x7 占满）相对入口 sp 的位移。形参个数对得上时元数据模型按同一套 ABI 算过，原样带上；
+        // 隐藏实参排到入口栈上时（前面的实参把寄存器占满）相对入口 sp 的位移。形参个数对得上时元数据模型按同一套 ABI 算过，原样带上；
         // 以前这里重建模型时把它丢了，MethodInfo* 落在栈上的共享泛型方法（LightLambda.Run6…Run15、UniTask WhenAll 的多元重载）方法级 RGCTX 全没有根。
         long? runtimeMethodStackOffset = null;
         long? sharedGenericReturnStackOffset = null;
@@ -117,6 +315,7 @@ public sealed partial class ScriptSignatureTypeModel(
         }
         else
         {
+            var gprIndex = unifiedSlots ? slot : general;
             // script 形参个数对不上时仍要给完整共享返回留一格，否则 MethodInfo*
             // 会落到 ret 指针上。
             if (sharedGenericReturnValue is not null
@@ -125,37 +324,45 @@ public sealed partial class ScriptSignatureTypeModel(
                     method.Method,
                     metadata.ReturnType))
             {
-                if (general < 8)
+                if (gprIndex < intRegs.Count)
                 {
-                    sharedGenericReturnValue = FindInput(method, $"x{general++}");
+                    sharedGenericReturnValue = FindInput(method, intRegs[gprIndex++]);
                 }
                 else
                 {
                     sharedGenericReturnValue = null;
                     sharedGenericReturnStackOffset = stack;
-                    stack += 8;
+                    stack += ptrStride;
                 }
             }
 
-            runtimeMethodValue = general < 8
-                ? FindInput(method, $"x{general}")
+            runtimeMethodValue = gprIndex < intRegs.Count
+                ? FindInput(method, intRegs[gprIndex])
                 : null;
-            runtimeMethodStackOffset = general < 8 ? null : stack;
+            runtimeMethodStackOffset = gprIndex < intRegs.Count ? null : stack;
         }
 
+        var receiverValue = !signature.IsStatic && intRegs.Count > 0
+            ? FindInput(method, intRegs[0])
+            : null;
         return new SemanticMethodModel(
             signature.IsStatic,
             // 返回类型同样以 metadata 为准：script 的 C++ 签名把托管返回值一律写成
             // `Il2CppObject*`，而返回值类型决定了接收者能不能继续解字段、认数组下标。
-            Preferred(signature.ReturnType, metadata.ReturnType),
+            PreferredEntry(signature.ReturnType, metadata.ReturnType),
             parameters.ToImmutable(),
-            signature.IsStatic ? null : FindInput(method, "x0"),
+            receiverValue,
             runtimeMethodValue,
             sharedGenericReturnValue,
             metadata.StructureReturnValue,
             runtimeMethodStackOffset,
-            sharedGenericReturnStackOffset);
+            sharedGenericReturnStackOffset,
+            metadata.IsFullySharedGeneric || IsFullySharedRecord(record[0]));
     }
+
+    internal static TypeConstraint PreferredEntry(TypeConstraint abi, TypeConstraint? declaration) =>
+        declaration is not null && SharedStorageFacts.BindsEnumDeclaration(abi, declaration)
+            ? declaration : Preferred(abi, declaration);
 
     /// <summary>
     /// script 的 C++ 签名把枚举、结构体一律写成 <c>Il2CppObject*</c>，形参就都成了
@@ -197,6 +404,13 @@ public sealed partial class ScriptSignatureTypeModel(
             || (metadata is TypeConstraint.NativePointer && script is not TypeConstraint.NativePointer { Pointee: not null }))
         {
             return metadata;
+        }
+
+        if (script is TypeConstraint.ManagedReference { Type: { } array }
+            && metadata is TypeConstraint.ManagedReference { Type: { } declaration }
+            && SharedStorageFacts.TryBindArrayDeclaration(array, declaration, out var compatible))
+        {
+            return compatible ? metadata : script;
         }
 
         // 完全共享实例的 C++ 签名把开放的 T 写成占位（Il2CppFullySharedGenericAny），分不出是第几个类型形参；metadata 的形参类型
@@ -295,7 +509,7 @@ public sealed partial class ScriptSignatureTypeModel(
         out EvidenceSet evidence)
     {
         if (TryMetadataProof(record, out evidence)
-            && TryParse(record, evidence, out signature))
+            && TryParse(record, evidence, out signature, _coreLibAssembly, _abiSpec.PointerSize, _abiSpec.LongSizeBytes))
         {
             signature = RefineManagedTypes(signature, evidence, record);
             return true;
@@ -331,7 +545,7 @@ public sealed partial class ScriptSignatureTypeModel(
                 AddressStart: record.Address,
                 AddressEnd: record.Address)
         ]);
-        if (!TryParse(record, evidence, out signature))
+        if (!TryParse(record, evidence, out signature, _coreLibAssembly, _abiSpec.PointerSize, _abiSpec.LongSizeBytes))
         {
             return string.IsNullOrWhiteSpace(record.Signature)
                 && TryMetadataSignature(record, out signature, out evidence);
@@ -609,7 +823,16 @@ public sealed partial class ScriptSignatureTypeModel(
     internal static bool TryParse(
         ScriptMethodRecord record,
         EvidenceSet evidence,
-        out ScriptParsedSignature result)
+        out ScriptParsedSignature result) =>
+        TryParse(record, evidence, out result, "System.Private.CoreLib", 8, 8);
+
+    internal static bool TryParse(
+        ScriptMethodRecord record,
+        EvidenceSet evidence,
+        out ScriptParsedSignature result,
+        string coreLibAssembly,
+        int pointerSize = 8,
+        int longSize = 8)
     {
         result = default!;
         var open = record.Signature.IndexOf('(');
@@ -626,7 +849,7 @@ public sealed partial class ScriptSignatureTypeModel(
             return false;
         }
 
-        var returnType = ParseType(prefix[..separator], evidence);
+        var returnType = ParseType(prefix[..separator], evidence, coreLibAssembly, pointerSize, longSize);
         var rawParameters = SplitParameters(
                 record.Signature[(open + 1)..close])
             .Where(parameter =>
@@ -637,7 +860,7 @@ public sealed partial class ScriptSignatureTypeModel(
                     StringComparison.Ordinal))
             .ToArray();
         var parsedValues = rawParameters
-            .Select(parameter => ParseParameter(parameter, evidence))
+            .Select(parameter => ParseParameter(parameter, evidence, coreLibAssembly, pointerSize, longSize))
             .ToArray();
         if (parsedValues.Any(parameter => parameter is null))
         {
@@ -692,7 +915,7 @@ public sealed partial class ScriptSignatureTypeModel(
             // 形参位置同样用带外层链的嵌套键：光杆键（"Entry"）会撞上别处同名的嵌套结构体，字段按错的布局解
             // （game_2 StaticShadowMapCache::Store 曾写出 `entry.key`），帧槽的类型也和调用侧对不上
             // （TerrainGLBExporter.CollectMeshEntries 的 List.Add 因此折不回去）。量出真实布局之后，按值拷贝的
-            // 那几段（`ldp q0, q1` 每路 16 字节）由推类型、StackByRefFolding、PiecewiseCopyFolding、UnknownStoreFolding
+            // 那几段（`ldp q0, q1` 每路 16 字节）由推类型与统一内存布局事实
             // 按访存宽度处理，不会再被拆成单字段。
             Parameters = signature.Parameters
                 .Select(parameter => parameter with
@@ -833,52 +1056,17 @@ public sealed partial class ScriptSignatureTypeModel(
             evidence.Union(matches[0].Evidence));
     }
 
-    private sealed record CppTypeNameSnapshot(int Version, Dictionary<string, ProvenFact<TypeDefinition>[]> Index);
-
-    private CppTypeNameSnapshot? _cppTypeNameSnapshot;
+    internal sealed record CppTypeNameSnapshot(
+        int Version,
+        Dictionary<string, ProvenFact<TypeDefinition>[]> Index,
+        Dictionary<string, TypeDefinition?> UniqueSuffix);
 
     /// <summary>
-    /// C++ 签名里的类型名（<c>Namespace_Type_o</c>）→ metadata 类型。每次调用都扫一遍全部类型、
-    /// 逐个拼名字是 O(类型数)，一个方法里几百个调用点、每个几个形参就是几分钟；按规范化全名建
-    /// 一次索引，类型表条数变了再重建。采用不可变快照原子发布，消除 ARM64 弱内存序可见性竞态。
+    /// C++ 签名里的类型名（<c>Namespace_Type_o</c>）→ metadata 类型。按规范化全名在共享索引中建一次快照，
+    /// 并行工作线程直接复用同一份不可变字典。
     /// </summary>
-    private ProvenFact<TypeDefinition>[] MatchCppTypeName(string normalized)
-    {
-        var count = _facts.Types.Count;
-        var snapshot = Volatile.Read(ref _cppTypeNameSnapshot);
-        if (snapshot is null || snapshot.Version != count)
-        {
-            var index = new Dictionary<string, List<ProvenFact<TypeDefinition>>>(StringComparer.Ordinal);
-            foreach (var candidate in _facts.Types.Values)
-            {
-                if (!candidate.CanRewrite)
-                {
-                    continue;
-                }
-
-                var fullName = string.IsNullOrWhiteSpace(candidate.Value.Namespace)
-                    ? candidate.Value.Name
-                    : $"{candidate.Value.Namespace}.{candidate.Value.Name}";
-                var key = fullName
-                    .Replace('.', '_')
-                    .Replace('/', '_')
-                    .Replace('+', '_');
-                AddCppName(index, key, candidate);
-                var nested = CppIdentifier(candidate.Value);
-                if (!string.Equals(nested, key, StringComparison.Ordinal))
-                {
-                    AddCppName(index, nested, candidate);
-                }
-            }
-
-            snapshot = new CppTypeNameSnapshot(
-                count,
-                index.ToDictionary(entry => entry.Key, entry => entry.Value.ToArray(), StringComparer.Ordinal));
-            Volatile.Write(ref _cppTypeNameSnapshot, snapshot);
-        }
-
-        return snapshot.Index.TryGetValue(normalized, out var matches) ? matches : [];
-    }
+    private ProvenFact<TypeDefinition>[] MatchCppTypeName(string normalized) =>
+        _shared.GetCppTypeNameSnapshot().Index.TryGetValue(normalized, out var matches) ? matches : [];
 
     private static void AddCppName(
         Dictionary<string, List<ProvenFact<TypeDefinition>>> index,
@@ -903,7 +1091,7 @@ public sealed partial class ScriptSignatureTypeModel(
     /// 嵌套类型的 metadata 命名空间是空的，C++ 名却把外层拼在前面：
     /// <c>GameSerializationData_Data`2</c>。最外层的命名空间仍用下划线展开。
     /// </summary>
-    private string CppIdentifier(TypeDefinition definition)
+    private static string CppIdentifier(FactDb facts, TypeDefinition definition)
     {
         var names = new List<string>();
         var current = definition;
@@ -912,7 +1100,7 @@ public sealed partial class ScriptSignatureTypeModel(
             names.Add(current.Name);
             if (current.DeclaringTypeIndex is not { } outer
                 || outer == current.Index
-                || !_facts.Types.TryGetValue(outer, out var parent)
+                || !facts.Types.TryGetValue(outer, out var parent)
                 || !parent.CanRewrite)
             {
                 break;
@@ -1079,7 +1267,7 @@ public sealed partial class ScriptSignatureTypeModel(
         };
         if (keyword is not null)
         {
-            key = new TypeKey("System.Private.CoreLib", "System", keyword);
+            key = new TypeKey(_coreLibAssembly, "System", keyword);
             return true;
         }
 
@@ -1090,42 +1278,37 @@ public sealed partial class ScriptSignatureTypeModel(
             return true;
         }
 
-        TypeDefinition? found = null;
-        var suffix = "_" + token;
-        foreach (var candidate in _facts.Types.Values)
+        if (_shared.GetCppTypeNameSnapshot().UniqueSuffix.TryGetValue(token, out var found) && found is not null)
         {
-            if (!candidate.CanRewrite)
-            {
-                continue;
-            }
-
-            var identifier = CppIdentifier(candidate.Value);
-            if (!string.Equals(identifier, token, StringComparison.Ordinal)
-                && !identifier.EndsWith(suffix, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (found is not null)
-            {
-                return false;
-            }
-
-            found = candidate.Value;
+            key = DeclaringKey(found);
+            return true;
         }
 
-        if (found is null)
+        return false;
+    }
+
+    private static string ResolveCoreLibAssembly(FactDb? facts)
+    {
+        if (facts is not null)
         {
-            return false;
+            foreach (var fact in facts.Types.Values)
+            {
+                if (fact.CanRewrite && TypeKey.IsCoreLibAssembly(fact.Value.AssemblyName))
+                {
+                    return fact.Value.AssemblyName;
+                }
+            }
         }
 
-        key = DeclaringKey(found);
-        return true;
+        return "mscorlib.dll";
     }
 
     private static ParsedRawParameter? ParseParameter(
         string parameter,
-        EvidenceSet evidence)
+        EvidenceSet evidence,
+        string coreLibAssembly = "System.Private.CoreLib",
+        int pointerSize = 8,
+        int longSize = 8)
     {
         var value = parameter.Trim();
         if (value.Length == 0 || value == "void")
@@ -1141,10 +1324,15 @@ public sealed partial class ScriptSignatureTypeModel(
 
         var name = match.Groups["name"].Value;
         var type = value[..match.Index].Trim();
-        return new ParsedRawParameter(name, type, ParseType(type, evidence));
+        return new ParsedRawParameter(name, type, ParseType(type, evidence, coreLibAssembly, pointerSize, longSize));
     }
 
-    private static TypeConstraint ParseType(string type, EvidenceSet evidence)
+    private static TypeConstraint ParseType(
+        string type,
+        EvidenceSet evidence,
+        string coreLibAssembly = "System.Private.CoreLib",
+        int pointerSize = 8,
+        int longSize = 8)
     {
         var normalized = type
             .Replace("const", string.Empty, StringComparison.Ordinal)
@@ -1152,7 +1340,7 @@ public sealed partial class ScriptSignatureTypeModel(
         if (normalized == "void")
         {
             return new TypeConstraint.ManagedValue(
-                new TypeKey("System.Private.CoreLib", "System", "Void"),
+                new TypeKey(coreLibAssembly, "System", "Void"),
                 evidence);
         }
 
@@ -1168,7 +1356,7 @@ public sealed partial class ScriptSignatureTypeModel(
         // `Il2CppObject` 只说明「某个引用类型」（共享实参擦成的那一份），不是 object：元素留空，由隐藏 MethodInfo* 的实例或用法定。
         var compact = normalized.Replace(" ", string.Empty, StringComparison.Ordinal);
         if (compact.EndsWith("**", StringComparison.Ordinal)
-            && ParseType(compact[..^1], evidence) is TypeConstraint.ManagedReference referent)
+            && ParseType(compact[..^1], evidence, coreLibAssembly, pointerSize, longSize) is TypeConstraint.ManagedReference referent)
         {
             return new TypeConstraint.ManagedByRef(referent.Type, evidence, ByRefDirection.Ref) { ErasedReference = referent.Type is null };
         }
@@ -1181,7 +1369,7 @@ public sealed partial class ScriptSignatureTypeModel(
         if (normalized.Contains("Il2CppString", StringComparison.Ordinal))
         {
             return new TypeConstraint.ManagedReference(
-                new TypeKey("System.Private.CoreLib", "System", "String"),
+                new TypeKey(coreLibAssembly, "System", "String"),
                 evidence);
         }
 
@@ -1208,7 +1396,7 @@ public sealed partial class ScriptSignatureTypeModel(
             return new TypeConstraint.Integer(1, Signedness.Unsigned, evidence);
         }
 
-        if (TryInteger(normalized, evidence, out var integer))
+        if (TryInteger(normalized, evidence, pointerSize, longSize, out var integer))
         {
             return integer;
         }
@@ -1216,16 +1404,20 @@ public sealed partial class ScriptSignatureTypeModel(
         return new TypeConstraint.Unknown(evidence);
     }
 
-    /// <summary>il2cpp 生成的 C++ 签名里的整数基元（stdint 的那几个，外加 int / char）。</summary>
+    /// <summary>il2cpp 生成的 C++ 签名里的整数基元（stdint、指针宽度别名、Il2CppChar 与 C 整型）。</summary>
     private static readonly HashSet<string> IntegerSpellings =
     [
         "int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t",
-        "int", "char", "unsigned char"
+        "int", "unsigned int", "char", "unsigned char",
+        "Il2CppChar", "size_t", "intptr_t", "uintptr_t", "ptrdiff_t",
+        "long", "long int", "unsigned long", "unsigned long int"
     ];
 
     private static bool TryInteger(
         string type,
         EvidenceSet evidence,
+        int pointerSize,
+        int longSize,
         out TypeConstraint.Integer result)
     {
         result = default!;
@@ -1234,12 +1426,42 @@ public sealed partial class ScriptSignatureTypeModel(
             return false;
         }
 
+        if (type == "Il2CppChar")
+        {
+            result = new TypeConstraint.Integer(16, Signedness.Unsigned, evidence, IsCharacter: true);
+            return true;
+        }
+
+        if (type is "size_t" or "uintptr_t")
+        {
+            result = new TypeConstraint.Integer(pointerSize * 8, Signedness.Unsigned, evidence);
+            return true;
+        }
+
+        if (type is "intptr_t" or "ptrdiff_t")
+        {
+            result = new TypeConstraint.Integer(pointerSize * 8, Signedness.Signed, evidence);
+            return true;
+        }
+
+        if (type is "long" or "long int")
+        {
+            result = new TypeConstraint.Integer(longSize * 8, Signedness.Signed, evidence);
+            return true;
+        }
+
+        if (type is "unsigned long" or "unsigned long int")
+        {
+            result = new TypeConstraint.Integer(longSize * 8, Signedness.Unsigned, evidence);
+            return true;
+        }
+
         var signedness = type.Contains("uint", StringComparison.OrdinalIgnoreCase)
             || type.Contains("unsigned", StringComparison.OrdinalIgnoreCase)
                 ? Signedness.Unsigned
                 : Signedness.Signed;
         var width = type.Contains("64", StringComparison.Ordinal) ? 64
-            : type.Contains("32", StringComparison.Ordinal) || type == "int" ? 32
+            : type.Contains("32", StringComparison.Ordinal) || type is "int" or "unsigned int" ? 32
             : type.Contains("16", StringComparison.Ordinal) ? 16
             : type.Contains("8", StringComparison.Ordinal)
                 || type is "char" or "unsigned char" ? 8

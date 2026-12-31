@@ -32,6 +32,59 @@ public enum MachineValueKind
     Undef
 }
 
+public enum MachineValueDomain
+{
+    Unknown = 0,
+    Integer,
+    Float,
+    SimdVector,
+    Flags,
+    Address
+}
+
+public readonly record struct MachineValueShape(
+    MachineValueDomain Domain = MachineValueDomain.Unknown,
+    int ArchitecturalWidth = 0,
+    int ViewWidth = 0,
+    int ElementWidth = 0,
+    int ElementCount = 0,
+    int? LaneIndex = null)
+{
+    public static MachineValueShape Unknown => default;
+
+    public static MachineValueShape Integer(int viewWidth, int architecturalWidth = 64) =>
+        new(MachineValueDomain.Integer, architecturalWidth, viewWidth);
+
+    public static MachineValueShape Float(int scalarWidth, int architecturalWidth = 128) =>
+        new(MachineValueDomain.Float, architecturalWidth, scalarWidth);
+
+    public static MachineValueShape SimdVector(
+        int elementWidth,
+        int elementCount,
+        int architecturalWidth = 128,
+        int? laneIndex = null) =>
+        new(
+            MachineValueDomain.SimdVector,
+            architecturalWidth,
+            elementIndexWidth(elementWidth, elementCount, architecturalWidth, laneIndex),
+            elementWidth,
+            elementCount,
+            laneIndex);
+
+    private static int elementIndexWidth(int elementWidth, int elementCount, int architecturalWidth, int? laneIndex) =>
+        laneIndex is not null && elementWidth > 0
+            ? elementWidth
+            : elementCount > 0 && elementWidth > 0
+                ? elementWidth * elementCount
+                : architecturalWidth;
+
+    public static MachineValueShape Flags(int width = 4) =>
+        new(MachineValueDomain.Flags, width, width);
+
+    public static MachineValueShape Address(int pointerWidth = 64, int? viewWidth = null) =>
+        new(MachineValueDomain.Address, pointerWidth, viewWidth ?? pointerWidth);
+}
+
 public sealed record MachineValue(
     ValueId Id,
     int Width,
@@ -40,7 +93,14 @@ public sealed record MachineValue(
     string? Register = null,
     OperationId? Definition = null,
     string? Reason = null,
-    EvidenceSet? Evidence = null);
+    EvidenceSet? Evidence = null)
+{
+    public MachineValueShape Shape { get; init; }
+
+    public int ViewWidth => Shape.ViewWidth > 0 ? Shape.ViewWidth : Width;
+
+    public int ArchitecturalWidth => Shape.ArchitecturalWidth > 0 ? Shape.ArchitecturalWidth : Width;
+}
 
 public enum MachineOpcode
 {
@@ -49,6 +109,7 @@ public enum MachineOpcode
     Add,
     Subtract,
     Multiply,
+    MultiplySubtract,
     SignedDivide,
     UnsignedDivide,
     And,
@@ -57,6 +118,7 @@ public enum MachineOpcode
     ShiftLeft,
     LogicalShiftRight,
     ArithmeticShiftRight,
+    RotateRight,
     SignExtend,
     ZeroExtend,
     Truncate,
@@ -99,7 +161,8 @@ public enum OperandShiftKind
     Uxtb,
     Uxth,
     Uxtw,
-    Uxtx
+    Uxtx,
+    Msl
 }
 
 /// <summary>
@@ -112,6 +175,51 @@ public readonly record struct OperandModifier(OperandShiftKind Kind, int Amount 
     public static OperandModifier None => default;
 
     public bool IsNone => Kind == OperandShiftKind.None || (Kind == OperandShiftKind.Lsl && Amount == 0);
+
+    internal bool TryEvaluate(ulong bits, int width, out ulong result, out int resultWidth)
+    {
+        result = 0;
+        resultWidth = width;
+        if (width is < 1 or > 64 || Amount is < 0 or >= 64)
+        {
+            return false;
+        }
+        var mask = ulong.MaxValue >> (64 - width);
+        bits &= mask;
+        var signed = unchecked((long)(bits << (64 - width))) >> (64 - width);
+        var extensionWidth = Kind switch
+        {
+            OperandShiftKind.Sxtb or OperandShiftKind.Uxtb => 8,
+            OperandShiftKind.Sxth or OperandShiftKind.Uxth => 16,
+            OperandShiftKind.Sxtw or OperandShiftKind.Uxtw => 32,
+            OperandShiftKind.Sxtx or OperandShiftKind.Uxtx => 64,
+            _ => 0
+        };
+        if (extensionWidth != 0)
+        {
+            var shift = 64 - extensionWidth;
+            var value = Kind is OperandShiftKind.Sxtb or OperandShiftKind.Sxth or OperandShiftKind.Sxtw or OperandShiftKind.Sxtx
+                ? unchecked((ulong)((long)(bits << shift) >> shift))
+                : bits & (ulong.MaxValue >> shift);
+            result = value << Amount;
+            resultWidth = 64;
+            return true;
+        }
+        switch (Kind)
+        {
+            case OperandShiftKind.None: result = bits; break;
+            case OperandShiftKind.Lsl: result = bits << Amount; break;
+            case OperandShiftKind.Lsr: result = bits >> Amount; break;
+            case OperandShiftKind.Asr: result = unchecked((ulong)(signed >> Amount)); break;
+            case OperandShiftKind.Ror:
+                var rotation = Amount % width;
+                result = rotation == 0 ? bits : (bits >> rotation) | (bits << (width - rotation));
+                break;
+            default: return false;
+        }
+        result &= mask;
+        return true;
+    }
 }
 
 public enum MemoryRegion
@@ -140,6 +248,9 @@ public sealed record MachineOperation(
     /// <summary>第二源寄存器上的结构化移位/扩展修饰（无修饰时为 <see cref="OperandModifier.None"/>）。</summary>
     public OperandModifier InputModifier { get; init; }
 
+    /// <summary>按位标记的推测性 ABI 输入槽位掩码（第 i 位为 1 表示 Inputs[i] 为推测性读取）。</summary>
+    public uint SpeculativeInputMask { get; init; }
+
     public static MachineOperation Create(
         OperationId id,
         ulong address,
@@ -153,7 +264,8 @@ public sealed record MachineOperation(
         MemoryRegion? memoryRegion = null,
         IEnumerable<KeyValuePair<string, string>>? attributes = null,
         EvidenceSet? evidence = null,
-        OperandModifier inputModifier = default) =>
+        OperandModifier inputModifier = default,
+        uint speculativeInputMask = 0) =>
         new(
             id,
             address,
@@ -169,7 +281,8 @@ public sealed record MachineOperation(
                 ?? ImmutableDictionary<string, string>.Empty,
             evidence ?? EvidenceSet.Empty)
         {
-            InputModifier = inputModifier
+            InputModifier = inputModifier,
+            SpeculativeInputMask = speculativeInputMask
         };
 }
 
@@ -248,7 +361,7 @@ public sealed class MachineMethod(
     public IReadOnlyList<ulong> UnappliedPromotionSites { get; set; } = [];
 
     public int AccountedInstructionCount =>
-        _blocks.Values.Sum(block => block.Operations.Count);
+        _blocks.Values.Sum(block => block.Operations.Count(op => op.InstructionSize > 0));
 
     public bool HasSilentInstructionLoss =>
         DecodedInstructionCount != AccountedInstructionCount;
@@ -262,13 +375,47 @@ public sealed class MachineMethod(
     /// 读取同一个 live-in 寄存器时，将 <see cref="MachineValueKind.RegisterInput"/> 的位宽提升至块内最大读取宽度，
     /// 避免首读窄宽度污染后续宽读。
     /// </summary>
-    public void WidenRegisterInput(ValueId id, int width)
+    public void WidenRegisterInput(ValueId id, int width, MachineValueShape? shape = null)
     {
-        if (_values.TryGetValue(id, out var existing)
-            && existing.Kind == MachineValueKind.RegisterInput
-            && width > existing.Width)
+        if (!_values.TryGetValue(id, out var existing)
+            || existing.Kind != MachineValueKind.RegisterInput)
         {
-            _values[id] = existing with { Width = width };
+            return;
+        }
+
+        var nextWidth = Math.Max(existing.Width, width);
+        var nextShape = existing.Shape;
+        if (shape is { } incoming && incoming.Domain != MachineValueDomain.Unknown)
+        {
+            if (nextShape.Domain == MachineValueDomain.Unknown)
+            {
+                nextShape = incoming with
+                {
+                    ViewWidth = Math.Max(incoming.ViewWidth, nextWidth),
+                    ArchitecturalWidth = Math.Max(incoming.ArchitecturalWidth, nextWidth)
+                };
+            }
+            else
+            {
+                nextShape = nextShape with
+                {
+                    ViewWidth = Math.Max(nextShape.ViewWidth, Math.Max(incoming.ViewWidth, nextWidth)),
+                    ArchitecturalWidth = Math.Max(nextShape.ArchitecturalWidth, incoming.ArchitecturalWidth)
+                };
+            }
+        }
+        else if (nextShape.Domain != MachineValueDomain.Unknown)
+        {
+            nextShape = nextShape with
+            {
+                ViewWidth = Math.Max(nextShape.ViewWidth, nextWidth),
+                ArchitecturalWidth = Math.Max(nextShape.ArchitecturalWidth, nextWidth)
+            };
+        }
+
+        if (nextWidth != existing.Width || nextShape != existing.Shape)
+        {
+            _values[id] = existing with { Width = nextWidth, Shape = nextShape };
         }
     }
 }

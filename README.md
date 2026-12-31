@@ -14,8 +14,8 @@
 
 End users can download ready-to-run installers directly from [Releases](https://github.com/ryanda2011-png/Khymics/releases) (runtime bundled, no SDK setup required):
 
-- **macOS (Apple Silicon / arm64)**: `Khymics-1.0.0-mac-arm64.dmg`
-- **Windows (x64)**: `Khymics-1.0.0-win-x64-Setup.exe`
+- **macOS (Apple Silicon / arm64)**: `Khymics-1.1.0-mac-arm64.dmg`
+- **Windows (x64)**: `Khymics-1.1.0-win-x64-Setup.exe`
 
 ### Developer Build & Usage Guide
 
@@ -137,10 +137,10 @@ This software is licensed under the **[GNU General Public License v3.0 (GPL-3.0)
 
 ### 预编译版本
 
-普通用户可直接前往 [Releases](https://github.com/ryanda2011-png/Khymics/releases) 下载 v1.0 预编译安装包（已内置运行环境，开箱即用）：
+普通用户可直接前往 [Releases](https://github.com/ryanda2011-png/Khymics/releases) 下载最新预编译安装包（已内置运行环境，开箱即用）：
 
-- **macOS (Apple Silicon / arm64)**：`Khymics-1.0.0-mac-arm64.dmg`
-- **Windows (x64)**：`Khymics-1.0.0-win-x64-Setup.exe`
+- **macOS (Apple Silicon / arm64)**：`Khymics-1.1.0-mac-arm64.dmg`
+- **Windows (x64)**：`Khymics-1.1.0-win-x64-Setup.exe`
 
 ### 开发者编译与使用说明
 

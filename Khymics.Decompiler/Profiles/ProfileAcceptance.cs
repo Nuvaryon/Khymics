@@ -58,8 +58,16 @@ public static class ProfileAcceptance
             true,
             "已知类型、名称和方法表指针链");
 
-        ValidateObjectLayout(profile, input.Abi, Add);
-        ValidateObservedOffsets(profile, input.ObservedOffsets, Add);
+        var effectiveProfile = profile;
+        var targetSpec = input.Abi.ToSpec();
+        if (!PortableRegistrationLayout.MatchesAbi(profile, targetSpec)
+            && ((profile.Layout?.Structs.Count ?? 0) > 0 || (profile.Registration?.Structs.Count ?? 0) > 0))
+        {
+            effectiveProfile = PortableRegistrationLayout.Attach(profile, targetSpec);
+        }
+
+        ValidateObjectLayout(effectiveProfile, input.Abi, Add);
+        ValidateObservedOffsets(effectiveProfile, input.ObservedOffsets, Add);
 
         var requiredFailed = checks.Any(check => check.RequiredForFact && !check.Passed);
         var confidence = requiredFailed

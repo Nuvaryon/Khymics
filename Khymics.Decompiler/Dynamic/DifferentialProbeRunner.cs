@@ -96,25 +96,45 @@ public sealed class DifferentialProbeRunner(
         RawTrace native,
         RawTrace interpreted)
     {
-        var returnExpression = native.ReturnValue == interpreted.ReturnValue
-            && !string.IsNullOrWhiteSpace(interpreted.ReturnExpression)
-            ? interpreted.ReturnExpression
-            : native.ReturnExpression;
+        var returnExpression =
+            (native.ReturnValue == interpreted.ReturnValue
+                && !string.IsNullOrWhiteSpace(interpreted.ReturnExpression))
+            || (native.ReturnValue is null
+                && string.Equals(interpreted.ReturnExpression, "void", StringComparison.Ordinal))
+                ? interpreted.ReturnExpression
+                : native.ReturnExpression;
+
         var accesses = native.MemoryAccesses;
-        if (native.MemoryAccesses.Length == interpreted.MemoryAccesses.Length
-            && native.MemoryAccesses.Zip(interpreted.MemoryAccesses).All(pair =>
-                pair.First.Address == pair.Second.Address
-                && pair.First.Size == pair.Second.Size
-                && pair.First.Kind == pair.Second.Kind
-                && pair.First.Value == pair.Second.Value))
+        if (!native.MemoryAccesses.IsDefaultOrEmpty && !interpreted.MemoryAccesses.IsDefaultOrEmpty)
         {
-            accesses = native.MemoryAccesses.Zip(
-                    interpreted.MemoryAccesses,
-                    (observed, expected) => observed with
+            var builder = native.MemoryAccesses.ToBuilder();
+            var interpCursor = 0;
+            for (var i = 0; i < builder.Count && interpCursor < interpreted.MemoryAccesses.Length; i++)
+            {
+                var observed = builder[i];
+                for (var j = interpCursor; j < interpreted.MemoryAccesses.Length; j++)
+                {
+                    var expected = interpreted.MemoryAccesses[j];
+                    if (observed.Address == expected.Address
+                        && observed.Size == expected.Size
+                        && observed.Kind == expected.Kind
+                        && observed.Value == expected.Value)
                     {
-                        ValueExpression = expected.ValueExpression
-                    })
-                .ToImmutableArray();
+                        if (!string.IsNullOrWhiteSpace(expected.ValueExpression))
+                        {
+                            builder[i] = observed with
+                            {
+                                ValueExpression = expected.ValueExpression
+                            };
+                        }
+
+                        interpCursor = j + 1;
+                        break;
+                    }
+                }
+            }
+
+            accesses = builder.ToImmutable();
         }
 
         return native with

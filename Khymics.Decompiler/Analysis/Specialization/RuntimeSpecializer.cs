@@ -42,8 +42,6 @@ public sealed record ReturnBufferPlan(ulong Entry, int Register, ImmutableArray<
 /// </summary>
 public static class RuntimeSpecializer
 {
-    private const int MaximumPasses = 16;
-
     /// <param name="specialized">这份 SSA 已经是带着替换重新提升过的（前几轮有方案）。没有任何运行时类的读、也没特化过的方法不动。</param>
     private static readonly bool s_promoteEverywhere = Environment.GetEnvironmentVariable("IL2CPP_PROMOTE_ALL") == "1";
 
@@ -66,6 +64,8 @@ public static class RuntimeSpecializer
         ArgumentNullException.ThrowIfNull(types);
         ArgumentNullException.ThrowIfNull(image);
         var method = facts.Method;
+        var abi = facts.Abi;
+        var abiSpec = facts.AbiSpec;
         var empty = ImmutableDictionary<ulong, InstructionSubstitution>.Empty;
 
         // ① 读运行时类成员的访存点：每颗读出来的值的已知位。
@@ -86,6 +86,11 @@ public static class RuntimeSpecializer
             var owner = types.TypeOf(address.Base);
             if (owner is { Runtime: RuntimeKind.FieldTable, Subject: { } declaring })
             {
+                if (IsOpenSharedPlaceholder(declaring))
+                {
+                    continue;
+                }
+
                 // FieldInfo.offset：第 i 个字段在这次实例化里的位移。
                 if (site.Values.Length == 1
                     && image.FieldInfo is { } field
@@ -97,7 +102,8 @@ public static class RuntimeSpecializer
                 {
                     var bits = site.Size * 8;
                     var raw = new KnownBits(unchecked((ulong)fieldAt) & WidthMask(bits), WidthMask(bits));
-                    var extends = Attribute(site.Operation, "mnemonic") is { } load && load.Contains("rs", StringComparison.Ordinal);
+                    var extends = string.Equals(Attribute(site.Operation, "signedness"), "signed", StringComparison.OrdinalIgnoreCase)
+                        || (Attribute(site.Operation, "mnemonic") is { } load && load.Contains("rs", StringComparison.Ordinal));
                     seeds[site.Values[0]] = Extended(raw, bits, extends, WidthMask(offsetValue.Width));
                     loads[site.Operation] = new InstructionSubstitution.LoadedConstant([new LoadedValue(0, raw.Value)]);
                     trace?.Invoke($"读 {declaring.Name} 第 {address.Offset / field.Size} 个字段的 FieldInfo.offset = {fieldAt}");
@@ -106,7 +112,8 @@ public static class RuntimeSpecializer
                 continue;
             }
 
-            if (owner is not { Runtime: RuntimeKind.Klass or RuntimeKind.ObjectKlass, Subject: { } subject })
+            if (owner is not { Runtime: RuntimeKind.Klass or RuntimeKind.ObjectKlass, Subject: { } subject }
+                || IsOpenSharedPlaceholder(subject))
             {
                 continue;
             }
@@ -119,8 +126,9 @@ public static class RuntimeSpecializer
             }
 
             var element = site.Size / site.Values.Length;
-            var signed = Attribute(site.Operation, "mnemonic") is { } mnemonic
-                && (mnemonic == "ldpsw" || mnemonic.Contains("rs", StringComparison.Ordinal));
+            var signed = string.Equals(Attribute(site.Operation, "signedness"), "signed", StringComparison.OrdinalIgnoreCase)
+                || (Attribute(site.Operation, "mnemonic") is { } mnemonic
+                    && (mnemonic == "ldpsw" || mnemonic.Contains("rs", StringComparison.Ordinal)));
             var constants = ImmutableArray.CreateBuilder<LoadedValue>();
             for (var index = 0; index < site.Values.Length; index++)
             {
@@ -154,7 +162,7 @@ public static class RuntimeSpecializer
             if (!site.IsStore
                 && !site.Values.IsDefaultOrEmpty
                 && site.Values.Length == 1
-                && site.Size == 8
+                && site.Size == abi.PointerSize
                 && !seeds.ContainsKey(site.Values[0])
                 && types.IsEstablishedPointer(site.Values[0]))
             {
@@ -162,7 +170,7 @@ public static class RuntimeSpecializer
             }
         }
 
-        if (established.Count > 0 && (seeds.Count > 0 || specialized || interesting || Decides(method, established)))
+        if (established.Count > 0 && (seeds.Count > 0 || specialized || interesting || Decides(method, abi, established)))
         {
             foreach (var (value, bits) in established)
             {
@@ -187,7 +195,7 @@ public static class RuntimeSpecializer
         {
             foreach (var call in method.Blocks.Values.SelectMany(block => block.Operations))
             {
-                if (call.Opcode != MachineOpcode.Call || Attribute(call, "mnemonic") != "blr" || Attribute(call, "managed-call") is not null)
+                if (call.Opcode != MachineOpcode.Call || !IsIndirectCall(call) || Attribute(call, "managed-call") is not null)
                 {
                     continue;
                 }
@@ -248,13 +256,34 @@ public static class RuntimeSpecializer
 
             var mnemonic = Attribute(site.Operation, "mnemonic");
             var canSubstitute = !loads.ContainsKey(site.Operation)
-                && mnemonic is "ldr" or "ldur" or "ldp" or "ldrb" or "ldurb" or "ldrh" or "ldurh" or "ldrsb" or "ldursb" or "ldrsh" or "ldursh" or "ldrsw" or "ldursw"
-                && site.Values.Length == (mnemonic == "ldp" ? 2 : 1)
-                && site.Values.All(v => method.Values.TryGetValue(v, out var d)
-                    && d.Width is 32 or 64
-                    && d.Variable.Length >= 2
-                    && d.Variable[0] is 'x' or 'w'
-                    && char.IsAsciiDigit(d.Variable[1]));
+                && abi.Architecture switch
+                {
+                    TargetArchitecture.Arm64 =>
+                        mnemonic is "ldr" or "ldur" or "ldp" or "ldrb" or "ldurb" or "ldrh" or "ldurh" or "ldrsb" or "ldursb" or "ldrsh" or "ldursh" or "ldrsw" or "ldursw"
+                        && site.Values.Length == (mnemonic == "ldp" ? 2 : 1)
+                        && site.Values.All(v => method.Values.TryGetValue(v, out var d)
+                            && d.Width is 32 or 64
+                            && d.Variable.Length >= 2
+                            && d.Variable[0] is 'x' or 'w'
+                            && char.IsAsciiDigit(d.Variable[1])),
+                    TargetArchitecture.X64 =>
+                        mnemonic is "mov" or "movzx" or "movsx" or "movsxd"
+                        && site.Values.Length == 1
+                        && method.Values.TryGetValue(site.Values[0], out var xd)
+                        && xd.Width is 32 or 64
+                        && !xd.Variable.StartsWith("xmm", StringComparison.OrdinalIgnoreCase)
+                        && !xd.Variable.StartsWith("ymm", StringComparison.OrdinalIgnoreCase)
+                        && !xd.Variable.StartsWith("zmm", StringComparison.OrdinalIgnoreCase),
+                    TargetArchitecture.Arm32 =>
+                        mnemonic is "ldr" or "ldrb" or "ldrh" or "ldrsb" or "ldrsh"
+                        && site.Values.Length == 1
+                        && method.Values.TryGetValue(site.Values[0], out var ad)
+                        && ad.Width == 32
+                        && ad.Variable.Length >= 2
+                        && ad.Variable[0] is 'r' or 'R'
+                        && char.IsAsciiDigit(ad.Variable[1]),
+                    _ => false
+                };
             ImmutableArray<LoadedValue>.Builder? constants = null;
             for (var index = 0; index < site.Values.Length; index++)
             {
@@ -278,19 +307,18 @@ public static class RuntimeSpecializer
                         ? element * 8
                         : stored.Width is > 0 and <= 64
                             ? stored.Width
-                            : 64;
+                            : abi.PointerBits;
                     var loadMask = WidthMask(loadBits);
                     var rawBits = unchecked((ulong)stored.Constant) & loadMask;
-                    var signed = mnemonic is not null
-                        && (mnemonic == "ldpsw" || mnemonic.Contains("rs", StringComparison.Ordinal));
-                    var destBits = OperandWidth(site.Operation)
+                    var signed = string.Equals(Attribute(site.Operation, "signedness"), "signed", StringComparison.OrdinalIgnoreCase)
+                        || (mnemonic is not null && (mnemonic == "ldpsw" || mnemonic.Contains("rs", StringComparison.Ordinal)));
+                    var destBits = OperandWidth(site.Operation, abi)
                         ?? (method.Values.TryGetValue(value, out var loadedValue) && loadedValue.Width is > 0 and <= 64
                             ? loadedValue.Width
-                            : 64);
-                    // ARM64: 写 32 位 W 寄存器（`ldr w1`、`ldrb w1`、`ldrsb w1`、`ldrsh w1`）会把对应 X 寄存器的高 32 位清零；
-                    // `stored.Constant` 是按 64 位符号扩展存着的 long，必须按实际读宽与目的寄存器宽重塑，绝不能把高 32 位错置成全 1。
+                            : abi.PointerBits);
+                    // 若目标 ABI 写 32 位寄存器隐式零扩展到 64 位（ARM64/X64），必须把高 32 位已知置 0；否则保持 32 位掩码。
                     var seeded = Extended(new KnownBits(rawBits, loadMask), loadBits, signed, WidthMask(destBits));
-                    if (destBits == 32)
+                    if (destBits == 32 && abi.ImplicitZeroExtend32To64)
                     {
                         seeded = new KnownBits(seeded.Value & 0xFFFF_FFFFUL, seeded.Mask | ~0xFFFF_FFFFUL);
                     }
@@ -325,6 +353,7 @@ public static class RuntimeSpecializer
 
         // ③ 逐条定案；同一个地址上的运算（被复制过的指令）必须得出同一个结论，否则这个地址不动。
         var proposals = new Dictionary<ulong, InstructionSubstitution?>();
+        Dictionary<SsaValueId, List<SsaOperation>>? opUsers = unsettled is not null ? BuildValueUsers(method) : null;
         foreach (var block in known.Order)
         {
             foreach (var operation in method.Blocks[block].Operations)
@@ -338,24 +367,23 @@ public static class RuntimeSpecializer
                 var proposal = operation.Opcode switch
                 {
                     MachineOpcode.Load => loads.GetValueOrDefault(operation),
-                    MachineOpcode.ConditionalBranch => Branch(method, known, operation) ?? routed.GetValueOrDefault(operation),
+                    MachineOpcode.ConditionalBranch => Branch(method, abi, known, operation) ?? routed.GetValueOrDefault(operation),
                     MachineOpcode.Select => Selection(known, operation),
                     MachineOpcode.Return => returns is null ? null : new InstructionSubstitution.ReturnFromBuffer(returns.Pieces),
-                    MachineOpcode.TailCall => MemoryCall(facts, types, known, operation, returns: null),
-                    _ => invoked.GetValueOrDefault(operation) ?? MemoryCall(facts, types, known, operation, returns: null) ?? Inlined(facts, types, image, model, operation) ?? InlinedFlow(facts, types, model, operation, trace)
+                    MachineOpcode.TailCall => MemoryCall(facts, types, abi, abiSpec, known, operation, returns: null),
+                    _ => invoked.GetValueOrDefault(operation) ?? MemoryCall(facts, types, abi, abiSpec, known, operation, returns: null) ?? Inlined(facts, types, abi, image, model, operation) ?? InlinedFlow(facts, types, abi, image, model, operation, trace)
                 };
-                // 并进来的体里（运算带着展开身份）这一轮定不下来的运行时元数据分支、认不出被调方法的间接调用、谁也不认识的直接调用
-                // （不是运行时 helper、不是托管方法、也并不进来的原生函数）：报给管线，方案收敛时还在的，它所在的那次并入要收回——
-                // 并入是为了把一个函数按已知类型形状特化成后面的层看得懂的东西；
-                // 若类型形状分支（如 UnBox_Any 的 valuetype / nullabletype）已定，剩下的只是普通托管值判定（如 obj == null、IsInst != null）
-                // 与已知 helper 调用，则这次部分求值已经成功，不必收回。
+                // 并进来的体里（运算带着展开身份）这一轮定不下来的运行时元数据分支 / Select / 未折开的静态元数据读 / 未解析调用：
+                // 报给管线，方案收敛时还在的，它所在的那次并入要收回。
                 if (proposal is null
                     && unsettled is not null
                     && Attribute(operation, "site") is not null
                     && ((operation.Opcode == MachineOpcode.ConditionalBranch && BranchTestsStaticMetadata(method, facts, types, operation))
+                        || (operation.Opcode == MachineOpcode.Select && operation.Inputs.Length >= 1 && DerivedFromStaticMetadata(method, facts, types, operation.Inputs[0], 0))
+                        || (operation.Opcode == MachineOpcode.Load && IsUnsettledStaticMetadataLoad(facts, types, operation, opUsers!))
                         || (operation.Opcode == MachineOpcode.Call
                             && Attribute(operation, "managed-call") is null
-                            && (Attribute(operation, "mnemonic") == "blr" || !types.IsKnownCallee(operation)))))
+                            && (IsIndirectCall(operation) || !types.IsKnownCallee(operation)))))
                 {
                     unsettled.Add(at);
                     trace?.Invoke($"未定 0x{at:X}（第 {(at >> 40) & 0xFF}/{(at >> 48) & 0xFF}/{(at >> 56) & 0xFF} 条）{Attribute(operation, "mnemonic")} {string.Join(", ", operation.Inputs.Select(input => facts.FormOf(input).ToString()))}");
@@ -372,8 +400,18 @@ public static class RuntimeSpecializer
             }
         }
 
-        // ④ 帧格提升：自成一体的一组帧读写换成伪寄存器（<see cref="FrameCellPromotion"/>）。一组必须一起换：有一条已经另有结论就整轮不提。
-        if (!s_promoteDisabled)
+        // ④ 帧格提升：自成一体的一组帧读写换成伪寄存器（<see cref="FrameCellPromotion"/>）。
+        // 必须等到本轮结构性特化（常数装载、分支/选择定论、memcpy 展开、invoker 展开、体并入）全部收敛、且没有待收回的未定并入体后才执行：
+        // 否则在展开 BlockCopy / InvokedCall / InlinedFlow 的同一轮里，尚未展开的读对帧模型不可见，会把活存储误判为「1 写 0 读」并抹除，
+        // 下一轮展开出来的读就变成读取 Entry 垃圾，直接破坏方法并触发 SpecWithdrawn。
+        var hasStructuralProposal = proposals.Values.Any(proposal => proposal is not null);
+        var hasUnsettled = unsettled is { Count: > 0 };
+        var allowFramePromotion = s_promoteEverywhere
+            || seeds.Count > established.Count
+            || interesting
+            || returns is not null
+            || invoked.Count > 0;
+        if (!s_promoteDisabled && allowFramePromotion && !hasStructuralProposal && !hasUnsettled)
         {
             var cells = FrameCellPromotion.Plan(facts, types.Frame, addressOf, cellRegister, trace, keptInMemory);
             if (cells.Keys.All(at => !proposals.TryGetValue(at, out var other) || other is null))
@@ -444,24 +482,61 @@ public static class RuntimeSpecializer
         static IEnumerable<BlockId> Normal(SsaBlock block) =>
             block.Edges.Where(edge => edge.Kind != ControlFlowEdgeKind.Exception && edge.Target is not null).Select(edge => edge.Target!.Value).Distinct();
 
-        // 段：从入口的后继出发、不过汇合块能到的块。
+        static bool IsNoReturnSink(SsaBlock body)
+        {
+            if (Normal(body).Any()
+                || body.Operations.Any(op => op.Opcode is MachineOpcode.Return or MachineOpcode.IndirectBranch))
+            {
+                return false;
+            }
+
+            var last = body.Operations.LastOrDefault(op => op.Opcode is not (MachineOpcode.Nop or MachineOpcode.Phi));
+            return last is not null
+                && (string.Equals(Attribute(last, "noreturn"), "true", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(Attribute(last, "family"), "trap", StringComparison.OrdinalIgnoreCase));
+        }
+
+        // 段：从入口的后继出发、不过汇合块能到的块；允许慢路径抛异常等 noreturn 终点作为外部 sink。
         var region = new HashSet<BlockId>();
+        var sinks = new HashSet<BlockId>();
         var pending = new Stack<BlockId>(Normal(entryBlock));
         while (pending.TryPop(out var current))
         {
-            if (current == exit || !region.Add(current))
+            if (current == exit || sinks.Contains(current) || !region.Add(current))
             {
                 continue;
             }
 
-            if (current == entry || region.Count > MaximumRegion || !method.Blocks.TryGetValue(current, out var body) || !Normal(body).Any())
+            if (current == entry || region.Count > MaximumRegion || !method.Blocks.TryGetValue(current, out var body))
             {
+                return Refuse("不是单入单出（绕回入口、太大或有别的出口）");
+            }
+
+            if (!Normal(body).Any())
+            {
+                if (IsNoReturnSink(body))
+                {
+                    region.Remove(current);
+                    sinks.Add(current);
+                    continue;
+                }
+
                 return Refuse("不是单入单出（绕回入口、太大或有别的出口）");
             }
 
             foreach (var next in Normal(body))
             {
                 pending.Push(next);
+            }
+        }
+
+        foreach (var sink in sinks)
+        {
+            var sinkBody = method.Blocks[sink];
+            if (!dominance.Dominates(entry, sink)
+                || sinkBody.Predecessors.Any(pred => pred != entry && !region.Contains(pred) && !sinks.Contains(pred)))
+            {
+                return Refuse("慢路径终结块有外部前驱");
             }
         }
 
@@ -481,8 +556,9 @@ public static class RuntimeSpecializer
                 switch (operation.Opcode)
                 {
                     case MachineOpcode.Nop or MachineOpcode.Copy or MachineOpcode.Add or MachineOpcode.Subtract or MachineOpcode.Multiply
+                        or MachineOpcode.MultiplySubtract
                         or MachineOpcode.And or MachineOpcode.Or or MachineOpcode.Xor or MachineOpcode.ShiftLeft or MachineOpcode.LogicalShiftRight
-                        or MachineOpcode.ArithmeticShiftRight or MachineOpcode.SignExtend or MachineOpcode.ZeroExtend or MachineOpcode.Truncate
+                        or MachineOpcode.ArithmeticShiftRight or MachineOpcode.RotateRight or MachineOpcode.SignExtend or MachineOpcode.ZeroExtend or MachineOpcode.Truncate
                         or MachineOpcode.BitCast or MachineOpcode.Piece or MachineOpcode.Subpiece or MachineOpcode.Compare or MachineOpcode.Select
                         or MachineOpcode.Address or MachineOpcode.Branch or MachineOpcode.ConditionalBranch or MachineOpcode.Phi:
                         break;
@@ -508,7 +584,7 @@ public static class RuntimeSpecializer
 
         foreach (var (id, body) in method.Blocks)
         {
-            if (region.Contains(id))
+            if (region.Contains(id) || sinks.Contains(id))
             {
                 continue;
             }
@@ -529,6 +605,49 @@ public static class RuntimeSpecializer
         if (Path(entry, lookupBlock) is not { } inward || Path(lookupBlock, exit) is not { } outward)
         {
             return Refuse("找不到只经过查询 helper 的路");
+        }
+
+        // 检查从 lookup 之后沿 outward 到 exit 的途中：被 lookup 破坏或覆盖的寄存器不得被真实运算读取，仅允许纯 Copy 转手。
+        var clobberedAliases = new HashSet<SsaValueId>(lookup.Kills);
+        foreach (var extraOut in lookup.Outputs.Skip(1))
+        {
+            clobberedAliases.Add(extraOut);
+        }
+
+        for (var pathIdx = 0; pathIdx < outward.Count - 1; pathIdx++)
+        {
+            var body = method.Blocks[outward[pathIdx]];
+            var startOps = pathIdx == 0;
+            var seenLookup = !startOps;
+            foreach (var op in body.Operations)
+            {
+                if (!seenLookup)
+                {
+                    if (ReferenceEquals(op, lookup))
+                    {
+                        seenLookup = true;
+                    }
+
+                    continue;
+                }
+
+                if (op.Opcode == MachineOpcode.Phi)
+                {
+                    continue;
+                }
+
+                if (op.Inputs.Any(clobberedAliases.Contains))
+                {
+                    if (op.Opcode == MachineOpcode.Copy && op.Inputs.Length == 1)
+                    {
+                        clobberedAliases.UnionWith(op.Outputs);
+                    }
+                    else
+                    {
+                        return Refuse("查找返回路线上使用了被调破坏的寄存器");
+                    }
+                }
+            }
         }
 
         foreach (var path in new[] { inward, outward })
@@ -558,6 +677,18 @@ public static class RuntimeSpecializer
             }
         }
 
+        static SsaValueId UnwrapCopies(OriginFacts originFacts, SsaValueId value)
+        {
+            var seenCopies = new HashSet<SsaValueId>();
+            while (seenCopies.Add(value)
+                && originFacts.DefinitionOf(value) is ({ Opcode: MachineOpcode.Copy, Inputs.Length: 1 } copyOp, _))
+            {
+                value = copyOp.Inputs[0];
+            }
+
+            return value;
+        }
+
         // 汇合块的 φ：helper 那一路交进来的值要能代表各路。
         var arriving = outward[^2];
         foreach (var operation in exitBlock.Operations)
@@ -580,10 +711,11 @@ public static class RuntimeSpecializer
             }
 
             var handed = arms.Where(arm => arm.Predecessor == arriving).Select(arm => arm.Value).ToArray();
+            var rootVal = handed.Length == 1 ? UnwrapCopies(facts, handed[0]) : default;
             if (handed.Length != 1
-                || !(lookup.Kills.Contains(handed[0])
-                     || lookup.Outputs.Skip(1).Contains(handed[0])
-                     || (facts.FormOf(handed[0]).TrySingleRoot(out var clobbered, out _) && clobbered.Kind == OriginRootKind.Undefined)))
+                || !(lookup.Kills.Contains(rootVal)
+                     || lookup.Outputs.Skip(1).Contains(rootVal)
+                     || (facts.FormOf(rootVal).TrySingleRoot(out var clobbered, out _) && clobbered.Kind == OriginRootKind.Undefined)))
             {
                 return Refuse("汇合处还有别的值随路而变");
             }
@@ -629,26 +761,116 @@ public static class RuntimeSpecializer
         }
     }
 
+    private static bool IsIndirectCall(SsaOperation call) =>
+        string.Equals(Attribute(call, "indirect"), "true", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(Attribute(call, "mnemonic"), "blr", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsDirectCall(SsaOperation call) =>
+        call.Opcode == MachineOpcode.Call && !IsIndirectCall(call);
+
+    private static bool IsArgumentSlotRegister(TargetAbiDescriptor abi, string register) =>
+        abi.CanonicalArgumentRegister(register) is not null && abi.IsGeneralPurposeRegister(register);
+
+    private static Dictionary<SsaValueId, List<SsaOperation>> BuildValueUsers(SsaMethod method)
+    {
+        var users = new Dictionary<SsaValueId, List<SsaOperation>>();
+        foreach (var block in method.Blocks.Values)
+        {
+            foreach (var operation in block.Operations)
+            {
+                foreach (var input in operation.Inputs)
+                {
+                    if (!users.TryGetValue(input, out var list))
+                    {
+                        users[input] = list = [];
+                    }
+
+                    list.Add(operation);
+                }
+
+                foreach (var phiInput in operation.PhiInputs)
+                {
+                    if (!users.TryGetValue(phiInput.Value, out var list))
+                    {
+                        users[phiInput.Value] = list = [];
+                    }
+
+                    list.Add(operation);
+                }
+            }
+        }
+
+        return users;
+    }
+
+    private static bool IsUnsettledStaticMetadataLoad(
+        OriginFacts facts,
+        OriginTypes types,
+        SsaOperation load,
+        Dictionary<SsaValueId, List<SsaOperation>> users)
+    {
+        if (facts.SiteOfOperation(load) is not { } site
+            || facts.Classify(types.Through(site.Address)) is not { Kind: AddressKind.Rooted } addr
+            || !IsStaticMetadataRuntime(types.TypeOf(addr.Base).Runtime))
+        {
+            return false;
+        }
+
+        foreach (var output in load.Outputs)
+        {
+            if (!users.TryGetValue(output, out var list))
+            {
+                continue;
+            }
+
+            foreach (var user in list)
+            {
+                if (user.Opcode is MachineOpcode.Call or MachineOpcode.TailCall && types.IsKnownCallee(user))
+                {
+                    continue;
+                }
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// 直接调用一个小原生函数，而某个实参是「位移已知的字段」的 <c>FieldInfo*</c>：换成那个函数自己的体。
     /// 已经并进来的体里的调用（运算带着展开身份）接着并：helper 套 helper，直到剩下的都是说不清的函数。
     /// </summary>
+    private static bool IsOpenSharedPlaceholder(TypeKey type) =>
+        Semantics.FullySharedGenericAbi.IsFullySharedGenericType(type)
+        || Semantics.RuntimeStructureQueries.IsUnboundTypeParameter(type);
+
     private static InstructionSubstitution? Inlined(
         OriginFacts facts,
         OriginTypes types,
+        TargetAbiDescriptor abi,
         RuntimeClassImage image,
         SpecializationModel? model,
         SsaOperation call)
     {
         if (model?.NativeBody is not { } bodyOf
-            || Attribute(call, "mnemonic") != "bl"
+            || !IsDirectCall(call)
             || Attribute(call, "managed-call") is not null
             || CallSlots.DirectTarget(call) is not { } target)
         {
             return null;
         }
 
-        if (Attribute(call, "site") is null && !PassesKnownField(facts, types, image, model, call))
+        // 已由 HelperWrapperBinder 证明为非 FieldData 的语义运行时助手（如 Box / Unbox / BoxUnbox / IsInst / ObjectNew / Rgctx / Virtual），
+        // 由语义层直接按一等公民还原，绝不拆成裸机器指令体；仅 FieldData（get_field_data）在字段偏移已知时允许特化为直接偏移寻址。
+        if (Attribute(call, "site") is null
+            && types.IsRuntimeHelper(call)
+            && !PassesKnownField(facts, types, abi, image, model, call))
+        {
+            return null;
+        }
+
+        if (Attribute(call, "site") is null && !PassesKnownField(facts, types, abi, image, model, call))
         {
             return null;
         }
@@ -662,10 +884,17 @@ public static class RuntimeSpecializer
     /// 把它带控制流的体并进来（<see cref="InstructionSubstitution.InlinedFlow"/>），体里读结构的指令、按读到的值分支的指令后几轮照常定。
     /// 这是试着并：收敛之后体里还有定不下来的分支，说明这个函数的行为不只由画像决定，管线会收回。
     /// </summary>
-    private static InstructionSubstitution? InlinedFlow(OriginFacts facts, OriginTypes types, SpecializationModel? model, SsaOperation call, Action<string>? trace)
+    private static InstructionSubstitution? InlinedFlow(
+        OriginFacts facts,
+        OriginTypes types,
+        TargetAbiDescriptor abi,
+        RuntimeClassImage image,
+        SpecializationModel? model,
+        SsaOperation call,
+        Action<string>? trace)
     {
         if (model?.NativeFlow is not { } flowOf
-            || Attribute(call, "mnemonic") != "bl"
+            || !IsDirectCall(call)
             || Attribute(call, "managed-call") is not null
             || CallSlots.DirectTarget(call) is not { } target
             || CallSlots.Registers(call) is not { } registers)
@@ -673,19 +902,29 @@ public static class RuntimeSpecializer
             return null;
         }
 
+        // 已由 HelperWrapperBinder 识别出的高级运行时协议助手（UnBox_Any / UnboxNullable / IsInst / Box / Rgctx / Virtual 等）
+        // 具有完整语义表示；除吃已知具体字段 FieldInfo* 的 get_field_data 外，绝不展开为裸控制流 + 字节拷贝，
+        // 杜绝将可空拆箱等协议撕碎成未定型 ldp/stp 引发 SpecWithdrawn。
+        if (types.IsRuntimeHelper(call) && !PassesKnownField(facts, types, abi, image, model, call))
+        {
+            return null;
+        }
+
         if (trace is not null && Attribute(call, "site") is not null)
         {
             trace($"岛内调用 0x{target:X}：" + string.Join("；", Enumerable.Range(0, Math.Min(registers.Length, call.Inputs.Length))
-                .Where(index => registers[index] is ['x', >= '0' and <= '3'])
+                .Where(index => IsArgumentSlotRegister(abi, registers[index]))
+                .Take(4)
                 .Select(index => $"{registers[index]}={types.Through(facts.FormOf(call.Inputs[index]))}"
                     + (facts.Classify(types.Through(facts.FormOf(call.Inputs[index]))) is { Kind: AddressKind.Rooted } rooted ? $" → {types.TypeOf(rooted.Base)}+{rooted.Offset}" : " → 无根"))));
         }
 
         for (var index = 0; index < registers.Length && index < call.Inputs.Length; index++)
         {
-            if (registers[index] is ['x', >= '0' and <= '7']
+            if (IsArgumentSlotRegister(abi, registers[index])
                 && facts.Classify(types.Through(facts.FormOf(call.Inputs[index]))) is { Kind: AddressKind.Rooted } address
-                && types.TypeOf(address.Base) is { Runtime: RuntimeKind.Klass or RuntimeKind.Method or RuntimeKind.FieldTable })
+                && types.TypeOf(address.Base) is { Runtime: RuntimeKind.Klass or RuntimeKind.Method or RuntimeKind.FieldTable } baseType
+                && (baseType.Subject is not { } subj || !IsOpenSharedPlaceholder(subj)))
             {
                 return flowOf(target) is { } flow ? new InstructionSubstitution.InlinedFlow(target, flow) : null;
             }
@@ -697,6 +936,7 @@ public static class RuntimeSpecializer
     private static bool PassesKnownField(
         OriginFacts facts,
         OriginTypes types,
+        TargetAbiDescriptor abi,
         RuntimeClassImage image,
         SpecializationModel model,
         SsaOperation call)
@@ -710,7 +950,7 @@ public static class RuntimeSpecializer
 
         for (var index = 0; index < registers.Length && index < call.Inputs.Length; index++)
         {
-            if (registers[index] is not ['x', >= '0' and <= '7'])
+            if (!IsArgumentSlotRegister(abi, registers[index]))
             {
                 continue;
             }
@@ -719,6 +959,7 @@ public static class RuntimeSpecializer
                 && address.Offset >= 0
                 && address.Offset % field.Size == 0
                 && types.TypeOf(address.Base) is { Runtime: RuntimeKind.FieldTable, Subject: { } declaring }
+                && !IsOpenSharedPlaceholder(declaring)
                 && offsetOf(declaring, (int)(address.Offset / field.Size)) is not null)
             {
                 return true;
@@ -729,7 +970,7 @@ public static class RuntimeSpecializer
     }
 
     /// <summary>只凭这些事实，有没有哪条分支 / 条件选择能定下来。先看有没有判定可能用到它们（直接被分支 / 比较 / 选择读，或者进了汇合），都没有就不必传。</summary>
-    private static bool Decides(SsaMethod method, IReadOnlyDictionary<SsaValueId, KnownBits> seeds)
+    private static bool Decides(SsaMethod method, TargetAbiDescriptor abi, IReadOnlyDictionary<SsaValueId, KnownBits> seeds)
     {
         var reached = false;
         foreach (var operation in method.Blocks.Values.SelectMany(block => block.Operations))
@@ -737,7 +978,7 @@ public static class RuntimeSpecializer
             reached = operation.Opcode == MachineOpcode.Phi
                 ? operation.PhiInputs.Any(input => seeds.ContainsKey(input.Value))
                 : (operation.Opcode is MachineOpcode.ConditionalBranch or MachineOpcode.Select
-                   || operation.Outputs.Any(output => method.Values.TryGetValue(output, out var described) && described.Variable == "nzcv"))
+                   || operation.Outputs.Any(output => method.Values.TryGetValue(output, out var described) && abi.IsFlagsRegister(described.Variable)))
                   && operation.Inputs.Any(seeds.ContainsKey);
             if (reached)
             {
@@ -754,7 +995,7 @@ public static class RuntimeSpecializer
         {
             foreach (var operation in method.Blocks[block].Operations)
             {
-                if ((operation.Opcode == MachineOpcode.ConditionalBranch && Branch(method, known, operation) is not null)
+                if ((operation.Opcode == MachineOpcode.ConditionalBranch && Branch(method, abi, known, operation) is not null)
                     || (operation.Opcode == MachineOpcode.Select && Selection(known, operation) is not null))
                 {
                     return true;
@@ -776,14 +1017,14 @@ public static class RuntimeSpecializer
             return true;
         }
 
-        var mnemonic = Attribute(branch, "mnemonic");
-        if (mnemonic is "tbz" or "tbnz" or "cbz" or "cbnz")
+        var mnemonic = Attribute(branch, "mnemonic")?.ToLowerInvariant();
+        if (Attribute(branch, "compare-zero") is not null || mnemonic is "tbz" or "tbnz" or "cbz" or "cbnz")
         {
             return DerivedFromStaticMetadata(method, facts, types, branch.Inputs[0], 0);
         }
 
         if (facts.DefinitionOf(branch.Inputs[0]) is var (producer, _)
-            && producer.Opcode is MachineOpcode.Compare or MachineOpcode.Subtract or MachineOpcode.And
+            && producer.Opcode is MachineOpcode.Compare or MachineOpcode.Subtract or MachineOpcode.And or MachineOpcode.Add or MachineOpcode.Xor
             && producer.Inputs.Length >= 2)
         {
             var sawStatic = false;
@@ -808,9 +1049,21 @@ public static class RuntimeSpecializer
         return true;
     }
 
-    private static bool DerivedFromStaticMetadata(SsaMethod method, OriginFacts facts, OriginTypes types, SsaValueId value, int depth)
+    private static bool DerivedFromStaticMetadata(
+        SsaMethod method,
+        OriginFacts facts,
+        OriginTypes types,
+        SsaValueId value,
+        int depth,
+        HashSet<SsaValueId>? visited = null)
     {
-        if (depth >= 5)
+        if (depth >= 12)
+        {
+            return false;
+        }
+
+        visited ??= [];
+        if (!visited.Add(value))
         {
             return false;
         }
@@ -834,17 +1087,23 @@ public static class RuntimeSpecializer
                 if (facts.Classify(address) is { Kind: AddressKind.Rooted } rooted)
                 {
                     return IsStaticMetadataRuntime(types.TypeOf(rooted.Base).Runtime)
-                        || DerivedFromStaticMetadata(method, facts, types, rooted.Base.Value, depth + 1);
+                        || DerivedFromStaticMetadata(method, facts, types, rooted.Base.Value, depth + 1, visited);
                 }
 
                 foreach (var (term, _) in address.Terms)
                 {
                     if (term.Kind != OriginRootKind.EntryStack
                         && (IsStaticMetadataRuntime(types.TypeOf(term).Runtime)
-                            || DerivedFromStaticMetadata(method, facts, types, term.Value, depth + 1)))
+                            || DerivedFromStaticMetadata(method, facts, types, term.Value, depth + 1, visited)))
                     {
                         return true;
                     }
+                }
+
+                if (address.Terms.Count == 0
+                    && site.Operation.Inputs.Any(input => DerivedFromStaticMetadata(method, facts, types, input, depth + 1, visited)))
+                {
+                    return true;
                 }
 
                 return false;
@@ -852,7 +1111,7 @@ public static class RuntimeSpecializer
 
             if (root.Kind is OriginRootKind.SignExtended or OriginRootKind.ZeroExtended)
             {
-                return DerivedFromStaticMetadata(method, facts, types, root.Value, depth + 1);
+                return DerivedFromStaticMetadata(method, facts, types, root.Value, depth + 1, visited);
             }
         }
 
@@ -861,11 +1120,15 @@ public static class RuntimeSpecializer
             return operation.Opcode switch
             {
                 MachineOpcode.Copy or MachineOpcode.Truncate or MachineOpcode.ZeroExtend or MachineOpcode.SignExtend or MachineOpcode.BitCast
-                    when operation.Inputs.Length >= 1 => DerivedFromStaticMetadata(method, facts, types, operation.Inputs[0], depth + 1),
-                MachineOpcode.And or MachineOpcode.Or or MachineOpcode.Xor or MachineOpcode.ShiftLeft or MachineOpcode.LogicalShiftRight or MachineOpcode.ArithmeticShiftRight or MachineOpcode.Add or MachineOpcode.Subtract
-                    => operation.Inputs.Any(input => DerivedFromStaticMetadata(method, facts, types, input, depth + 1)),
+                    when operation.Inputs.Length >= 1 => DerivedFromStaticMetadata(method, facts, types, operation.Inputs[0], depth + 1, visited),
+                MachineOpcode.And or MachineOpcode.Or or MachineOpcode.Xor or MachineOpcode.ShiftLeft or MachineOpcode.LogicalShiftRight
+                    or MachineOpcode.ArithmeticShiftRight or MachineOpcode.RotateRight or MachineOpcode.Add or MachineOpcode.Subtract
+                    or MachineOpcode.Multiply or MachineOpcode.MultiplySubtract or MachineOpcode.Select or MachineOpcode.Compare
+                    => operation.Inputs.Any(input => DerivedFromStaticMetadata(method, facts, types, input, depth + 1, visited)),
+                MachineOpcode.Opaque when string.Equals(Attribute(operation, "memory.effects"), "none", StringComparison.OrdinalIgnoreCase)
+                    => operation.Inputs.Any(input => DerivedFromStaticMetadata(method, facts, types, input, depth + 1, visited)),
                 MachineOpcode.Phi
-                    => operation.PhiInputs.Any(input => input.Value != value && DerivedFromStaticMetadata(method, facts, types, input.Value, depth + 1)),
+                    => operation.PhiInputs.Any(input => input.Value != value && DerivedFromStaticMetadata(method, facts, types, input.Value, depth + 1, visited)),
                 _ => false
             };
         }
@@ -876,64 +1139,79 @@ public static class RuntimeSpecializer
     private static bool IsStaticMetadataRuntime(RuntimeKind? kind) =>
         kind is RuntimeKind.Klass or RuntimeKind.Method or RuntimeKind.FieldTable or RuntimeKind.Field or RuntimeKind.ClassRgctx or RuntimeKind.MethodRgctx;
 
-    private static InstructionSubstitution? Branch(SsaMethod method, KnownBitsAnalysis known, SsaOperation operation)
+    private static InstructionSubstitution? Branch(SsaMethod method, TargetAbiDescriptor abi, KnownBitsAnalysis known, SsaOperation operation)
     {
-        switch (Attribute(operation, "mnemonic"))
+        var mnemonic = Attribute(operation, "mnemonic")?.ToLowerInvariant();
+        if (mnemonic is "tbz" or "tbnz"
+            && operation.Inputs.Length >= 2
+            && method.Values.TryGetValue(operation.Inputs[1], out var bitValue)
+            && bitValue.Constant is { } bit and < 64)
         {
-            case "tbz" or "tbnz" when operation.Inputs.Length >= 2
-                                     && method.Values.TryGetValue(operation.Inputs[1], out var bitValue)
-                                     && bitValue.Constant is { } bit and < 64:
+            var tested = known.Of(operation.Inputs[0]);
+            if (((tested.Mask >> (int)bit) & 1) == 0)
             {
-                var tested = known.Of(operation.Inputs[0]);
-                if (((tested.Mask >> (int)bit) & 1) == 0)
-                {
-                    return null;
-                }
-
-                var set = ((tested.Value >> (int)bit) & 1) != 0;
-                return new InstructionSubstitution.KnownCondition(Attribute(operation, "mnemonic") == "tbnz" ? set : !set);
-            }
-
-            case "cbz" or "cbnz" when operation.Inputs.Length >= 1 && OperandWidth(operation) is { } width:
-            {
-                return KnownBitsAnalysis.IsZero(known.Of(operation.Inputs[0]), WidthMask(width)) is { } zero
-                    ? new InstructionSubstitution.KnownCondition(Attribute(operation, "mnemonic") == "cbz" ? zero : !zero)
-                    : null;
-            }
-
-            case { } mnemonic when (mnemonic == "b" || mnemonic.StartsWith("b.", StringComparison.Ordinal))
-                                   && operation.Inputs.Length >= 1
-                                   && Attribute(operation, "condition") is { } condition:
-                return known.FlagsOf(operation.Inputs[0]).Evaluate(condition) is { } holds
-                    ? new InstructionSubstitution.KnownCondition(holds)
-                    : null;
-            default:
                 return null;
+            }
+
+            var set = ((tested.Value >> (int)bit) & 1) != 0;
+            return new InstructionSubstitution.KnownCondition(mnemonic == "tbnz" ? set : !set);
         }
+
+        var compareZero = Attribute(operation, "compare-zero")?.ToLowerInvariant();
+        if ((compareZero is "eq" or "ne" || mnemonic is "cbz" or "cbnz") && operation.Inputs.Length >= 1)
+        {
+            var width = OperandWidth(operation, abi)
+                ?? (method.Values.TryGetValue(operation.Inputs[0], out var cbzVal) && cbzVal.Width is > 0 and <= 64 ? cbzVal.Width : abi.PointerBits);
+            var isZero = KnownBitsAnalysis.IsZero(known.Of(operation.Inputs[0]), WidthMask(width));
+            if (isZero is not { } zero)
+            {
+                return null;
+            }
+
+            var branchOnZero = compareZero is not null ? compareZero == "eq" : mnemonic == "cbz";
+            return new InstructionSubstitution.KnownCondition(branchOnZero ? zero : !zero);
+        }
+
+        if (operation.Inputs.Length >= 1 && Attribute(operation, "condition") is { } condition)
+        {
+            return known.FlagsOf(operation.Inputs[0]).Evaluate(condition) is { } holds
+                ? new InstructionSubstitution.KnownCondition(holds)
+                : null;
+        }
+
+        return null;
     }
 
-    private static InstructionSubstitution? Selection(KnownBitsAnalysis known, SsaOperation operation) =>
-        Attribute(operation, "mnemonic") is "csel" or "csinc" or "csinv" or "csneg" or "cset" or "csetm" or "cinc" or "cinv" or "cneg"
-        && operation.Inputs.Length >= 1
-        && Attribute(operation, "condition") is { } condition
-        && known.FlagsOf(operation.Inputs[0]).Evaluate(condition) is { } holds
-            ? new InstructionSubstitution.KnownCondition(holds)
-            : null;
-
-    private static InstructionSubstitution? MemoryCall(
-        OriginFacts facts,
-        OriginTypes types,
-        KnownBitsAnalysis known,
-        SsaOperation call,
-        ReturnBufferPlan? returns)
+    private static InstructionSubstitution? Selection(KnownBitsAnalysis known, SsaOperation operation)
     {
-        var mnemonic = Attribute(call, "mnemonic");
-        if (mnemonic is not ("bl" or "b") || types.MemoryCall(call) is not { } memory)
+        if (operation.Inputs.Length < 1 || Attribute(operation, "condition") is not { } condition)
         {
             return null;
         }
 
-        var isTail = mnemonic == "b";
+        return known.FlagsOf(operation.Inputs[0]).Evaluate(condition) is { } holds
+            ? new InstructionSubstitution.KnownCondition(holds)
+            : null;
+    }
+
+    private static InstructionSubstitution? MemoryCall(
+        OriginFacts facts,
+        OriginTypes types,
+        TargetAbiDescriptor abi,
+        TargetAbiSpec abiSpec,
+        KnownBitsAnalysis known,
+        SsaOperation call,
+        ReturnBufferPlan? returns)
+    {
+        if (call.Opcode is not (MachineOpcode.Call or MachineOpcode.TailCall)
+            || IsIndirectCall(call)
+            || types.MemoryCall(call) is not { } memory)
+        {
+            return null;
+        }
+
+        var mnemonic = Attribute(call, "mnemonic");
+        var isTail = call.Opcode == MachineOpcode.TailCall || mnemonic == "b";
         var returnPieces = isTail && returns is not null ? returns.Pieces : default;
 
         // 字节数：线性形本身是常数，或者已知位分析定出了整颗值（读运行时类得到、经帧格溢出再读回的大小）。
@@ -942,10 +1220,14 @@ public static class RuntimeSpecializer
         {
             size = constant;
         }
-        else if (CallSlots.Registers(call) is { } slots
-            && Array.IndexOf(slots, "x2") is >= 0 and var count
+        else if (abiSpec.IntArgumentRegisters.Count >= 3
+            && CallSlots.Registers(call) is { } slots
+            && abiSpec.IntArgumentRegisters[2] is var sizeReg
+            && Array.FindIndex(slots, s => string.Equals(s, sizeReg, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(abi.CanonicalArgumentRegister(s), sizeReg, StringComparison.OrdinalIgnoreCase)) is >= 0 and var count
             && count < call.Inputs.Length
-            && known.Of(call.Inputs[count]) is { Mask: ulong.MaxValue, Value: <= int.MaxValue and var bytes })
+            && known.Of(call.Inputs[count]) is { Mask: var countMask, Value: <= int.MaxValue and var bytes }
+            && countMask == WidthMask(facts.Method.Values.TryGetValue(call.Inputs[count], out var countVal) ? countVal.Width : abi.PointerBits))
         {
             size = (long)bytes;
         }
@@ -1005,64 +1287,43 @@ public static class RuntimeSpecializer
     internal static string? Attribute(SsaOperation operation, string name) =>
         operation.Attributes is { } attributes && attributes.TryGetValue(name, out var value) ? value : null;
 
-    /// <summary>指令第一个操作数的寄存器宽度（w → 32，x / sp → 64）：比较、测试类指令按它算。</summary>
-    internal static int? OperandWidth(SsaOperation operation)
+    /// <summary>操作数的寄存器宽度：优先读取规范 IR 属性（<c>compare-width</c>/<c>width</c>），其次委托 <see cref="TargetAbiDescriptor"/>。</summary>
+    internal static int? OperandWidth(SsaOperation operation, TargetAbiDescriptor? abi = null)
     {
-        var text = Attribute(operation, "operand-text")?.TrimStart();
-        if (string.IsNullOrEmpty(text))
+        if ((Attribute(operation, "compare-width") ?? Attribute(operation, "width")) is { } widthText
+            && int.TryParse(widthText, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var attrWidth)
+            && attrWidth is > 0 and <= 64)
         {
-            return null;
+            return attrWidth;
         }
 
-        var end = text.IndexOf(',', StringComparison.Ordinal);
-        var first = (end < 0 ? text : text[..end]).Trim().ToLowerInvariant();
-        if (first is "sp" or "xzr")
-        {
-            return 64;
-        }
-
-        if (first is "wsp" or "wzr")
-        {
-            return 32;
-        }
-
-        if (first.Length < 2 || !first[1..].All(char.IsDigit))
-        {
-            return null;
-        }
-
-        return first[0] switch
-        {
-            'w' => 32,
-            'x' => 64,
-            _ => null
-        };
+        return (abi ?? TargetAbiDescriptor.Aapcs64).TryGetOperandRegisterWidth(Attribute(operation, "operand-text"));
     }
 }
 
-/// <summary>NZCV 四个标志各自已知与否。</summary>
+/// <summary>NZCV / CPSR / RFLAGS 四个标志各自已知与否。</summary>
 internal readonly record struct KnownFlags(bool? N, bool? Z, bool? C, bool? V)
 {
     public static readonly KnownFlags None = default;
 
-    /// <summary>条件码在这组标志下成立与否（ARM ARM C1.2.4）；要用的标志不全已知时为空。</summary>
-    public bool? Evaluate(string condition) => condition switch
+    /// <summary>条件码在这组标志下成立与否（涵盖 ARM64 / ARM32 / X64 条件码别名）。</summary>
+    public bool? Evaluate(string condition) => condition.Trim().ToLowerInvariant() switch
     {
-        "eq" => Z,
-        "ne" => Not(Z),
-        "cs" or "hs" => C,
-        "cc" or "lo" => Not(C),
-        "mi" => N,
-        "pl" => Not(N),
-        "vs" => V,
-        "vc" => Not(V),
-        "hi" => And(C, Not(Z)),
-        "ls" => Or(Not(C), Z),
-        "ge" => Same(N, V),
-        "lt" => Not(Same(N, V)),
-        "gt" => And(Not(Z), Same(N, V)),
-        "le" => Or(Z, Not(Same(N, V))),
-        "al" => true,
+        "eq" or "e" or "z" or "equal" => Z,
+        "ne" or "nz" or "notequal" => Not(Z),
+        "cs" or "hs" or "ae" or "uge" => C,
+        "cc" or "lo" or "b" or "ult" => Not(C),
+        "mi" or "s" => N,
+        "pl" or "ns" => Not(N),
+        "vs" or "o" => V,
+        "vc" or "no" => Not(V),
+        "hi" or "a" or "ugt" => And(C, Not(Z)),
+        "ls" or "be" or "ule" => Or(Not(C), Z),
+        "ge" or "nl" or "sge" => Same(N, V),
+        "lt" or "l" or "slt" => Not(Same(N, V)),
+        "gt" or "g" or "sgt" => And(Not(Z), Same(N, V)),
+        "le" or "ng" or "sle" => Or(Z, Not(Same(N, V))),
+        "al" or "nv" => true,
         _ => null
     };
 
@@ -1078,20 +1339,21 @@ internal readonly record struct KnownFlags(bool? N, bool? Z, bool? C, bool? V)
 }
 
 /// <summary>
-/// 已知位的前向数据流：每颗 SSA 值哪些位已知、是多少；NZCV 按产生它的指令的定义算。常数是全已知，读运行时类成员的值按种子，
-/// 位运算 / 移位 / 扩展按位传，汇合取各路一致的位，其余运算的结果一位都不知道。按逆后序反复扫到不动点（汇合先只看已算过的路，
-/// 回边算出来后只会去掉已知位，所以必然收敛）；到上限还没收敛就不给结论。
+/// 已知位的前向数据流（基于工作表收敛，取代固定 16 趟全方法扫描）：每颗 SSA 值哪些位已知、是多少；
+/// 标志寄存器（NZCV/CPSR/RFLAGS）按产生它的指令定义算；支持位域提取/插入（ubfx/sbfx/ubfm/sbfm/bfi/bfxil/bfc）、
+/// 通用扩展/截断（ZeroExtend/SignExtend/Truncate）、带进位链的加减（Add/Subtract）、RotateRight、Select 与部分掩码比较。
 /// </summary>
 internal sealed class KnownBitsAnalysis
 {
-    private const int MaximumPasses = 16;
-
     private readonly SsaMethod _method;
+    private readonly TargetAbiDescriptor _abi;
     private readonly IReadOnlyDictionary<SsaValueId, KnownBits> _seeds;
     private readonly Dictionary<SsaValueId, KnownBits> _bits = [];
     private readonly Dictionary<SsaValueId, KnownFlags> _flags = [];
     private readonly HashSet<SsaValueId> _defined = [];
-    private bool _changed;
+    private readonly Dictionary<SsaValueId, List<SsaOperation>> _users = [];
+    private readonly Queue<SsaOperation> _worklist = new();
+    private readonly HashSet<SsaOperation> _inQueue = new(ReferenceEqualityComparer.Instance);
 
     private readonly IReadOnlyDictionary<SsaValueId, (SsaValueId Source, OriginRootKind Kind)>? _reloads;
 
@@ -1102,6 +1364,7 @@ internal sealed class KnownBitsAnalysis
         ImmutableArray<BlockId> order)
     {
         _method = method;
+        _abi = TargetAbiDescriptor.For(method.Abi);
         _seeds = seeds;
         _reloads = reloads;
         Order = order;
@@ -1117,35 +1380,74 @@ internal sealed class KnownBitsAnalysis
         IReadOnlyDictionary<SsaValueId, (SsaValueId Source, OriginRootKind Kind)>? reloads = null)
     {
         var analysis = new KnownBitsAnalysis(method, seeds, reloads, ReversePostOrder(method));
+        var totalOps = 0;
         foreach (var block in analysis.Order)
         {
             foreach (var operation in method.Blocks[block].Operations)
             {
+                totalOps++;
                 foreach (var output in operation.Outputs)
                 {
                     analysis._defined.Add(output);
                 }
-            }
-        }
 
-        for (var pass = 0; pass < MaximumPasses; pass++)
-        {
-            analysis._changed = false;
-            foreach (var block in analysis.Order)
-            {
-                foreach (var operation in method.Blocks[block].Operations)
+                foreach (var input in operation.Inputs)
                 {
-                    analysis.Visit(operation);
+                    analysis.AddUser(input, operation);
                 }
-            }
 
-            if (!analysis._changed)
-            {
-                return analysis;
+                foreach (var phiInput in operation.PhiInputs)
+                {
+                    analysis.AddUser(phiInput.Value, operation);
+                }
+
+                analysis.Enqueue(operation);
             }
         }
 
-        return null;
+        var maxVisits = Math.Max(8192, totalOps * 128);
+        var visits = 0;
+        while (analysis._worklist.TryDequeue(out var operation))
+        {
+            analysis._inQueue.Remove(operation);
+            if (++visits > maxVisits)
+            {
+                return null;
+            }
+
+            analysis.Visit(operation);
+        }
+
+        return analysis;
+    }
+
+    private void AddUser(SsaValueId value, SsaOperation user)
+    {
+        if (!_users.TryGetValue(value, out var list))
+        {
+            _users[value] = list = [];
+        }
+
+        list.Add(user);
+    }
+
+    private void Enqueue(SsaOperation operation)
+    {
+        if (_inQueue.Add(operation))
+        {
+            _worklist.Enqueue(operation);
+        }
+    }
+
+    private void EnqueueUsers(SsaValueId value)
+    {
+        if (_users.TryGetValue(value, out var list))
+        {
+            foreach (var user in list)
+            {
+                Enqueue(user);
+            }
+        }
     }
 
     public KnownBits Of(SsaValueId value)
@@ -1161,7 +1463,14 @@ internal sealed class KnownBitsAnalysis
             return new KnownBits(constant & mask, mask);
         }
 
-        return _bits.TryGetValue(value, out var known) ? known : default;
+        if (_bits.TryGetValue(value, out var known))
+        {
+            return known;
+        }
+
+        return !_defined.Contains(value) && _seeds.TryGetValue(value, out var seed)
+            ? new KnownBits(seed.Value & seed.Mask & mask, seed.Mask & mask, seed.NonZero && mask == ulong.MaxValue)
+            : default;
     }
 
     public KnownFlags FlagsOf(SsaValueId value) => _flags.TryGetValue(value, out var flags) ? flags : KnownFlags.None;
@@ -1247,7 +1556,7 @@ internal sealed class KnownBitsAnalysis
             if (!_flags.TryGetValue(flagsValue, out var earlier) || earlier != flags)
             {
                 _flags[flagsValue] = flags;
-                _changed = true;
+                EnqueueUsers(flagsValue);
             }
         }
     }
@@ -1290,7 +1599,7 @@ internal sealed class KnownBitsAnalysis
         if (!_bits.TryGetValue(value, out var earlier) || earlier != bits)
         {
             _bits[value] = bits;
-            _changed = true;
+            EnqueueUsers(value);
         }
     }
 
@@ -1335,61 +1644,283 @@ internal sealed class KnownBitsAnalysis
         return new KnownBits(bits.Value & mask, mask, bits.NonZero && from == ulong.MaxValue && to == ulong.MaxValue);
     }
 
-    private bool Modified(SsaOperation operation) =>
-        RegisterOperandModifier.Has(operation) || RuntimeSpecializer.Attribute(operation, "immediate-shift") == "true";
+    private bool HasUnresolvedModifier(SsaOperation operation)
+    {
+        if (RuntimeSpecializer.Attribute(operation, "immediate-shift") == "true")
+        {
+            return true;
+        }
 
-    /// <summary>第一个输出的已知位（按指令的定义；ARM ARM C6.2）。不在表里的指令不表态。</summary>
+        return RegisterOperandModifier.Has(operation, _method.Abi)
+            && !RegisterOperandModifier.TryParse(operation, out _, _method.Abi);
+    }
+
+    private KnownBits ApplyRightOperand(SsaOperation operation, SsaValueId operand, ulong width, int bitCount, out bool ok)
+    {
+        var right = Resize(Of(operand), ulong.MaxValue, width);
+        if (RegisterOperandModifier.TryParse(operation, out var modifier, _method.Abi))
+        {
+            right = ApplyKnownModifier(right, modifier, bitCount, width);
+        }
+        else if (HasUnresolvedModifier(operation))
+        {
+            ok = false;
+            return default;
+        }
+
+        if (RuntimeSpecializer.Attribute(operation, "invert-rhs") == "true")
+        {
+            right = new KnownBits(~right.Value & right.Mask & width, right.Mask & width);
+        }
+
+        ok = true;
+        return right;
+    }
+
+    private static KnownBits ApplyKnownModifier(KnownBits source, RegisterOperandModifier.Modifier modifier, int bitCount, ulong width)
+    {
+        var amount = modifier.Amount;
+        switch (modifier.Kind)
+        {
+            case RegisterOperandModifier.Kind.ShiftLeft:
+                return amount == 0
+                    ? source
+                    : new KnownBits((source.Value << amount) & width, ((source.Mask << amount) | ((1UL << amount) - 1)) & width);
+            case RegisterOperandModifier.Kind.ShiftRightLogical:
+                return amount == 0
+                    ? source
+                    : new KnownBits(source.Value >> amount, ((source.Mask >> amount) | ~(width >> amount)) & width);
+            case RegisterOperandModifier.Kind.ShiftRightArithmetic:
+            {
+                if (amount == 0) return source;
+                var val = source.Value >> amount;
+                var msk = (source.Mask >> amount) & (width >> amount);
+                if (((source.Mask >> (bitCount - 1)) & 1) != 0)
+                {
+                    msk |= ~(width >> amount) & width;
+                    if (((source.Value >> (bitCount - 1)) & 1) != 0)
+                    {
+                        val |= ~(width >> amount) & width;
+                    }
+                }
+
+                return new KnownBits(val & msk, msk);
+            }
+            case RegisterOperandModifier.Kind.RotateRight:
+            {
+                var ror = amount % bitCount;
+                if (ror == 0) return source;
+                var val = ((source.Value >> ror) | (source.Value << (bitCount - ror))) & width;
+                var msk = ((source.Mask >> ror) | (source.Mask << (bitCount - ror))) & width;
+                return new KnownBits(val & msk, msk);
+            }
+            case RegisterOperandModifier.Kind.ZeroExtend:
+                return ExtendKnown(source, modifier.SourceBits, signed: false, width);
+            case RegisterOperandModifier.Kind.SignExtend:
+                return ExtendKnown(source, modifier.SourceBits, signed: true, width);
+            default:
+                return source;
+        }
+    }
+
+    private static KnownBits ExtendKnown(KnownBits source, int fromBits, bool signed, ulong destWidth)
+    {
+        var low = RuntimeSpecializer.WidthMask(fromBits);
+        var value = source.Value & low;
+        var mask = source.Mask & low;
+        if (fromBits < 64)
+        {
+            if (!signed)
+            {
+                mask |= ~low;
+            }
+            else if (((mask >> (fromBits - 1)) & 1) != 0)
+            {
+                mask |= ~low;
+                if (((value >> (fromBits - 1)) & 1) != 0)
+                {
+                    value |= ~low;
+                }
+            }
+        }
+
+        mask &= destWidth;
+        return new KnownBits(value & mask, mask);
+    }
+
+    private static KnownBits ComputeAdd(KnownBits left, KnownBits right, ulong width)
+    {
+        var aMin = left.Value & left.Mask & width;
+        var bMin = right.Value & right.Mask & width;
+        var aMax = (aMin | (~left.Mask & width)) & width;
+        var bMax = (bMin | (~right.Mask & width)) & width;
+        var sumMin = unchecked(aMin + bMin);
+        var sumMax = unchecked(aMax + bMax);
+        var carryMin = sumMin ^ aMin ^ bMin;
+        var carryMax = sumMax ^ aMax ^ bMax;
+        var mask = left.Mask & right.Mask & ~(carryMin ^ carryMax) & width;
+        return new KnownBits(sumMin & mask, mask);
+    }
+
+    private static KnownBits ComputeSub(KnownBits left, KnownBits right, ulong width)
+    {
+        var bInv = new KnownBits(~right.Value & right.Mask & width, right.Mask & width);
+        var aMin = left.Value & left.Mask & width;
+        var bMin = bInv.Value & bInv.Mask;
+        var aMax = (aMin | (~left.Mask & width)) & width;
+        var bMax = (bMin | (~bInv.Mask & width)) & width;
+        var sumMin = unchecked(aMin + bMin + 1UL);
+        var sumMax = unchecked(aMax + bMax + 1UL);
+        var carryMin = sumMin ^ aMin ^ bMin;
+        var carryMax = sumMax ^ aMax ^ bMax;
+        var mask = left.Mask & right.Mask & ~(carryMin ^ carryMax) & width;
+        return new KnownBits(sumMin & mask, mask);
+    }
+
+    private static KnownBits ApplySelectTransform(KnownBits arm, string? transform, ulong width) => transform?.ToLowerInvariant() switch
+    {
+        "inc" => ComputeAdd(arm, new KnownBits(1, width), width),
+        "inv" => new KnownBits(~arm.Value & arm.Mask & width, arm.Mask & width),
+        "neg" => ComputeSub(new KnownBits(0, width), arm, width),
+        _ => arm
+    };
+
+    /// <summary>第一个输出的已知位（基于规范 Opcode 与跨 ISA 属性）。</summary>
     private KnownBits? Data(SsaOperation operation)
     {
         var width = WidthOf(operation.Outputs[0]);
         var bitCount = width == ulong.MaxValue ? 64 : System.Numerics.BitOperations.PopCount(width);
-        var mnemonic = RuntimeSpecializer.Attribute(operation, "mnemonic");
-        if (operation.Opcode is MachineOpcode.Copy or MachineOpcode.BitCast
-            && operation.Inputs.Length == 1
-            && RuntimeSpecializer.Attribute(operation, "vector-splat") is null
-            && WidthOf(operation.Inputs[0]) == width)
-        {
-            return Of(operation.Inputs[0]);
-        }
+        var mnemonic = RuntimeSpecializer.Attribute(operation, "mnemonic")?.ToLowerInvariant();
 
-        switch (mnemonic)
+        switch (operation.Opcode)
         {
-            case "and" or "ands" or "bic" or "bics" or "orr" or "orn" or "mvn" or "eor" or "eon"
-                when operation.Opcode is MachineOpcode.And or MachineOpcode.Or or MachineOpcode.Xor
-                     && operation.Inputs.Length == 2
-                     && !Modified(operation):
+            case MachineOpcode.Copy or MachineOpcode.BitCast
+                when operation.Inputs.Length == 1
+                     && RuntimeSpecializer.Attribute(operation, "vector-splat") is null
+                     && WidthOf(operation.Inputs[0]) == width:
+                return Of(operation.Inputs[0]);
+
+            case MachineOpcode.Truncate when operation.Inputs.Length >= 1:
+                return Resize(Of(operation.Inputs[0]), WidthOf(operation.Inputs[0]), width);
+
+            case MachineOpcode.ZeroExtend or MachineOpcode.SignExtend when operation.Inputs.Length >= 1:
             {
-                var left = Resize(Of(operation.Inputs[0]), ulong.MaxValue, width);
-                var right = Resize(Of(operation.Inputs[1]), ulong.MaxValue, width);
-                if (RuntimeSpecializer.Attribute(operation, "invert-rhs") == "true")
+                var signed = operation.Opcode == MachineOpcode.SignExtend;
+                int fromBits;
+                if (int.TryParse(RuntimeSpecializer.Attribute(operation, "source-width"), out var attrFrom) && attrFrom is > 0 and <= 64)
                 {
-                    right = new KnownBits(~right.Value & right.Mask, right.Mask);
+                    fromBits = attrFrom;
+                }
+                else if (mnemonic is "uxtb" or "sxtb" or "uxth" or "sxth" or "uxtw" or "sxtw")
+                {
+                    fromBits = mnemonic[^1] switch { 'b' => 8, 'h' => 16, _ => 32 };
+                }
+                else
+                {
+                    var inputWidth = WidthOf(operation.Inputs[0]);
+                    fromBits = inputWidth == ulong.MaxValue ? 64 : System.Numerics.BitOperations.PopCount(inputWidth);
                 }
 
+                return ExtendKnown(Of(operation.Inputs[0]), fromBits, signed, width);
+            }
+
+            case MachineOpcode.Add or MachineOpcode.Subtract when operation.Inputs.Length == 2:
+            {
+                var right = ApplyRightOperand(operation, operation.Inputs[1], width, bitCount, out var ok);
+                if (!ok)
+                {
+                    return null;
+                }
+
+                var left = Resize(Of(operation.Inputs[0]), ulong.MaxValue, width);
+                return operation.Opcode == MachineOpcode.Add
+                    ? ComputeAdd(left, right, width)
+                    : ComputeSub(left, right, width);
+            }
+
+            case MachineOpcode.And or MachineOpcode.Or or MachineOpcode.Xor when operation.Inputs.Length is 1 or 2:
+            {
+                if (operation.Inputs.Length == 1)
+                {
+                    if (RuntimeSpecializer.Attribute(operation, "invert-rhs") != "true")
+                    {
+                        return null;
+                    }
+
+                    var only = Resize(Of(operation.Inputs[0]), ulong.MaxValue, width);
+                    return new KnownBits(~only.Value & only.Mask & width, only.Mask & width);
+                }
+
+                var right = ApplyRightOperand(operation, operation.Inputs[1], width, bitCount, out var ok);
+                if (!ok)
+                {
+                    return null;
+                }
+
+                var left = Resize(Of(operation.Inputs[0]), ulong.MaxValue, width);
                 return operation.Opcode switch
                 {
                     MachineOpcode.And => And(left, right),
                     MachineOpcode.Or => Or(left, right),
-                    _ => new KnownBits((left.Value ^ right.Value) & left.Mask & right.Mask, left.Mask & right.Mask)
+                    _ => new KnownBits((left.Value ^ right.Value) & left.Mask & right.Mask & width, left.Mask & right.Mask & width)
                 };
             }
 
-            case "lsl" or "lsr" or "asr"
+            case MachineOpcode.ShiftLeft or MachineOpcode.LogicalShiftRight or MachineOpcode.ArithmeticShiftRight or MachineOpcode.RotateRight
                 when operation.Inputs.Length == 2
-                     && !Modified(operation)
+                     && !HasUnresolvedModifier(operation)
                      && Of(operation.Inputs[1]) is var amount
                      && amount.Mask == WidthOf(operation.Inputs[1]):
             {
-                var shift = (int)(amount.Value % (ulong)bitCount);
                 var source = Resize(Of(operation.Inputs[0]), ulong.MaxValue, width);
-                switch (mnemonic)
+                if (operation.Opcode == MachineOpcode.RotateRight)
                 {
-                    case "lsl":
-                        return new KnownBits((source.Value << shift) & width, ((source.Mask << shift) | ((1UL << shift) - 1)) & width);
-                    case "lsr":
-                        return new KnownBits(source.Value >> shift, ((source.Mask >> shift) | ~(width >> shift)) & width);
-                    default:
+                    var ror = (int)(amount.Value % (ulong)bitCount);
+                    return ror == 0
+                        ? source
+                        : new KnownBits(
+                            ((source.Value >> ror) | (source.Value << (bitCount - ror))) & width,
+                            (((source.Mask >> ror) | (source.Mask << (bitCount - ror))) & width));
+                }
+
+                int shift;
+                if (_abi.Architecture is TargetArchitecture.Arm64 or TargetArchitecture.X64 && bitCount is 32 or 64)
+                {
+                    shift = (int)(amount.Value % (ulong)bitCount);
+                }
+                else
+                {
+                    var rawShift = _abi.Architecture == TargetArchitecture.Arm32
+                        ? (int)(amount.Value & 0xFFUL)
+                        : (amount.Value >= (ulong)bitCount ? bitCount : (int)amount.Value);
+                    if (rawShift >= bitCount)
                     {
+                        if (operation.Opcode == MachineOpcode.ArithmeticShiftRight)
+                        {
+                            return Bit(source, bitCount - 1) is { } signBit
+                                ? new KnownBits(signBit ? width : 0UL, width)
+                                : new KnownBits(0, 0);
+                        }
+
+                        return new KnownBits(0, width);
+                    }
+
+                    shift = rawShift;
+                }
+
+                switch (operation.Opcode)
+                {
+                    case MachineOpcode.ShiftLeft:
+                        return shift == 0
+                            ? source
+                            : new KnownBits((source.Value << shift) & width, ((source.Mask << shift) | ((1UL << shift) - 1)) & width);
+                    case MachineOpcode.LogicalShiftRight:
+                        return shift == 0
+                            ? source
+                            : new KnownBits(source.Value >> shift, ((source.Mask >> shift) | ~(width >> shift)) & width);
+                    default: // ArithmeticShiftRight
+                    {
+                        if (shift == 0) return source;
                         var value = source.Value >> shift;
                         var mask = (source.Mask >> shift) & (width >> shift);
                         if (((source.Mask >> (bitCount - 1)) & 1) != 0)
@@ -1406,32 +1937,178 @@ internal sealed class KnownBitsAnalysis
                 }
             }
 
-            case "uxtb" or "uxth" or "uxtw" or "sxtb" or "sxth" or "sxtw" when operation.Inputs.Length == 1:
+            case MachineOpcode.Select when operation.Inputs.Length >= 3:
             {
-                var from = mnemonic[^1] switch { 'b' => 8, 'h' => 16, _ => 32 };
-                var low = RuntimeSpecializer.WidthMask(from);
-                var source = Of(operation.Inputs[0]);
-                var value = source.Value & low;
-                var mask = source.Mask & low;
-                if (mnemonic[0] == 'u')
+                var condition = RuntimeSpecializer.Attribute(operation, "condition");
+                bool? holds = condition is not null
+                    ? FlagsOf(operation.Inputs[0]).Evaluate(condition)
+                    : IsZero(Of(operation.Inputs[0]), WidthOf(operation.Inputs[0])) is { } zero ? !zero : null;
+
+                var trueArm = ApplySelectTransform(
+                    Resize(Of(operation.Inputs[1]), WidthOf(operation.Inputs[1]), width),
+                    RuntimeSpecializer.Attribute(operation, "true-transform"),
+                    width);
+                var falseArm = ApplySelectTransform(
+                    Resize(Of(operation.Inputs[2]), WidthOf(operation.Inputs[2]), width),
+                    RuntimeSpecializer.Attribute(operation, "false-transform"),
+                    width);
+
+                if (holds is { } chosen)
                 {
-                    mask |= ~low;
-                }
-                else if (((mask >> (from - 1)) & 1) != 0)
-                {
-                    mask |= ~low;
-                    if (((value >> (from - 1)) & 1) != 0)
-                    {
-                        value |= ~low;
-                    }
+                    return chosen ? trueArm : falseArm;
                 }
 
-                mask &= width;
-                return new KnownBits(value & mask, mask);
+                var mask = trueArm.Mask & falseArm.Mask & ~(trueArm.Value ^ falseArm.Value) & width;
+                return new KnownBits(
+                    trueArm.Value & mask,
+                    mask,
+                    width == ulong.MaxValue && IsZero(trueArm, width) == false && IsZero(falseArm, width) == false);
             }
+
+            case MachineOpcode.Opaque when RuntimeSpecializer.Attribute(operation, "family") is { } family
+                                         && (family == "bitfield" || family.StartsWith("bitfield-", StringComparison.Ordinal))
+                                         && mnemonic is not null:
+                return BitfieldData(operation, mnemonic, width, bitCount);
 
             default:
                 return null;
+        }
+    }
+
+    private KnownBits? BitfieldData(SsaOperation operation, string mnemonic, ulong width, int bitCount)
+    {
+        var baseMnem = mnemonic.Split('.')[0];
+        if (baseMnem is "ubfx" or "sbfx" or "ubfiz" or "sbfiz" or "ubfm" or "sbfm" && operation.Inputs.Length >= 3)
+        {
+            var lsbKnown = Of(operation.Inputs[1]);
+            var widthKnown = Of(operation.Inputs[2]);
+            if (lsbKnown.Mask != WidthOf(operation.Inputs[1]) || widthKnown.Mask != WidthOf(operation.Inputs[2]))
+            {
+                return null;
+            }
+
+            var arg1 = (int)lsbKnown.Value;
+            var arg2 = (int)widthKnown.Value;
+            var src = Resize(Of(operation.Inputs[0]), ulong.MaxValue, width);
+
+            if (baseMnem is "ubfm" or "sbfm")
+            {
+                if (arg1 < 0 || arg1 >= bitCount || arg2 < 0 || arg2 >= bitCount)
+                {
+                    return null;
+                }
+
+                var isSigned = baseMnem == "sbfm";
+                if (arg2 >= arg1)
+                {
+                    var fw = arg2 - arg1 + 1;
+                    return ExtractBits(src, arg1, fw, isSigned, width);
+                }
+
+                var lsb = (bitCount - arg1) & (bitCount - 1);
+                var insertWidth = arg2 + 1;
+                if (lsb + insertWidth > bitCount)
+                {
+                    return null;
+                }
+
+                return InsertZeroExtendedBits(src, lsb, insertWidth, isSigned, width);
+            }
+
+            if (arg1 < 0 || arg2 <= 0 || arg1 + arg2 > bitCount)
+            {
+                return null;
+            }
+
+            return baseMnem switch
+            {
+                "ubfx" => ExtractBits(src, arg1, arg2, signed: false, width),
+                "sbfx" => ExtractBits(src, arg1, arg2, signed: true, width),
+                "ubfiz" => InsertZeroExtendedBits(src, arg1, arg2, signed: false, width),
+                "sbfiz" => InsertZeroExtendedBits(src, arg1, arg2, signed: true, width),
+                _ => null
+            };
+        }
+
+        if (baseMnem == "bfc" && operation.Inputs.Length >= 3)
+        {
+            var lsbKnown = Of(operation.Inputs[1]);
+            var fwKnown = Of(operation.Inputs[2]);
+            if (lsbKnown.Mask != WidthOf(operation.Inputs[1]) || fwKnown.Mask != WidthOf(operation.Inputs[2]))
+            {
+                return null;
+            }
+
+            var lsb = (int)lsbKnown.Value;
+            var fw = (int)fwKnown.Value;
+            if (lsb < 0 || fw <= 0 || lsb + fw > bitCount)
+            {
+                return null;
+            }
+
+            var fieldMask = RuntimeSpecializer.WidthMask(fw) << lsb;
+            var dst = Resize(Of(operation.Inputs[0]), ulong.MaxValue, width);
+            return new KnownBits(dst.Value & ~fieldMask & width, (dst.Mask | fieldMask) & width);
+        }
+
+        if (baseMnem is "bfi" or "bfxil" && operation.Inputs.Length >= 4)
+        {
+            var lsbKnown = Of(operation.Inputs[2]);
+            var fwKnown = Of(operation.Inputs[3]);
+            if (lsbKnown.Mask != WidthOf(operation.Inputs[2]) || fwKnown.Mask != WidthOf(operation.Inputs[3]))
+            {
+                return null;
+            }
+
+            var lsb = (int)lsbKnown.Value;
+            var fw = (int)fwKnown.Value;
+            if (lsb < 0 || fw <= 0 || lsb + fw > bitCount)
+            {
+                return null;
+            }
+
+            var dst = Resize(Of(operation.Inputs[0]), ulong.MaxValue, width);
+            var src = Resize(Of(operation.Inputs[1]), ulong.MaxValue, width);
+            var lowMask = RuntimeSpecializer.WidthMask(fw);
+            var placedMask = (lowMask << lsb) & width;
+            if (baseMnem == "bfi")
+            {
+                var val = ((dst.Value & ~placedMask) | ((src.Value & lowMask) << lsb)) & width;
+                var msk = ((dst.Mask & ~placedMask) | (((src.Mask & lowMask) << lsb) & placedMask)) & width;
+                return new KnownBits(val & msk, msk);
+            }
+            else
+            {
+                var val = ((dst.Value & ~lowMask) | ((src.Value >> lsb) & lowMask)) & width;
+                var msk = ((dst.Mask & ~lowMask) | ((src.Mask >> lsb) & lowMask)) & width;
+                return new KnownBits(val & msk, msk);
+            }
+        }
+
+        return null;
+
+        static KnownBits ExtractBits(KnownBits src, int lsb, int fw, bool signed, ulong destWidth)
+        {
+            var fieldMask = RuntimeSpecializer.WidthMask(fw);
+            var extracted = new KnownBits((src.Value >> lsb) & fieldMask, (src.Mask >> lsb) & fieldMask);
+            return ExtendKnown(extracted, fw, signed, destWidth);
+        }
+
+        static KnownBits InsertZeroExtendedBits(KnownBits src, int lsb, int fw, bool signed, ulong destWidth)
+        {
+            if (!signed)
+            {
+                var fieldMask = RuntimeSpecializer.WidthMask(fw);
+                var val = ((src.Value & fieldMask) << lsb) & destWidth;
+                var msk = (((src.Mask & fieldMask) << lsb) | ~(fieldMask << lsb)) & destWidth;
+                return new KnownBits(val & msk, msk);
+            }
+
+            var ext = ExtendKnown(src, fw, signed: true, destWidth);
+            var lowZeroMask = lsb == 0 ? 0UL : (1UL << lsb) - 1;
+            var sVal = (ext.Value << lsb) & destWidth;
+            var sMsk = ((ext.Mask << lsb) | lowZeroMask) & destWidth;
+            return new KnownBits(sVal & sMsk, sMsk);
         }
     }
 
@@ -1454,7 +2131,7 @@ internal sealed class KnownBitsAnalysis
     {
         foreach (var output in operation.Outputs)
         {
-            if (_method.Values.TryGetValue(output, out var described) && described.Variable == "nzcv")
+            if (_method.Values.TryGetValue(output, out var described) && _abi.IsFlagsRegister(described.Variable))
             {
                 return output;
             }
@@ -1464,64 +2141,122 @@ internal sealed class KnownBitsAnalysis
     }
 
     /// <summary>
-    /// 这条指令写出的 NZCV（ARM ARM C6.2：<c>cmp/subs/negs</c> 是减，<c>cmn/adds</c> 是加，<c>tst/ands/bics</c> 是与；
-    /// 与的 C、V 恒为 0；减 0 不借位不溢出，加 0 不进位不溢出）。算不出的标志为空。
+    /// 这条指令写出的标志寄存器（支持 Compare 与写标志 ALU 指令、1 输入 negs、修饰 RHS、部分掩码比较与 teq）。
     /// </summary>
     private KnownFlags Flags(SsaOperation operation)
     {
-        var mnemonic = RuntimeSpecializer.Attribute(operation, "mnemonic");
-        var kind = mnemonic switch
+        var compOp = RuntimeSpecializer.Attribute(operation, "comparison-operation")?.ToLowerInvariant();
+        var compKind = RuntimeSpecializer.Attribute(operation, "compare-kind")?.ToLowerInvariant();
+        var mnemonic = RuntimeSpecializer.Attribute(operation, "mnemonic")?.ToLowerInvariant();
+        var kind = (compOp, compKind, mnemonic) switch
         {
-            "cmp" or "subs" or "negs" => 's',
-            "cmn" or "adds" => 'a',
-            "tst" or "ands" or "bics" => 'n',
+            ("add", _, _) or (_, "cmn" or "adds", _) or (_, _, "cmn" or "adds") => 'a',
+            ("and", _, _) or (_, "tst" or "test" or "ands" or "bics", _) or (_, _, "tst" or "test" or "ands" or "bics") => 'n',
+            ("xor", _, _) or (_, "teq", _) or (_, _, "teq") => 'x',
+            ("sub", _, _) or (_, "cmp" or "subs" or "negs" or "sub", _) or (_, _, "cmp" or "subs" or "negs") => 's',
+            _ when operation.Opcode == MachineOpcode.Subtract => 's',
+            _ when operation.Opcode == MachineOpcode.Add => 'a',
+            _ when operation.Opcode == MachineOpcode.And => 'n',
+            _ when operation.Opcode == MachineOpcode.Xor => 'x',
             _ => '\0'
         };
-        if (kind == '\0'
-            || operation.Inputs.Length != 2
-            || Modified(operation)
-            || RuntimeSpecializer.OperandWidth(operation) is not { } bitCount)
+
+        if (kind == '\0' || operation.Inputs.Length is not (1 or 2))
+        {
+            return KnownFlags.None;
+        }
+
+        if (operation.Inputs.Length == 1 && kind != 's')
+        {
+            return KnownFlags.None;
+        }
+
+        var bitCount = RuntimeSpecializer.OperandWidth(operation, _abi)
+            ?? (_method.Values.TryGetValue(operation.Inputs[0], out var in0) && in0.Width is > 0 and <= 64 ? in0.Width : 0);
+        if (bitCount <= 0)
         {
             return KnownFlags.None;
         }
 
         var width = RuntimeSpecializer.WidthMask(bitCount);
-        var left = Resize(Of(operation.Inputs[0]), ulong.MaxValue, width);
-        var right = Resize(Of(operation.Inputs[1]), ulong.MaxValue, width);
-        if (RuntimeSpecializer.Attribute(operation, "invert-rhs") == "true")
+        KnownBits left;
+        KnownBits right;
+        if (operation.Inputs.Length == 1)
         {
-            right = new KnownBits(~right.Value & right.Mask, right.Mask);
+            left = new KnownBits(0, width);
+            right = ApplyRightOperand(operation, operation.Inputs[0], width, bitCount, out var ok1);
+            if (!ok1)
+            {
+                return KnownFlags.None;
+            }
+        }
+        else
+        {
+            left = Resize(Of(operation.Inputs[0]), ulong.MaxValue, width);
+            right = ApplyRightOperand(operation, operation.Inputs[1], width, bitCount, out var ok2);
+            if (!ok2)
+            {
+                return KnownFlags.None;
+            }
         }
 
         var sign = bitCount - 1;
         if (kind == 'n')
         {
-            // 自己与自己（<c>tst x, x</c>）就是它自己：「不是 0」这条事实照样成立。
-            var result = operation.Inputs[0] == operation.Inputs[1] && RuntimeSpecializer.Attribute(operation, "invert-rhs") != "true"
+            // 自己与自己（<c>tst x, x</c> / <c>test r, r</c>）就是它自己：「不是 0」这条事实照样成立。
+            var result = operation.Inputs.Length == 2
+                && operation.Inputs[0] == operation.Inputs[1]
+                && RuntimeSpecializer.Attribute(operation, "invert-rhs") != "true"
+                && !RegisterOperandModifier.Has(operation, _method.Abi)
                 ? left
                 : And(left, right);
             return new KnownFlags(Bit(result, sign), IsZero(result, width), false, false);
         }
 
-        if (left.Mask == width && right.Mask == width)
+        if (kind == 'x')
         {
-            var a = left.Value;
-            var b = right.Value;
-            var result = (kind == 's' ? unchecked(a - b) : unchecked(a + b)) & width;
-            var negative = ((result >> sign) & 1) != 0;
-            var aNegative = ((a >> sign) & 1) != 0;
-            var bNegative = ((b >> sign) & 1) != 0;
-            return kind == 's'
-                ? new KnownFlags(negative, result == 0, a >= b, aNegative != bNegative && negative != aNegative)
-                : new KnownFlags(negative, result == 0, result < a, aNegative == bNegative && negative != aNegative);
+            var xorBits = new KnownBits((left.Value ^ right.Value) & left.Mask & right.Mask & width, left.Mask & right.Mask & width);
+            return new KnownFlags(Bit(xorBits, sign), IsZero(xorBits, width), null, false);
         }
 
+        var resBits = kind == 's' ? ComputeSub(left, right, width) : ComputeAdd(left, right, width);
+        var n = Bit(resBits, sign);
+        bool? z;
+        if (kind == 's' && (left.Mask & right.Mask & (left.Value ^ right.Value) & width) != 0)
+        {
+            z = false;
+        }
+        else
+        {
+            z = IsZero(resBits, width);
+        }
+
+        var aMin = left.Value & left.Mask & width;
+        var aMax = (aMin | (~left.Mask & width)) & width;
+        var bMin = right.Value & right.Mask & width;
+        var bMax = (bMin | (~right.Mask & width)) & width;
+        bool? c = kind == 's'
+            ? (aMin >= bMax ? true : aMax < bMin ? false : null)
+            : (aMin > width - bMin ? true : aMax <= width - bMax ? false : null);
+
+        bool? v = null;
         if (right.Mask == width && right.Value == 0)
         {
-            return new KnownFlags(Bit(left, sign), IsZero(left, width), kind == 's', false);
+            v = false;
+        }
+        else if (Bit(left, sign) is { } aSign && Bit(right, sign) is { } bSign)
+        {
+            if (kind == 's')
+            {
+                v = aSign == bSign ? false : Bit(resBits, sign) is { } rSign ? rSign != aSign : null;
+            }
+            else
+            {
+                v = aSign != bSign ? false : Bit(resBits, sign) is { } rSign ? rSign != aSign : null;
+            }
         }
 
-        return KnownFlags.None;
+        return new KnownFlags(n, z, c, v);
     }
 
     private static bool? Bit(KnownBits value, int bit) =>

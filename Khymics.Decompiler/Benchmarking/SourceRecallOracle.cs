@@ -57,7 +57,7 @@ public static class SourceRecallOracle
                      StringComparer.Ordinal))
         {
             var key = (
-                OwnerName(artifact.Method.DeclaringType.Name),
+                OwnerKey(artifact.Method.DeclaringType),
                 artifact.Method.Name);
             if (!reference.TryGetValue(key, out var overloads) || overloads.Count == 0)
             {
@@ -138,9 +138,17 @@ public static class SourceRecallOracle
             var syntax = ParseRoot(File.ReadAllText(path));
             foreach (var method in syntax.DescendantNodes().OfType<BaseMethodDeclarationSyntax>())
             {
-                var owner = method.Ancestors()
+                var typeChain = method.Ancestors()
                     .OfType<TypeDeclarationSyntax>()
-                    .FirstOrDefault()?.Identifier.ValueText;
+                    .Reverse()
+                    .ToArray();
+                if (typeChain.Length == 0)
+                {
+                    continue;
+                }
+
+                var innerType = typeChain[^1].Identifier.ValueText;
+                var owner = BuildSyntaxOwnerKey(method, typeChain);
                 var name = method switch
                 {
                     MethodDeclarationSyntax declaration => declaration.Identifier.ValueText,
@@ -148,12 +156,12 @@ public static class SourceRecallOracle
                         constructor.Modifiers.Any(token =>
                             token.IsKind(SyntaxKind.StaticKeyword))
                             ? ".cctor"
-                            : constructor.Identifier.ValueText == owner
+                            : constructor.Identifier.ValueText == innerType
                                 ? ".ctor"
                             : constructor.Identifier.ValueText,
                     _ => null
                 };
-                if (owner is null || name is null)
+                if (string.IsNullOrEmpty(owner) || name is null)
                 {
                     continue;
                 }
@@ -285,10 +293,31 @@ public static class SourceRecallOracle
             _ => null
         };
 
-    private static string OwnerName(string name)
+    private static string BuildSyntaxOwnerKey(
+        BaseMethodDeclarationSyntax method,
+        TypeDeclarationSyntax[] typeChain)
     {
-        var tick = name.IndexOf('`');
-        return tick < 0 ? name : name[..tick];
+        var typeParts = typeChain.Select(type =>
+        {
+            var arity = type.TypeParameterList?.Parameters.Count ?? 0;
+            return arity > 0 ? $"{type.Identifier.ValueText}`{arity}" : type.Identifier.ValueText;
+        });
+        var nsParts = method.Ancestors()
+            .OfType<BaseNamespaceDeclarationSyntax>()
+            .Reverse()
+            .Select(ns => ns.Name.ToString())
+            .Where(ns => !string.IsNullOrWhiteSpace(ns));
+        var typePath = string.Join(".", typeParts);
+        var nsPath = string.Join(".", nsParts);
+        return string.IsNullOrEmpty(nsPath) ? typePath : $"{nsPath}.{typePath}";
+    }
+
+    private static string OwnerKey(TypeKey declaringType)
+    {
+        var name = (declaringType.Name ?? string.Empty).Replace('+', '.');
+        return string.IsNullOrEmpty(declaringType.Namespace)
+            ? name
+            : $"{declaringType.Namespace}.{name}";
     }
 
     private sealed record SourceSkeleton(

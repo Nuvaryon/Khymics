@@ -1,3 +1,5 @@
+using Khymics.Decompiler.Model;
+
 namespace Khymics.Decompiler.Profiles;
 
 public sealed class SourceProfileGenerator
@@ -17,7 +19,13 @@ public sealed class SourceProfileGenerator
 
     public SourceProfileBundle Generate(
         string sourceRoot,
-        string unityVersion)
+        string unityVersion) =>
+        Generate(sourceRoot, unityVersion, abiSpec: null);
+
+    public SourceProfileBundle Generate(
+        string sourceRoot,
+        string unityVersion,
+        TargetAbiSpec? abiSpec)
     {
         var catalog = new UnitySourceCatalog(sourceRoot);
         var version = catalog.GetRequiredVersion(unityVersion);
@@ -29,8 +37,10 @@ public sealed class SourceProfileGenerator
         var next = index + 1 < catalog.Versions.Count
             ? BuildRaw(catalog, catalog.Versions[index + 1])
             : null;
-        return PortableRegistrationLayout.Attach(
-            ProfileChangeDetector.Apply(current, previous, next));
+        var applied = ProfileChangeDetector.Apply(current, previous, next);
+        return abiSpec is not null
+            ? PortableRegistrationLayout.Attach(applied, abiSpec)
+            : PortableRegistrationLayout.Attach(applied);
     }
 
     public SourceProfileScanResult Scan(string sourceRoot)

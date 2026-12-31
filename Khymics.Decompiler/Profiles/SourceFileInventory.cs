@@ -131,11 +131,21 @@ internal sealed record SourceFileInventory(
             string.Equals(
                 Path.GetFileName(path),
                 "il2cpp-codegen.h", StringComparison.OrdinalIgnoreCase));
-        if (main is not null &&
-            File.ReadAllText(main).Contains(
-                "inline void il2cpp_codegen_register", StringComparison.Ordinal))
+        if (main is not null)
         {
-            return "legacy-inline";
+            var text = File.ReadAllText(main);
+            // Unity 6000.5/6000.6 即使在仅提供头文件的扫描路径下，也含 unified-runtime 专属声明（受限调用两步协议 / box_unbox / il2cpp-codegen-common.h）。
+            if (text.Contains("il2cpp_codegen_get_runtime_constrained_call_data", StringComparison.Ordinal)
+                || text.Contains("il2cpp_codegen_box_unbox", StringComparison.Ordinal)
+                || names.Contains("il2cpp-codegen-common.h"))
+            {
+                return "unified-runtime";
+            }
+
+            if (text.Contains("inline void il2cpp_codegen_register", StringComparison.Ordinal))
+            {
+                return "legacy-inline";
+            }
         }
 
         return "declaration-only";

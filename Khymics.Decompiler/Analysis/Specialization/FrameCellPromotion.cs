@@ -3,6 +3,7 @@ using System.Globalization;
 using Khymics.Decompiler.Analysis.Origins;
 using Khymics.Decompiler.Disassembly;
 using Khymics.Decompiler.Ir;
+using Khymics.Decompiler.Model;
 
 namespace Khymics.Decompiler.Analysis.Specialization;
 
@@ -249,6 +250,42 @@ internal static class FrameCellPromotion
             }
         }
 
+        // 若某帧字节区间已有未提升（dirty）的读写留在内存里（例如 try/finally 中的枚举器槽 `[sp+24]` 既有初始化写
+        // `str xzr, [sp, #24]` 又有 finally 里的 `ldr x0, [sp, #24]`），绝不能把同区间里看似 0 读的初始化写单独提升成死寄存器删掉；
+        // 否则异常路径上的帧变量恢复会失去支配初始化定义而放弃提升整个槽，反而比不特化多出残留（SpecWithdrawn）。
+        var dirtySpans = new List<(long Start, long End)>();
+        foreach (var members in webs.Values)
+        {
+            if (members.Exists(index => dirty[index]))
+            {
+                foreach (var index in members)
+                {
+                    dirtySpans.Add((nodes[index].Start, nodes[index].End));
+                }
+            }
+        }
+
+        if (dirtySpans.Count > 0)
+        {
+            foreach (var members in webs.Values)
+            {
+                if (members.Exists(index => dirty[index]) || members.Exists(index => !nodes[index].IsStore))
+                {
+                    continue;
+                }
+
+                foreach (var index in members)
+                {
+                    var node = nodes[index];
+                    if (dirtySpans.Exists(span => span.Start < node.End && span.End > node.Start))
+                    {
+                        Mark(index, "同格存在未提升的读写，保留内存初始化写以维持支配定义");
+                        break;
+                    }
+                }
+            }
+        }
+
         if (reasons is not null)
         {
             foreach (var operation in method.Blocks.Values.SelectMany(block => block.Operations))
@@ -318,10 +355,43 @@ internal static class FrameCellPromotion
     private static bool Supported(SsaMethod method, SsaOperation operation, IReadOnlyList<(long Start, long End)> lanes, out bool vector)
     {
         vector = false;
+        var abi = TargetAbiDescriptor.For(method.Abi);
         var mnemonic = RuntimeSpecializer.Attribute(operation, "mnemonic");
         var load = operation.Opcode == MachineOpcode.Load;
-        var pair = mnemonic is "ldp" or "stp";
-        if (InstructionSubstitutions.PromotableAccess(mnemonic) is not var (reads, narrow, signed)
+        var pair = RuntimeSpecializer.Attribute(operation, "pair") == "true" || mnemonic is "ldp" or "stp";
+        if (RuntimeSpecializer.Attribute(operation, "compound") == "true" && !pair && lanes.Count > 1)
+        {
+            return false;
+        }
+
+        (bool Reads, int? Narrow, bool Signed)? access = abi.Architecture == TargetArchitecture.Arm64
+            ? InstructionSubstitutions.PromotableAccess(mnemonic)
+            : null;
+        if (access is null)
+        {
+            if (operation.Opcode is not (MachineOpcode.Load or MachineOpcode.Store)
+                || lanes.Count != (pair ? 2 : 1))
+            {
+                return false;
+            }
+
+            var firstLaneSize = lanes[0].End - lanes[0].Start;
+            var signedAttr = string.Equals(RuntimeSpecializer.Attribute(operation, "signedness"), "signed", StringComparison.OrdinalIgnoreCase);
+            int? narrowAttr = null;
+            if (load && operation.Outputs.Length > 0 && method.Values.TryGetValue(operation.Outputs[0], out var outDesc)
+                && firstLaneSize < outDesc.Width / 8)
+            {
+                narrowAttr = (int)firstLaneSize;
+            }
+            else if (!load && firstLaneSize is 1 or 2)
+            {
+                narrowAttr = (int)firstLaneSize;
+            }
+
+            access = (load, narrowAttr, signedAttr);
+        }
+
+        if (access is not var (reads, narrow, _)
             || reads != load
             || lanes.Count != (pair ? 2 : 1))
         {
@@ -342,7 +412,7 @@ internal static class FrameCellPromotion
                 return false;
             }
 
-            var inVector = IsVectorRegister(described.Variable);
+            var inVector = abi.IsVectorOrFloatRegister(described.Variable);
             if (lane > 0 && inVector != vector)
             {
                 return false;
@@ -361,7 +431,7 @@ internal static class FrameCellPromotion
 
             if (size != (narrow ?? size)
                 || size is not (1 or 2 or 4 or 8)
-                || described.Width > 64)
+                || described.Width > abi.PointerBits)
             {
                 return false;
             }
@@ -375,13 +445,16 @@ internal static class FrameCellPromotion
         return true;
     }
 
-    /// <summary>向量 / 浮点寄存器（<c>v0</c>–<c>v31</c>）。立即数的变量名是 <c>value:N</c>，不是寄存器。</summary>
-    private static bool IsVectorRegister(string variable) =>
-        variable.Length > 1 && variable[0] == 'v' && char.IsAsciiDigit(variable[1]);
-
-    /// <summary>这组写存的全是入口时 AAPCS64 callee-saved 寄存器（x19–x30、d8–d15）的值：序言的保存 / 尾声的恢复，不是程序的值流。</summary>
+    /// <summary>这组写存的全是入口时目标 ABI callee-saved 寄存器的值：序言的保存 / 尾声的恢复，不是程序的值流。</summary>
     private static bool SavesCalleeSaved(OriginFacts facts, List<Node> nodes, List<int> members)
     {
+        var abi = facts.Abi;
+        var callerSaved = abi.CallerSavedRegisters
+            .Select(info => info.CanonicalName)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var partialSaved = abi.PartialCalleeSavedRegisters
+            .ToDictionary(info => info.CanonicalName, info => info.PreservedWidthBits, StringComparer.OrdinalIgnoreCase);
+
         var stores = 0;
         foreach (var index in members)
         {
@@ -397,18 +470,32 @@ internal static class FrameCellPromotion
                 || offset != 0
                 || root.Kind != OriginRootKind.Entry
                 || !facts.Method.Values.TryGetValue(root.Value, out var described)
-                || described.Variable.Length < 2
-                || !int.TryParse(described.Variable.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var register))
+                || !abi.TryClassifyRegister(described.Variable, out var regInfo)
+                || regInfo.Domain is AbiRegisterDomain.StackPointer or AbiRegisterDomain.Flags or AbiRegisterDomain.Unknown
+                || regInfo.CanonicalName is "xzr" or "wzr" or "rip" or "eip" or "pc")
             {
                 return false;
             }
 
-            var isCalleeSavedGpr = described.Variable[0] == 'x' && register is >= 19 and <= 30;
-            // AAPCS64 仅要求 callee 保存 d8–d15（低 64 位，8 字节）；16 字节 q8–q15 不是序言标准保存。
-            var isCalleeSavedSimd = described.Variable[0] is 'v' or 'd'
-                && register is >= 8 and <= 15
-                && (node.End - node.Start) == 8;
-            if (!isCalleeSavedGpr && !isCalleeSavedSimd)
+            var isLinkRegister = (abi.Architecture == TargetArchitecture.Arm64 && string.Equals(regInfo.CanonicalName, "x30", StringComparison.OrdinalIgnoreCase))
+                || (abi.Architecture == TargetArchitecture.Arm32 && string.Equals(regInfo.CanonicalName, "lr", StringComparison.OrdinalIgnoreCase))
+                || (abi.Architecture is TargetArchitecture.RiscV64 or TargetArchitecture.RiscV32 && string.Equals(regInfo.CanonicalName, "ra", StringComparison.OrdinalIgnoreCase));
+            if (isLinkRegister)
+            {
+                continue;
+            }
+
+            if (partialSaved.TryGetValue(regInfo.CanonicalName, out var preservedBits))
+            {
+                if ((node.End - node.Start) * 8 != preservedBits)
+                {
+                    return false;
+                }
+
+                continue;
+            }
+
+            if (callerSaved.Contains(regInfo.CanonicalName))
             {
                 return false;
             }

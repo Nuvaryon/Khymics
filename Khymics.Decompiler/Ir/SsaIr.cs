@@ -19,7 +19,14 @@ public sealed record SsaValue(
     int Version,
     EvidenceSet Evidence,
     ulong? Constant = null,
-    BlockId? LandingPadBlock = null);
+    BlockId? LandingPadBlock = null)
+{
+    public MachineValueShape Shape { get; init; }
+
+    public int ViewWidth => Shape.ViewWidth > 0 ? Shape.ViewWidth : Width;
+
+    public int ArchitecturalWidth => Shape.ArchitecturalWidth > 0 ? Shape.ArchitecturalWidth : Width;
+}
 
 public sealed record SsaOperation(
     OperationId SourceOperation,
@@ -50,6 +57,9 @@ public sealed record SsaOperation(
 
     /// <summary>第二源寄存器上的结构化移位/扩展修饰（保留自 <see cref="MachineOperation.InputModifier"/>）。</summary>
     public OperandModifier InputModifier { get; init; }
+
+    /// <summary>按位标记的推测性 ABI 输入槽位掩码（第 i 位为 1 表示 Inputs[i] 为推测性读取）。</summary>
+    public uint SpeculativeInputMask { get; init; }
 }
 
 public sealed record SsaBlock(
@@ -77,6 +87,10 @@ public sealed class SsaMethod(
 
     public ulong? EntryAddress { get; } = entryAddress;
 
+    public TargetAbi Abi { get; init; } = TargetAbi.Aapcs64;
+
+    public Analysis.StackSlotAnalysisResult? StackAnalysis { get; set; }
+
     public IReadOnlyDictionary<BlockId, SsaBlock> Blocks => _blocks;
 
     public IReadOnlyDictionary<SsaValueId, SsaValue> Values => _values;
@@ -85,6 +99,9 @@ public sealed class SsaMethod(
 
     /// <summary>挂在 SSA 方法上的实时 7 分区字节精确 MemorySSA（由 <see cref="Pipeline.DefaultSsaAnalysisStage"/> 构造）。</summary>
     public Analysis.BytePartitionedMemorySsa? PartitionedMemory { get; set; }
+
+    /// <summary>本次以 <c>tombstoneForwarded = false</c> 构造 SSA 时是否实际转发过栈槽；为假时与 <c>tombstoneForwarded = true</c> 产物完全等价，无需重跑最终 SSA。</summary>
+    internal bool HasUntombstonedForwardedSlots { get; set; }
 
     public void AddBlock(SsaBlock block) => _blocks.Add(block.Id, block);
 

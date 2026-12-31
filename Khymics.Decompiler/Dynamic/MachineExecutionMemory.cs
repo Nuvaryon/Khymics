@@ -19,7 +19,8 @@ internal sealed partial class MachineExecutionContext
         var destinationCount = pair ? 2 : 1;
         var totalSize = GetSize(
             operation,
-            _method.Values.GetValueOrDefault(operation.Outputs[0])?.Width ?? 0);
+            _method.Values.GetValueOrDefault(operation.Outputs[0])?.Width ?? 0,
+            pair);
         var elementSize = pair ? totalSize / 2 : totalSize;
         if (elementSize is <= 0 or > 8 || operation.Outputs.Length < destinationCount)
         {
@@ -32,7 +33,7 @@ internal sealed partial class MachineExecutionContext
             {
                 return false;
             }
-            if (!_memory.TryRead(elementAddress, elementSize, out var value)
+            if (!_memory.TryRead(elementAddress, elementSize, out var rawValue)
                 || !_budget.ConsumeTraceEntries(1)
                 || !_method.Values.TryGetValue(operation.Outputs[index], out var output)
                 || !EvaluatedValue.IsSupportedWidth(output.Width))
@@ -40,7 +41,7 @@ internal sealed partial class MachineExecutionContext
                 return false;
             }
 
-            value = ExtendLoad(operation, value, elementSize, output.Width);
+            var extendedValue = ExtendLoad(operation, rawValue, elementSize, output.Width);
             var location = BehaviorDigestBuilder.NormalizeAddress(_request, elementAddress);
             var expression = $"load{elementSize}({location})";
             _accesses.Add(new(
@@ -48,10 +49,10 @@ internal sealed partial class MachineExecutionContext
                 elementAddress,
                 elementSize,
                 MemoryAccessKind.Read,
-                value,
+                rawValue,
                 expression));
             _values[operation.Outputs[index]] =
-                EvaluatedValue.Create(value, output.Width, expression);
+                EvaluatedValue.Create(extendedValue, output.Width, expression);
         }
 
         WriteBack(operation, inputs, destinationCount, addressExpression);
@@ -70,16 +71,33 @@ internal sealed partial class MachineExecutionContext
         var pair = IsTrue(operation, "pair");
         var valueCount = pair ? 2 : 1;
         var addressIndex = AttributeInt(operation, "addressInput", 0);
-        var valueIndex = operation.Attributes.ContainsKey("valueInput")
-            ? AttributeInt(operation, "valueInput", -1)
-            : Enumerable.Range(0, inputs.Count)
-                .LastOrDefault(index => index != addressIndex, -1);
+        var indexInput = AttributeInt(operation, "indexInput", -1);
+        int valueIndex;
+        if (operation.Attributes.ContainsKey("valueInput"))
+        {
+            valueIndex = AttributeInt(operation, "valueInput", -1);
+        }
+        else if (pair)
+        {
+            valueIndex = Enumerable.Range(0, Math.Max(0, inputs.Count - 1))
+                .FirstOrDefault(
+                    index => index != addressIndex
+                        && (index + 1) != addressIndex
+                        && index != indexInput
+                        && (index + 1) != indexInput,
+                    -1);
+        }
+        else
+        {
+            valueIndex = Enumerable.Range(0, inputs.Count)
+                .LastOrDefault(index => index != addressIndex && index != indexInput, -1);
+        }
         if (valueIndex < 0 || valueIndex + valueCount > inputs.Count)
         {
             return false;
         }
 
-        var totalSize = GetSize(operation, inputs[valueIndex].Width);
+        var totalSize = GetSize(operation, inputs[valueIndex].Width, pair);
         var elementSize = pair ? totalSize / 2 : totalSize;
         if (elementSize is <= 0 or > 8)
         {
@@ -109,7 +127,7 @@ internal sealed partial class MachineExecutionContext
         }
 
         WriteBack(operation, inputs, 0, addressExpression);
-        return true;
+        return _budget.FailureReason is null;
     }
 
     public bool TryPhi(
@@ -140,7 +158,7 @@ internal sealed partial class MachineExecutionContext
         return true;
     }
 
-    private static int GetSize(MachineOperation operation, int width)
+    private static int GetSize(MachineOperation operation, int width, bool pair)
     {
         if (operation.Attributes.TryGetValue("size", out var text)
             && int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var size))
@@ -148,7 +166,23 @@ internal sealed partial class MachineExecutionContext
             return size is > 0 and <= 16 ? size : 0;
         }
 
-        return width is > 0 and <= 64 && width % 8 == 0 ? width / 8 : 0;
+        if (pair)
+        {
+            var mnemonic = MachineValueEvaluator.ResolveMnemonic(operation);
+            if (mnemonic.StartsWith("ldpsw", StringComparison.Ordinal)
+                || mnemonic.StartsWith("stpsw", StringComparison.Ordinal))
+            {
+                return 8;
+            }
+        }
+
+        if (width is > 0 and <= 64 && width % 8 == 0)
+        {
+            var elementBytes = width / 8;
+            return pair ? elementBytes * 2 : elementBytes;
+        }
+
+        return 0;
     }
 
     private bool TryAddress(
@@ -177,11 +211,7 @@ internal sealed partial class MachineExecutionContext
             }
 
             var index = inputs[indexInput];
-            var signed = operation.Attributes.GetValueOrDefault("operand-text", string.Empty)
-                .Contains("sxt", StringComparison.OrdinalIgnoreCase);
-            var indexBits = signed
-                ? unchecked((ulong)index.SignedValue)
-                : index.Bits;
+            var indexBits = ApplyIndexExtend(operation, index);
             var shift = AttributeInt(operation, "index-shift", 0);
             address = unchecked(address + (indexBits << shift));
             expression = $"({expression}+({index.Expression}<<{shift}))";
@@ -191,6 +221,47 @@ internal sealed partial class MachineExecutionContext
         address = unchecked((ulong)(unchecked((long)address) + displacement));
         expression = $"({expression}{displacement:+#;-#;+0})";
         return true;
+    }
+
+    private static ulong ApplyIndexExtend(MachineOperation operation, EvaluatedValue index)
+    {
+        var extend = operation.Attributes.GetValueOrDefault("index-extend", string.Empty)
+            .ToLowerInvariant();
+        if (string.IsNullOrEmpty(extend)
+            && operation.Attributes.TryGetValue("operand-text", out var operandText))
+        {
+            extend = ParseIndexExtendFromOperandText(operandText);
+        }
+
+        return extend switch
+        {
+            "sxtb" => unchecked((ulong)(long)(sbyte)(byte)index.Bits),
+            "sxth" => unchecked((ulong)(long)(short)(ushort)index.Bits),
+            "sxtw" => unchecked((ulong)(long)(int)(uint)index.Bits),
+            "sxtx" => unchecked((ulong)index.SignedValue),
+            "uxtb" => index.Bits & 0xFFUL,
+            "uxth" => index.Bits & 0xFFFFUL,
+            "uxtw" => index.Bits & 0xFFFF_FFFFUL,
+            "uxtx" => index.Bits,
+            "sxt" => unchecked((ulong)index.SignedValue),
+            _ => index.Bits
+        };
+    }
+
+    private static string ParseIndexExtendFromOperandText(string operandText)
+    {
+        string[] tokens = ["sxtb", "sxth", "sxtw", "sxtx", "uxtb", "uxth", "uxtw", "uxtx"];
+        foreach (var token in tokens)
+        {
+            if (operandText.Contains(token, StringComparison.OrdinalIgnoreCase))
+            {
+                return token;
+            }
+        }
+
+        return operandText.Contains("sxt", StringComparison.OrdinalIgnoreCase)
+            ? "sxt"
+            : string.Empty;
     }
 
     private void WriteBack(
@@ -240,16 +311,28 @@ internal sealed partial class MachineExecutionContext
         int size,
         int outputWidth)
     {
-        var mnemonic = operation.Attributes.GetValueOrDefault("mnemonic", string.Empty);
-        if (!mnemonic.StartsWith("ldrs", StringComparison.Ordinal)
-            && !mnemonic.StartsWith("ldurs", StringComparison.Ordinal))
+        var mnemonic = MachineValueEvaluator.ResolveMnemonic(operation);
+        var shouldExtend = mnemonic.StartsWith("ldrs", StringComparison.Ordinal)
+            || mnemonic.StartsWith("ldurs", StringComparison.Ordinal)
+            || mnemonic.StartsWith("ldtrs", StringComparison.Ordinal)
+            || mnemonic == "ldpsw"
+            || mnemonic is "movsx" or "movsxd"
+            || IsTrue(operation, "sign-extend");
+        if (!shouldExtend)
         {
             return value;
         }
 
         var width = size * 8;
+        if (width <= 0 || width >= 64)
+        {
+            return value;
+        }
+
+        var mask = (1UL << width) - 1;
+        var masked = value & mask;
         var sign = 1UL << (width - 1);
-        var signed = unchecked((long)((value ^ sign) - sign));
+        var signed = unchecked((long)((masked ^ sign) - sign));
         return EvaluatedValue.Create(unchecked((ulong)signed), outputWidth, "sign-extend").Bits;
     }
 

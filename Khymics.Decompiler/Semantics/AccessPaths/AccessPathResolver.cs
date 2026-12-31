@@ -10,13 +10,47 @@ namespace Khymics.Decompiler.Semantics;
 /// 元素里的值类型字段、值类型字段里的字段……逐层组合，不认任何指令形状。
 /// 访问宽度 / 种类与字段类型对不上时拒绝（那是分段拷贝或位重解释，留给别的趟）。
 /// </summary>
-internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? context)
+internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? context, TargetAbi? abi = null)
 {
+    private readonly int? _pointerBytesOverride;
+
+    internal AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? context, int pointerBytes)
+        : this(lookup, context, abi: null)
+    {
+        _pointerBytesOverride = pointerBytes;
+    }
+
     /// <summary>布局查询（给按引用传的值类型形参之类的 ABI 判定用）。</summary>
     public IInstanceFieldLookup Lookup => lookup;
 
     /// <summary>当前方法的声明类型上下文。</summary>
     public TypeKey? Context => context;
+
+    /// <summary>目标 ABI（未显式传入时退到 <see cref="IStaticFieldLookup.PointerSize"/> 或 8 字节）。</summary>
+    public TargetAbi? Abi { get; init; } = abi;
+
+    internal int PointerBytes =>
+        _pointerBytesOverride
+        ?? Abi?.PointerSize
+        ?? ((lookup as IAbiLayoutClassifier)?.PointerSize is > 0 and var abiPtr && lookup is IAbiLayoutClassifier
+            ? abiPtr
+            : (lookup as IStaticFieldLookup)?.PointerSize is > 0 and var p
+                ? (int)p
+                : 8);
+
+    internal ManagedArrayType.ManagedArrayLayout ArrayLayout => ManagedArrayType.LayoutFor(PointerBytes);
+
+    internal bool ImplicitZeroExtend32To64 =>
+        Abi is { } targetAbi
+            ? TargetAbiDescriptor.For(targetAbi).ImplicitZeroExtend32To64
+            : PointerBytes == 8;
+
+    internal string CoreLibAssembly(TypeKey? hint = null) =>
+        hint is { Assembly: var asm } && TypeKey.IsCoreLibAssembly(asm)
+            ? asm
+            : context is { Assembly: var ctxAsm } && TypeKey.IsCoreLibAssembly(ctxAsm)
+                ? ctxAsm
+                : "mscorlib.dll";
 
     private const int MaxNesting = 6;
 
@@ -54,7 +88,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
 
         var element = ArrayAddressing.RefineValueElement(parsed, lookup, context);
         return element is TypeConstraint.ManagedValue { Type: var key }
-            && ArrayAddressing.TryElementStride(element, lookup, context, out var stride) && stride > 0
+            && ArrayAddressing.TryElementStride(element, lookup, context, out var stride, PointerBytes) && stride > 0
                 ? (key, stride)
                 : null;
     }
@@ -85,7 +119,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
         TypeConstraint.Integer { Width: > 0 and var width } => Math.Max(1, width / 8),
         TypeConstraint.Enum { Underlying.Width: > 0 and var width } => Math.Max(1, width / 8),
         TypeConstraint.Float { Width: var width } => width / 8,
-        TypeConstraint.ManagedReference or TypeConstraint.NativePointer or TypeConstraint.FunctionPointer => 8,
+        TypeConstraint.ManagedReference or TypeConstraint.NativePointer or TypeConstraint.FunctionPointer => PointerBytes,
         TypeConstraint.ManagedValue { Type: var key } => ValueSize(key),
         _ => null
     };
@@ -137,7 +171,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             return false;
         }
 
-        return AccessPathTyping.Fits(slot, access);
+        return AccessPathTyping.Fits(slot, access, PointerBytes);
     }
 
     /// <summary>值类型 <paramref name="owner"/> 的值 <paramref name="receiver"/> 上偏移处的字段（可嵌套）。</summary>
@@ -301,11 +335,25 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
     public static bool IsArrayLength(SemanticExpression lvalue) =>
         lvalue is SemanticExpression.Field { Key.Name: "Length", Receiver.Type: var owner } && ManagedArrayType.IsArray(owner);
 
-    /// <summary>左值是只读运行时结构成员（数组 Length、字符串 _stringLength，或 GetLength/get_Name 等方法调用），不可作赋值目标。</summary>
+    /// <summary>左值是只读运行时结构成员（数组 Length、字符串 _stringLength、ReadOnlySpan 元素，或 GetLength/get_Name 等方法调用），不可作赋值目标。</summary>
     public static bool IsReadOnlyRuntimeMember(SemanticExpression lvalue) =>
         IsArrayLength(lvalue)
         || lvalue is SemanticExpression.Field { Key.Name: "_stringLength", Receiver.Type: TypeConstraint.ManagedReference { Type.FullName: "System.String" } }
-        || lvalue is SemanticExpression.Call;
+        || lvalue is SemanticExpression.Call
+        || IsReadOnlySpanElement(lvalue);
+
+    private static bool IsReadOnlySpanElement(SemanticExpression expr)
+    {
+        var cur = expr;
+        while (cur is SemanticExpression.Field { IsStatic: false, Receiver: { } r })
+        {
+            cur = r;
+        }
+
+        return cur is SemanticExpression.ArrayElement { Array.Type: TypeConstraint.ManagedValue { Type: var k } }
+            && k.Namespace == "System"
+            && (k.Name == "ReadOnlySpan`1" || k.Name.StartsWith("ReadOnlySpan<", StringComparison.Ordinal));
+    }
 
     /// <summary>值类型存储 / byref / 值类型 this 在位移 0 处的整颗值解引用：不得向下钻取首字段。</summary>
     private bool IsWholeValueDeref(SemanticExpression baseValue, TypeKey valueKey, long offset, TypeConstraint access) =>
@@ -399,7 +447,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
 
         // 运行时描述符基址（Il2CppClass* / call.unknown TLS 块 / 裸 NewObject TLS 块 / load(...)）：
         // 绝不落入托管实例字段布局分支（防止 metadata.type:T 被错解成 T 的实例字段）；只再尝试 ThreadStatic。
-        if (address.RuntimeDescriptorOnly)
+        if (address.RuntimeDescriptorOnly || PeelTypeInfo(baseValue) is not null)
         {
             if (address.Terms.Length == 0 && TryResolveThreadStatic(baseValue, address.Offset, access, evidence) is { } runtimeTls)
             {
@@ -434,10 +482,10 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
                     return null;
                 }
 
-                // Il2CppString._stringLength 紧跟 16 字节 Il2CppObject 头（Unity 2020–6000 64 位布局不变量）。
+                // Il2CppString._stringLength 紧跟 2 * PointerSize 对象头（64 位 16、32 位 8）。
                 if (key.FullName == "System.String")
                 {
-                    if (!Aggregate && address.Offset == RuntimeStructureQueries.StringLengthOffset
+                    if (!Aggregate && address.Offset == RuntimeStructureQueries.StringLengthOffsetFor(PointerBytes)
                         && access is TypeConstraint.Unknown or TypeConstraint.Integer { Width: 32 or 64 })
                     {
                         return new SemanticExpression.Field(
@@ -517,12 +565,49 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             case TypeConstraint.ManagedValue { Type: { } valueKey }
                 when !ManagedArrayType.IsArray(valueKey)
                 && lookup.IsValueType(valueKey, context) is true:
+                // ByReference<T> 在 CLR / IL2CPP 中永远是装在单个通用寄存器里的受控内部指针值（ref T），绝非栈上 &ByReference<T>：
+                // 对它做地址偏移解引用是对目标元素 T 解引用（若来自 span._pointer 则是 span[index]），绝不可误解成读取 IntPtr _value 字段！
+                if (ArrayAddressing.IsByReferenceType(valueKey))
+                {
+                    var derefByRefBase = DerefLocal(baseValue);
+                    SemanticExpression? contiguousSpanOwner = derefByRefBase switch
+                    {
+                        SemanticExpression.Field { IsStatic: false, Key.Name: "_pointer", Receiver: { } fieldSpanOwner } => fieldSpanOwner,
+                        SemanticExpression.RuntimeIntrinsic
+                        {
+                            Name: "load.compound_part" or RegisterLanes.Load,
+                            Arguments: [var laneSpanOwner, var laneZeroExpr]
+                        } when SemanticConstants.TryInt64(laneZeroExpr, out var laneZero) && laneZero == 0 => laneSpanOwner,
+                        _ => null
+                    };
+                    if (contiguousSpanOwner is not null
+                        && TryExtractContiguousBufferElement(contiguousSpanOwner.Type, out var ownerElem))
+                    {
+                        return ResolveContiguousElementBuffer(contiguousSpanOwner, ownerElem, address, access, evidence, out failure);
+                    }
+
+                    if (TryExtractByReferenceElement(valueKey, out var byRefElem))
+                    {
+                        return ResolveByReferenceTarget(baseValue, valueKey, byRefElem, address, access, evidence, out failure);
+                    }
+
+                    failure = "byreference-open";
+                    return null;
+                }
+
                 if ((Analysis.Origins.OriginScope.IsRegisterHeldValue(baseValue)
                         || baseValue is SemanticExpression.Parameter { Index: >= 0 } byValParam
                             && !ByRefParameterAccessFolding.IsByRef(byValParam)
                             && !FullySharedGenericAbi.LayoutVariesWithShared(valueKey, lookup, context))
                     && ValueSize(valueKey) is > 0 and <= 16)
                 {
+                    // AAPCS64 下按值装在两寄存器里的 Span<T> / ReadOnlySpan<T> / NativeArray<T> 第 0 个寄存器字正是连续元素缓冲区首址（无 32B 数组头）：
+                    // 对其按线性地址访存即是 `span[index]`（或 `span[index].field`），绝不可下钻到 ByReference<T>._value 把 `x[0]` 静默错编成 `ToPointer(x)`！
+                    if (TryExtractContiguousBufferElement(baseValue.Type, out var bufferElem))
+                    {
+                        return ResolveContiguousElementBuffer(baseValue, bufferElem, address, access, evidence, out failure);
+                    }
+
                     if (LeadingPointerField(baseValue, valueKey, evidence) is { } leading)
                     {
                         return Resolve(address with { Base = leading }, access, evidence, out failure);
@@ -624,8 +709,10 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
         TypeConstraint access,
         EvidenceSet evidence)
     {
+        var layout = ArrayLayout;
+        var lowerBoundOffset = PointerBytes;
         if (offset < 0
-            || offset > ManagedArrayType.BoundsStride * 32 + 8
+            || offset > layout.BoundsStride * 32 + lowerBoundOffset
             || access is not (TypeConstraint.Unknown or TypeConstraint.Integer { Width: 32 or 64 }))
         {
             return null;
@@ -633,9 +720,9 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
 
         var effectiveOffset = offset;
         var deref = DerefLocal(baseValue);
-        // 自底向上改写时，clang 把 &bounds[k] 写成 load(bounds, k*16) 可能已被内层先收成 arr.GetLength(k)；
-        // 外层对它 +8 解引用正是同一维的 lower_bound（GetLowerBound(k)）。
-        if (offset == 8
+        // 自底向上改写时，clang 把 &bounds[k] 写成 load(bounds, k*BoundsStride) 可能已被内层先收成 arr.GetLength(k)；
+        // 外层对它 +PointerBytes 解引用正是同一维的 lower_bound（GetLowerBound(k)）。
+        if (offset == lowerBoundOffset
             && deref is SemanticExpression.Call
             {
                 DisplayName: "GetLength",
@@ -645,7 +732,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             && AccessPathFacts.TryInteger(dimExpr, out var dim)
             && dim is >= 0 and < 32)
         {
-            var arraySys = new TypeKey("mscorlib.dll", "System", "Array");
+            var arraySys = new TypeKey(CoreLibAssembly(), "System", "Array");
             var i32 = new TypeConstraint.Integer(32, Signedness.Signed, evidence);
             return new SemanticExpression.Call(
                 new MethodKey(arraySys, "GetLowerBound"),
@@ -659,7 +746,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
 
         if (!TryBoundsPointerLoad(deref, out var array))
         {
-            // load(load(bounds, k*16), 8) → bounds[k].lower_bound（GetLowerBound(k)）。
+            // load(load(bounds, k*BoundsStride), lowerBoundOffset) → bounds[k].lower_bound（GetLowerBound(k)）。
             if (deref is SemanticExpression.RuntimeIntrinsic
                 {
                     Name: "load.unknown" or "load.compound",
@@ -667,10 +754,10 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
                 }
                 && AccessPathFacts.TryInteger(entryDisp, out var entryOffset)
                 && entryOffset >= 0
-                && entryOffset % ManagedArrayType.BoundsStride == 0
-                && entryOffset <= ManagedArrayType.BoundsStride * 32
+                && entryOffset % layout.BoundsStride == 0
+                && entryOffset <= layout.BoundsStride * 32
                 && TryBoundsPointerLoad(DerefLocal(entryBase), out array)
-                && entryOffset + offset <= ManagedArrayType.BoundsStride * 32 + 8)
+                && entryOffset + offset <= layout.BoundsStride * 32 + lowerBoundOffset)
             {
                 effectiveOffset = entryOffset + offset;
             }
@@ -680,13 +767,12 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             }
         }
 
-        var remainder = effectiveOffset % ManagedArrayType.BoundsStride;
-        var methodName = remainder switch
-        {
-            0 => "GetLength",
-            8 => "GetLowerBound",
-            _ => null
-        };
+        var remainder = effectiveOffset % layout.BoundsStride;
+        string? methodName = remainder == 0
+            ? "GetLength"
+            : remainder == lowerBoundOffset
+                ? "GetLowerBound"
+                : null;
         if (methodName is null)
         {
             return null;
@@ -707,7 +793,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             }
         }
 
-        var dimension = (int)(effectiveOffset / ManagedArrayType.BoundsStride);
+        var dimension = (int)(effectiveOffset / layout.BoundsStride);
         var isArray = ManagedArrayType.IsArray(array.Type) || ManagedArrayType.IsArray(derefArray.Type);
         if (rank < 2 && !(isArray && dimension >= 1))
         {
@@ -719,7 +805,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             return null;
         }
 
-        var systemArray = new TypeKey("mscorlib.dll", "System", "Array");
+        var systemArray = new TypeKey(CoreLibAssembly(), "System", "Array");
         var int32 = new TypeConstraint.Integer(32, Signedness.Signed, evidence);
         return new SemanticExpression.Call(
             new MethodKey(systemArray, methodName),
@@ -734,25 +820,26 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
     private bool TryBoundsPointerLoad(SemanticExpression candidate, out SemanticExpression array)
     {
         array = null!;
+        var boundsOff = ArrayLayout.BoundsOffset;
         if (candidate is not SemanticExpression.RuntimeIntrinsic
             {
                 Name: "load.unknown" or "load.compound",
                 Arguments: [var owner, var disp, ..]
             }
             || !AccessPathFacts.TryInteger(disp, out var boundsOffset)
-            || boundsOffset != ManagedArrayType.BoundsOffset)
+            || boundsOffset != boundsOff)
         {
             return false;
         }
 
-        // 防止把 load(load(arr, 16), 16)（bounds[1]）误当成再取一次 bounds。
+        // 防止把 load(load(arr, boundsOff), boundsOff)（bounds[1]）误当成再取一次 bounds。
         if (DerefLocal(owner) is SemanticExpression.RuntimeIntrinsic
             {
                 Name: "load.unknown" or "load.compound",
                 Arguments: [_, var innerDisp, ..]
             }
             && AccessPathFacts.TryInteger(innerDisp, out var innerOffset)
-            && innerOffset == ManagedArrayType.BoundsOffset)
+            && innerOffset == boundsOff)
         {
             return false;
         }
@@ -793,14 +880,25 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             return null;
         }
 
-        var systemType = new TypeKey("mscorlib.dll", "System", "Type");
+        // 若基址局部已被标注为某个具体非 System.Type 宿主类型且该宿主在该偏移声明了 [ThreadStatic] 字段，
+        // 绝不能将 TLS 块上的字段读静默错解为 Il2CppClass.name / namespaze（typeof(T).Name / Namespace）。
+        if (TypeInfoFromExpression(peeled) is { } ownerType
+            && baseValue.Type is TypeConstraint.ManagedReference { Type: { } baseRefType }
+            && !(baseRefType.Namespace == "System" && baseRefType.Name is "Type" or "RuntimeType")
+            && staticLookup.FindThreadStaticField(ownerType, offset, context) is not null)
+        {
+            return null;
+        }
+
+        var coreLib = CoreLibAssembly();
+        var systemType = new TypeKey(coreLib, "System", "Type");
         return new SemanticExpression.Call(
             new MethodKey(systemType, accessor),
             accessor,
             peeled,
             [],
             CallDispatch.Direct,
-            new TypeConstraint.ManagedReference(new TypeKey("mscorlib.dll", "System", "String"), evidence),
+            new TypeConstraint.ManagedReference(new TypeKey(coreLib, "System", "String"), evidence),
             evidence);
     }
 
@@ -994,7 +1092,17 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
                 Members.IsDefaultOrEmpty: true,
                 CollectionItems.IsDefaultOrEmpty: true
             } created => created.ObjectType,
-            SemanticExpression.RuntimeIntrinsic { Name: "call.unknown" or "call.indirect" or "object_new" } call =>
+            SemanticExpression.RuntimeIntrinsic
+            {
+                Operation: RuntimeOperation.ThreadStaticData
+            } boundTls =>
+                boundTls.Arguments.Select(arg => TypeInfoFromExpression(PeelTypeInfo(arg) ?? DerefLocal(arg))).FirstOrDefault(key => key is not null)
+                    ?? (boundTls.Arguments.IsDefaultOrEmpty && context is { Name.Length: > 0 } ? context : null),
+            SemanticExpression.RuntimeIntrinsic
+            {
+                Name: "call.unknown" or "call.indirect" or "object_new" or "il2cpp.thread_static_data",
+                Operation: null or RuntimeOperation.ThreadStaticData
+            } call =>
                 call.Arguments.Select(arg => TypeInfoFromExpression(PeelTypeInfo(arg) ?? DerefLocal(arg))).FirstOrDefault(key => key is not null)
                     ?? (call.Arguments.IsDefaultOrEmpty && context is { Name.Length: > 0 } ? context : null),
             _ => null
@@ -1092,10 +1200,8 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
         var storage = new SemanticExpression.Field(foundBinding.Key, null, true, foundBinding.Type, evidence);
         if (foundStart == offset && FitsSlot(foundBinding.Type, access))
         {
-            // 检查宽访存是否越过当前静态字段并覆及下一个相邻静态字段（如 ldr x 跨两个 4B static int）。
-            if (ExactWidth
-                && AccessBytes > 0
-                && !(foundBinding.Type is TypeConstraint.ManagedValue && Aggregate)
+            // 检查宽访存是否越过当前静态字段并覆及下一个相邻静态字段（如 ldr x 跨两个 4B static int 或 16B aggregate 跨 8B struct）。
+            if (AccessBytes > 0
                 && SlotBytes(foundBinding.Type) is { } staticBytes
                 && staticBytes < AccessBytes)
             {
@@ -1127,10 +1233,11 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
         out string? failure)
     {
         failure = null;
-        // Il2CppArray.max_length 在 24（2020–6000 的 64 位都一样）：读它就是 C# 的 Length。
+        var layout = ArrayLayout;
+        // Il2CppArray.max_length 在 LengthOffset（64 位 24、32 位 12）：读它就是 C# 的 Length。
         // clang 向量化转浮点前常直接 `ld1 {v0.s}[k], [arr + 24]` / `ldr s0, [arr, #24]` 再 `scvtf`，
-        // 降层访问类型为 f32 / f64；位移 24 永不为浮点字段，同样是 Length。
-        if (!Aggregate && address.Terms.Length == 0 && address.Offset == ManagedArrayType.LengthOffset
+        // 降层访问类型为 f32 / f64；位移 LengthOffset 永不为浮点字段，同样是 Length。
+        if (!Aggregate && address.Terms.Length == 0 && address.Offset == layout.LengthOffset
             && access is TypeConstraint.Unknown
                 or TypeConstraint.Integer { Width: 32 or 64 }
                 or TypeConstraint.Float { Width: 32 or 64 })
@@ -1156,7 +1263,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
         }
 
         var element = ArrayAddressing.RefineValueElement(parsedElement, lookup, context);
-        if (!ArrayAddressing.TryElementStride(element, lookup, context, out var stride) || stride <= 0)
+        if (!ArrayAddressing.TryElementStride(element, lookup, context, out var stride, PointerBytes) || stride <= 0)
         {
             failure = "array-element-unknown";
             return null;
@@ -1172,20 +1279,17 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
                 return null;
             }
 
-            var summed = address.Terms
-                .Select(term => term.Scale == stride
-                    ? term.Index
-                    : new SemanticExpression.Binary(
-                        "*",
-                        term.Index,
-                        new SemanticExpression.Constant(term.Scale / stride, term.Index.Type, evidence),
-                        term.Index.Type,
-                        evidence))
-                .Aggregate((left, right) => new SemanticExpression.Binary("+", left, right, left.Type, evidence));
+            // 地址项可能混合 32 位起点和 64 位归纳变量。按每一项的位宽求和，不能只取左侧类型。
+            var summed = Sum(address.Terms.Select(term => ((SemanticExpression?)term.Index, term.Scale / stride)), 0, evidence);
             address = address with { Terms = [new ScaledTerm(summed, stride)] };
         }
 
-        var relative = address.Offset - ManagedArrayType.VectorOffset;
+        if (address.Offset < long.MinValue + layout.VectorOffset)
+        {
+            failure = "array-offset-overflow";
+            return null;
+        }
+        var relative = address.Offset - layout.VectorOffset;
         var whole = Math.DivRem(relative, stride, out var remainder);
         if (remainder < 0)
         {
@@ -1203,14 +1307,14 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             }
 
             index = new SemanticExpression.Constant(
-                (int)whole,
-                new TypeConstraint.Integer(32, Signedness.Signed, evidence),
+                whole,
+                new TypeConstraint.Integer(whole <= int.MaxValue ? 32 : 64, Signedness.Signed, evidence),
                 evidence);
         }
         else
         {
             var term = address.Terms[0];
-            if (term.Scale != stride)
+            if (term.Scale != stride || whole == long.MinValue)
             {
                 failure = "array-stride";
                 return null;
@@ -1228,8 +1332,10 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
         }
 
         var item = new SemanticExpression.ArrayElement(array, index, element, evidence);
-        // 一次比数组元素宽的标量读写（如对 byte[] 执行 str w / ldr x）跨多个连续元素，绝不是单元素 arr[i]（否则静默截断高位字节）。
-        if (!Aggregate && AccessBytes > 0 && SlotBytes(element) is { } elementBytes && AccessBytes > elementBytes)
+        // 一次比数组元素宽或跨出当前元素步长的读写（包括 Aggregate 读如 16B 读取 8B Vector2[]）：绝不是单元素 arr[i]。
+        if (AccessBytes > 0
+            && (((SlotBytes(element) ?? stride) is var elementBytes && AccessBytes > elementBytes)
+                || remainder + AccessBytes > stride))
         {
             failure = "array-access-width";
             return null;
@@ -1262,7 +1368,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
 
     /// <summary>
     /// 通用多维矩形数组 <c>T[,]</c> / <c>T[,,]</c> / …（rank ≥ 2）：
-    /// IL2CPP 2020–6000 行主序布局 <c>arr + 32 + ((((i0·L1 + i1)·L2 + i2)…)·L_{r-1} + i_{r-1})·stride</c>，其中 <c>Lk = arr.GetLength(k)</c>。
+    /// IL2CPP 2020–6000 行主序布局 <c>arr + VectorOffset + ((((i0·L1 + i1)·L2 + i2)…)·L_{r-1} + i_{r-1})·stride</c>，其中 <c>Lk = arr.GetLength(k)</c>。
     /// 按每项所乘维长度后缀集合 <c>{L_{d+1}, …, L_{r-1}}</c> 拆出各维下标（支持局部化的 <c>rowBase = i * L1</c>、负常偏移如 <c>arr[i, j - 1]</c> 及 3D+ <c>ExtraIndices</c>）。
     /// </summary>
     private SemanticExpression? ResolveMultiDimensional(
@@ -1282,13 +1388,19 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
 
         // 数组类型名不带值类型性：ObscuredInt[,] 解出来是 ref ObscuredInt。按 metadata 改回值类型，步长才对。
         var element = ArrayAddressing.RefineValueElement(parsed, lookup, context);
-        if (!ArrayAddressing.TryElementStride(element, lookup, context, out var stride) || stride <= 0)
+        if (!ArrayAddressing.TryElementStride(element, lookup, context, out var stride, PointerBytes) || stride <= 0)
         {
             failure = "array2d-element-unknown";
             return null;
         }
 
-        var relative = address.Offset - ManagedArrayType.VectorOffset;
+        if (address.Offset < long.MinValue + ArrayLayout.VectorOffset)
+        {
+            failure = "array2d-offset-overflow";
+            return null;
+        }
+
+        var relative = address.Offset - ArrayLayout.VectorOffset;
         // 欧几里得除法支持带负常偏移的下标（如 `arr[i, j - 1]` -> relative = -stride, whole = -1, within = 0）。
         var whole = Math.DivRem(relative, stride, out var within);
         if (within < 0)
@@ -1309,27 +1421,35 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             dimTerms[d] = [];
         }
 
-        foreach (var term in address.Terms)
+        var dims = new SemanticExpression[rank];
+        try
         {
-            if (term.Scale % stride != 0)
+            foreach (var term in address.Terms)
             {
-                failure = "array2d-stride";
-                return null;
+                if (term.Scale % stride != 0)
+                {
+                    failure = "array2d-stride";
+                    return null;
+                }
+
+                var count = term.Scale / stride;
+                if (!ClassifyMultiDimTerm(term.Index, count, array, rank, dimTerms, evidence, depth: 0))
+                {
+                    failure = "array2d-dim-factor";
+                    return null;
+                }
             }
 
-            var count = term.Scale / stride;
-            if (!ClassifyMultiDimTerm(term.Index, count, array, rank, dimTerms, evidence, depth: 0))
+            for (var d = 0; d < rank; d++)
             {
-                failure = "array2d-dim-factor";
-                return null;
+                var constant = d == rank - 1 ? whole : 0L;
+                dims[d] = Sum(dimTerms[d], constant, evidence);
             }
         }
-
-        var dims = new SemanticExpression[rank];
-        for (var d = 0; d < rank; d++)
+        catch (OverflowException)
         {
-            var constant = d == rank - 1 ? whole : 0L;
-            dims[d] = Sum(dimTerms[d], constant, evidence);
+            failure = "array2d-offset-overflow";
+            return null;
         }
 
         var extra = rank > 2 ? dims.Skip(2).ToImmutableArray() : ImmutableArray<SemanticExpression>.Empty;
@@ -1337,7 +1457,9 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
         {
             ExtraIndices = extra
         };
-        if (!Aggregate && AccessBytes > 0 && SlotBytes(element) is { } rectElementBytes && AccessBytes > rectElementBytes)
+        if (AccessBytes > 0
+            && (((SlotBytes(element) ?? stride) is var rectElementBytes && AccessBytes > rectElementBytes)
+                || within + AccessBytes > stride))
         {
             failure = "array2d-access-width";
             return null;
@@ -1387,7 +1509,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
         // 展开未分配的乘法和，例如 `((i * L1 + j) * L2)`（3D+ 常见霍纳形式）。
         if (unwrapped is SemanticExpression.Binary { Operator: "+" or "-" } sum)
         {
-            var rightCount = sum.Operator == "-" ? -count : count;
+            var rightCount = sum.Operator == "-" ? checked(-count) : count;
             return ClassifyMultiDimTerm(sum.Left, count, array, rank, dimTerms, evidence, depth + 1)
                 && ClassifyMultiDimTerm(sum.Right, rightCount, array, rank, dimTerms, evidence, depth + 1);
         }
@@ -1398,7 +1520,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             var right = UnwrapIndexDefinition(mul.Right);
             if (left is SemanticExpression.Binary { Operator: "+" or "-" } leftSum)
             {
-                var rightCount = leftSum.Operator == "-" ? -count : count;
+                var rightCount = leftSum.Operator == "-" ? checked(-count) : count;
                 var a = new SemanticExpression.Binary("*", leftSum.Left, mul.Right, mul.Type, evidence);
                 var b = new SemanticExpression.Binary("*", leftSum.Right, mul.Right, mul.Type, evidence);
                 return ClassifyMultiDimTerm(a, count, array, rank, dimTerms, evidence, depth + 1)
@@ -1407,7 +1529,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
 
             if (right is SemanticExpression.Binary { Operator: "+" or "-" } rightSum)
             {
-                var rightCount = rightSum.Operator == "-" ? -count : count;
+                var rightCount = rightSum.Operator == "-" ? checked(-count) : count;
                 var a = new SemanticExpression.Binary("*", mul.Left, rightSum.Left, mul.Type, evidence);
                 var b = new SemanticExpression.Binary("*", mul.Left, rightSum.Right, mul.Type, evidence);
                 return ClassifyMultiDimTerm(a, count, array, rank, dimTerms, evidence, depth + 1)
@@ -1430,7 +1552,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
 
             if (AccessPathFacts.TryInteger(factor, out var c))
             {
-                factorConst = unchecked(factorConst * c);
+                factorConst = checked(factorConst * c);
                 continue;
             }
 
@@ -1458,7 +1580,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             1 => remainder[0],
             _ => remainder.Aggregate((l, r) => new SemanticExpression.Binary("*", l, r, l.Type, evidence))
         };
-        dimTerms[targetDim].Add((combined, unchecked(count * factorConst)));
+        dimTerms[targetDim].Add((combined, checked(count * factorConst)));
         return true;
     }
 
@@ -1537,10 +1659,11 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             }
             && rest.Length <= 1)
         {
+            var layout = ArrayLayout;
             var lengthOffset = rest.Length == 1 && AccessPathFacts.TryInteger(rest[0], out var off) ? off : 0L;
             if (lengthOffset >= 0
-                && lengthOffset % ManagedArrayType.BoundsStride == 0
-                && lengthOffset / ManagedArrayType.BoundsStride is var dim && dim < rank)
+                && lengthOffset % layout.BoundsStride == 0
+                && lengthOffset / layout.BoundsStride is var dim && dim < rank)
             {
                 var bounds = boundsExpr is SemanticExpression.Local boundsLocal
                     && Definition?.Invoke(boundsLocal.Id) is { } boundsDef
@@ -1552,7 +1675,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
                         Arguments: [var owner, var boundsOffsetExpr]
                     }
                     && AccessPathFacts.TryInteger(boundsOffsetExpr, out var boundsOffset)
-                    && boundsOffset == ManagedArrayType.BoundsOffset
+                    && boundsOffset == layout.BoundsOffset
                     && AccessPathFacts.SameValue(owner, array))
                 {
                     dimensionIndex = (int)dim;
@@ -1571,29 +1694,70 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
         EvidenceSet evidence)
     {
         var int32 = new TypeConstraint.Integer(32, Signedness.Signed, evidence);
+        var int64 = new TypeConstraint.Integer(64, Signedness.Signed, evidence);
+        static SemanticExpression IntConst(
+            long value,
+            TypeConstraint.Integer int32Type,
+            TypeConstraint.Integer int64Type,
+            EvidenceSet ev) =>
+            value is >= int.MinValue and <= int.MaxValue
+                ? new SemanticExpression.Constant(unchecked((int)value), int32Type, ev)
+                : new SemanticExpression.Constant(value, int64Type, ev);
+
         SemanticExpression? total = null;
         foreach (var (factor, count) in parts)
         {
             if (factor is null)
             {
-                constant += count;
+                constant = checked(constant + count);
                 continue;
             }
 
-            SemanticExpression part = count == 1
-                ? factor
-                : new SemanticExpression.Binary("*", factor, new SemanticExpression.Constant(count, int32, evidence), int32, evidence);
-            total = total is null ? part : new SemanticExpression.Binary("+", total, part, int32, evidence);
+            SemanticExpression part;
+            if (count == 1)
+            {
+                part = factor;
+            }
+            else
+            {
+                var countExpr = IntConst(count, int32, int64, evidence);
+                var partType = countExpr.Type is TypeConstraint.Integer { Width: 64 }
+                    || factor.Type is TypeConstraint.Integer { Width: 64 }
+                    ? int64
+                    : int32;
+                part = new SemanticExpression.Binary("*", factor, countExpr, partType, evidence);
+            }
+
+            if (total is null)
+            {
+                total = part;
+            }
+            else
+            {
+                var sumType = total.Type is TypeConstraint.Integer { Width: 64 }
+                    || part.Type is TypeConstraint.Integer { Width: 64 }
+                    ? int64
+                    : int32;
+                total = new SemanticExpression.Binary("+", total, part, sumType, evidence);
+            }
         }
 
         if (total is null)
         {
-            return new SemanticExpression.Constant(constant, int32, evidence);
+            return IntConst(constant, int32, int64, evidence);
         }
 
-        return constant == 0
-            ? total
-            : new SemanticExpression.Binary("+", total, new SemanticExpression.Constant(constant, int32, evidence), int32, evidence);
+        if (constant == 0)
+        {
+            return total;
+        }
+
+        var constExpr = IntConst(constant, int32, int64, evidence);
+        var finalType = total.Type is TypeConstraint.Integer { Width: 64 }
+            || constExpr.Type is TypeConstraint.Integer { Width: 64 }
+            ? int64
+            : int32;
+        return new SemanticExpression.Binary("+", total, constExpr, finalType, evidence);
     }
 
     /// <summary>值类型 <paramref name="owner"/> 里字段 <paramref name="name"/> 的起点（未装箱坐标）；找不到为 null。</summary>
@@ -1656,7 +1820,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             var width = binding.Type switch
             {
                 TypeConstraint.ManagedValue { Type: var inner } => lookup.UnboxedInstanceSize(inner, context),
-                _ => FrameSlotPromotion.Width(binding.Type)
+                _ => JointSolver.UnifiedMemoryFacts.Width(binding.Type)
             };
             return width is > 0 ? (offset, width.Value) : null;
         }
@@ -1684,7 +1848,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
                 var fieldWidth = binding.Type switch
                 {
                     TypeConstraint.ManagedValue { Type: var inner } => lookup.UnboxedInstanceSize(inner, context),
-                    _ => FrameSlotPromotion.Width(binding.Type)
+                    _ => JointSolver.UnifiedMemoryFacts.Width(binding.Type)
                 };
                 if (fieldWidth is not { } known || known <= 0 || cursor + known > end)
                 {
@@ -1724,7 +1888,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
         {
             var width = direct.Type is TypeConstraint.ManagedValue { Type: var inner }
                 ? lookup.UnboxedInstanceSize(inner, context)
-                : FrameSlotPromotion.Width(direct.Type);
+                : JointSolver.UnifiedMemoryFacts.Width(direct.Type);
             return width is > 0 ? (direct, offset, width.Value) : null;
         }
 
@@ -1743,7 +1907,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             {
                 var width = before.Type is TypeConstraint.ManagedValue { Type: var inner }
                     ? lookup.UnboxedInstanceSize(inner, context)
-                    : FrameSlotPromotion.Width(before.Type);
+                    : JointSolver.UnifiedMemoryFacts.Width(before.Type);
                 if (width is > 0 && probe + width.Value > offset)
                 {
                     return (before, probe, width.Value);
@@ -1780,28 +1944,42 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
         return true;
     }
 
-    /// <summary>值类型最后一个字段的尾（尾部填充不算）；说不清时是 <see cref="long.MaxValue"/>。</summary>
-    public long UsedExtent(TypeKey owner)
+    /// <summary>值类型最后一个字段的尾（尾部填充不算）；说不清或出现递归环时是 <see cref="long.MaxValue"/>。</summary>
+    public long UsedExtent(TypeKey owner) => UsedExtentCore(owner, [], 0);
+
+    private long UsedExtentCore(TypeKey owner, HashSet<TypeKey> active, int depth)
     {
-        if (lookup.UnboxedInstanceSize(owner, context) is not { } size || size <= 0)
+        if (depth > MaxNesting || !active.Add(owner))
         {
             return long.MaxValue;
         }
 
-        for (var offset = size - 1L; offset >= 0; offset--)
+        try
         {
-            if (lookup.FindInstanceField(owner, offset, context) is { } binding)
+            if (lookup.UnboxedInstanceSize(owner, context) is not { } size || size <= 0)
             {
-                var width = binding.Type switch
-                {
-                    TypeConstraint.ManagedValue { Type: var inner } => UsedExtent(inner),
-                    _ => FrameSlotPromotion.Width(binding.Type) ?? long.MaxValue
-                };
-                return width == long.MaxValue ? width : offset + width;
+                return long.MaxValue;
             }
-        }
 
-        return size;
+            for (var offset = size - 1L; offset >= 0; offset--)
+            {
+                if (lookup.FindInstanceField(owner, offset, context) is { } binding)
+                {
+                    var width = binding.Type switch
+                    {
+                        TypeConstraint.ManagedValue { Type: var inner } => UsedExtentCore(inner, active, depth + 1),
+                        _ => JointSolver.UnifiedMemoryFacts.Width(binding.Type) ?? long.MaxValue
+                    };
+                    return width == long.MaxValue ? width : offset + width;
+                }
+            }
+
+            return size;
+        }
+        finally
+        {
+            active.Remove(owner);
+        }
     }
 
     /// <summary><see cref="LeavesInSpan"/> 带上每段的位置。</summary>
@@ -1835,7 +2013,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             if (lookup.FindInstanceField(owner, probe, context) is { } before)
             {
                 if (before.Type is not TypeConstraint.ManagedValue
-                    && FrameSlotPromotion.Width(before.Type) is { } beforeWidth
+                    && JointSolver.UnifiedMemoryFacts.Width(before.Type) is { } beforeWidth
                     && probe + beforeWidth > start)
                 {
                     return null;
@@ -1863,7 +2041,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             if (member is null && lookup.InstanceFieldsAt(owner, cursor, context) is { Count: >= 1 } overlapping)
             {
                 var widths = overlapping
-                    .Select(field => (Field: field, Width: field.Type is TypeConstraint.ManagedValue { Type: var inner } ? lookup.UnboxedInstanceSize(inner, context) : FrameSlotPromotion.Width(field.Type)))
+                    .Select(field => (Field: field, Width: field.Type is TypeConstraint.ManagedValue { Type: var inner } ? lookup.UnboxedInstanceSize(inner, context) : JointSolver.UnifiedMemoryFacts.Width(field.Type)))
                     .Where(item => item.Width is > 0)
                     .ToList();
                 if (widths.Count != overlapping.Count)
@@ -1885,7 +2063,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
                 {
                     TypeConstraint.ManagedValue { Type: var inner } => lookup.UnboxedInstanceSize(inner, context)
                         ?? (lookup is IValueTypePartLookup nestedHfa ? HomogeneousFloatSize(inner, nestedHfa) : null),
-                    _ => FrameSlotPromotion.Width(binding.Type)
+                    _ => JointSolver.UnifiedMemoryFacts.Width(binding.Type)
                 };
                 if (fieldWidth is not { } known || known <= 0)
                 {
@@ -1985,7 +2163,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             var fieldWidth = entry.Type switch
             {
                 TypeConstraint.ManagedValue { Type: var inner } => lookup.UnboxedInstanceSize(inner, context),
-                _ => FrameSlotPromotion.Width(entry.Type)
+                _ => JointSolver.UnifiedMemoryFacts.Width(entry.Type)
             };
             if (fieldWidth is not (> 0 and var known))
             {
@@ -2096,7 +2274,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
                 // 枚举只有一个实例字段 value__（编译器生成）：整数访问读写的就是这颗枚举值本身，
                 // 源码是 `x.Kind`，不是 `x.Kind.value__`。
                 if (lookup.FindInstanceField(inner, 0, context) is { Key.Name: "value__", Type: var underlying }
-                    && AccessPathTyping.Fits(underlying, access))
+                    && AccessPathTyping.Fits(underlying, access, PointerBytes))
                 {
                     return field;
                 }
@@ -2141,7 +2319,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
                 foreach (var (candidate, candidateStart, candidateType) in alternatives.Prepend((enclosing, start, nested)))
                 {
                     var attempt = ResolveField(Outer(candidate, candidateStart), candidateType, offset - candidateStart, access, evidence, nesting + 1, out var attemptFailure);
-                    if (attempt is not null && AccessPathTyping.Fits(attempt.Type, access))
+                    if (attempt is not null && AccessPathTyping.Fits(attempt.Type, access, PointerBytes))
                     {
                         failure = attemptFailure;
                         return attempt;
@@ -2243,7 +2421,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
                         AccessWidth(access),
                         candidate.Key.Name));
                 var attempt = ResolveField(outer, nested, 0, access, evidence, nesting + 1, out _);
-                if (attempt is not SemanticExpression.Field attemptField || !AccessPathTyping.Fits(attemptField.Type, access))
+                if (attempt is not SemanticExpression.Field attemptField || !AccessPathTyping.Fits(attemptField.Type, access, PointerBytes))
                 {
                     continue;
                 }
@@ -2294,7 +2472,7 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
 
         foreach (var (fieldStart, field) in fields)
         {
-            if (field.Key.Equals(first.Key)
+            if (FieldKey.TokenCompatibleEquals(field.Key, first.Key)
                 || fieldStart > offset
                 || field.Type is not TypeConstraint.ManagedValue { Type: { } type }
                 || lookup.UnboxedInstanceSize(type, context) is not { } size
@@ -2438,25 +2616,61 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
         }
 
         var i32 = new TypeConstraint.Integer(32, Signedness.Signed, evidence);
+        var i64 = new TypeConstraint.Integer(64, Signedness.Signed, evidence);
+        static SemanticExpression IntConst(
+            long value,
+            TypeConstraint.Integer int32Type,
+            TypeConstraint.Integer int64Type,
+            EvidenceSet ev) =>
+            value is >= int.MinValue and <= int.MaxValue
+                ? new SemanticExpression.Constant(unchecked((int)value), int32Type, ev)
+                : new SemanticExpression.Constant(value, int64Type, ev);
+
         SemanticExpression? indexExpr = null;
         foreach (var term in address.Terms)
         {
             var factor = term.Scale / elemSize;
-            SemanticExpression piece = factor == 1
-                ? term.Index
-                : new SemanticExpression.Binary("*", term.Index, new SemanticExpression.Constant(factor, i32, evidence), i32, evidence);
-            indexExpr = indexExpr is null
-                ? piece
-                : new SemanticExpression.Binary("+", indexExpr, piece, i32, evidence);
+            SemanticExpression piece;
+            if (factor == 1)
+            {
+                piece = term.Index;
+            }
+            else
+            {
+                var factorConst = IntConst(factor, i32, i64, evidence);
+                var pieceType = term.Index.Type is TypeConstraint.Integer { Width: 64 }
+                    || factorConst.Type is TypeConstraint.Integer { Width: 64 }
+                    ? i64
+                    : i32;
+                piece = new SemanticExpression.Binary("*", term.Index, factorConst, pieceType, evidence);
+            }
+
+            if (indexExpr is null)
+            {
+                indexExpr = piece;
+            }
+            else
+            {
+                var sumType = indexExpr.Type is TypeConstraint.Integer { Width: 64 }
+                    || piece.Type is TypeConstraint.Integer { Width: 64 }
+                    ? i64
+                    : i32;
+                indexExpr = new SemanticExpression.Binary("+", indexExpr, piece, sumType, evidence);
+            }
         }
 
         if (baseOffset > 0 && indexExpr is not null)
         {
+            var baseConst = IntConst(baseOffset / elemSize, i32, i64, evidence);
+            var finalType = indexExpr.Type is TypeConstraint.Integer { Width: 64 }
+                || baseConst.Type is TypeConstraint.Integer { Width: 64 }
+                ? i64
+                : i32;
             indexExpr = new SemanticExpression.Binary(
                 "+",
                 indexExpr,
-                new SemanticExpression.Constant((int)(baseOffset / elemSize), i32, evidence),
-                i32,
+                baseConst,
+                finalType,
                 evidence);
         }
 
@@ -2465,11 +2679,210 @@ internal sealed class AccessPathResolver(IInstanceFieldLookup lookup, TypeKey? c
             : new SemanticExpression.ArrayElement(bufferExpr, indexExpr, elemType, evidence);
     }
 
+    private static bool TryExtractContiguousBufferElement(TypeConstraint? containerType, out TypeKey elementKey)
+    {
+        elementKey = default;
+        if (containerType is not TypeConstraint.ManagedValue { Type: var key })
+        {
+            return false;
+        }
+
+        var normalized = PrintedGenericTypeKeys.TryParse(key, out var parsed) ? parsed : key;
+        if ((ArrayAddressing.IsSpanType(normalized) || ArrayAddressing.IsNativeArrayValue(new TypeConstraint.ManagedValue(normalized, EvidenceSet.Empty)))
+            && normalized.Arguments is [var elem]
+            && AbiTypeKeys.IsFullyBound(elem))
+        {
+            elementKey = elem;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryExtractByReferenceElement(TypeKey byRefKey, out TypeKey elementKey)
+    {
+        elementKey = default;
+        var normalized = PrintedGenericTypeKeys.TryParse(byRefKey, out var parsed) ? parsed : byRefKey;
+        if (ArrayAddressing.IsByReferenceType(normalized)
+            && normalized.Arguments is [var elem]
+            && AbiTypeKeys.IsFullyBound(elem))
+        {
+            elementKey = elem;
+            return true;
+        }
+
+        return false;
+    }
+
+    private TypeConstraint ContiguousElementConstraint(TypeKey key, EvidenceSet evidence)
+    {
+        if (key.Namespace == "System")
+        {
+            switch (key.Name)
+            {
+                case "Byte": return new TypeConstraint.Integer(8, Signedness.Unsigned, evidence);
+                case "SByte": return new TypeConstraint.Integer(8, Signedness.Signed, evidence);
+                case "Int16": return new TypeConstraint.Integer(16, Signedness.Signed, evidence);
+                case "UInt16": return new TypeConstraint.Integer(16, Signedness.Unsigned, evidence);
+                case "Char": return new TypeConstraint.Integer(16, Signedness.Unsigned, evidence, IsCharacter: true);
+                case "Int32": return new TypeConstraint.Integer(32, Signedness.Signed, evidence);
+                case "UInt32": return new TypeConstraint.Integer(32, Signedness.Unsigned, evidence);
+                case "Int64": return new TypeConstraint.Integer(64, Signedness.Signed, evidence);
+                case "UInt64": return new TypeConstraint.Integer(64, Signedness.Unsigned, evidence);
+                case "Single": return new TypeConstraint.Float(32, evidence);
+                case "Double": return new TypeConstraint.Float(64, evidence);
+                case "Boolean": return new TypeConstraint.Integer(1, Signedness.Unsigned, evidence);
+            }
+        }
+
+        return lookup.IsValueType(key, context) == false
+            ? new TypeConstraint.ManagedReference(key, evidence)
+            : new TypeConstraint.ManagedValue(key, evidence);
+    }
+
+    private SemanticExpression? ResolveContiguousElementBuffer(
+        SemanticExpression container,
+        TypeKey elementKey,
+        LinearAddress address,
+        TypeConstraint access,
+        EvidenceSet evidence,
+        out string? failure)
+    {
+        failure = null;
+        var element = ArrayAddressing.RefineValueElement(ContiguousElementConstraint(elementKey, evidence), lookup, context);
+        if (!ArrayAddressing.TryElementStride(element, lookup, context, out var stride, PointerBytes) || stride <= 0)
+        {
+            failure = "buffer-element-unknown";
+            return null;
+        }
+
+        if (address.Terms.Length > 1)
+        {
+            if (address.Terms.Any(term => term.Scale <= 0 || term.Scale % stride != 0))
+            {
+                failure = "buffer-multi-term";
+                return null;
+            }
+
+            var summed = Sum(address.Terms.Select(term => ((SemanticExpression?)term.Index, term.Scale / stride)), 0, evidence);
+            address = address with { Terms = [new ScaledTerm(summed, stride)] };
+        }
+
+        var whole = Math.DivRem(address.Offset, stride, out var remainder);
+        if (remainder < 0)
+        {
+            whole -= 1;
+            remainder += stride;
+        }
+
+        SemanticExpression index;
+        if (address.Terms.Length == 0)
+        {
+            if (whole < 0)
+            {
+                failure = "buffer-negative-index";
+                return null;
+            }
+
+            index = new SemanticExpression.Constant(
+                whole <= int.MaxValue ? (object)(int)whole : whole,
+                new TypeConstraint.Integer(whole <= int.MaxValue ? 32 : 64, Signedness.Signed, evidence),
+                evidence);
+        }
+        else
+        {
+            var term = address.Terms[0];
+            if (term.Scale != stride || whole == long.MinValue)
+            {
+                failure = "buffer-stride";
+                return null;
+            }
+
+            index = whole == 0
+                ? term.Index
+                : new SemanticExpression.Binary(
+                    whole > 0 ? "+" : "-",
+                    term.Index,
+                    new SemanticExpression.Constant(Math.Abs(whole), term.Index.Type, evidence),
+                    term.Index.Type,
+                    evidence);
+        }
+
+        var item = new SemanticExpression.ArrayElement(container, index, element, evidence);
+        if (AccessBytes > 0
+            && (((SlotBytes(element) ?? stride) is var elementBytes && AccessBytes > elementBytes)
+                || remainder + AccessBytes > stride))
+        {
+            failure = "buffer-access-width";
+            return null;
+        }
+
+        if (remainder == 0 && FitsSlot(element, access))
+        {
+            return item;
+        }
+
+        if (element is TypeConstraint.ManagedValue { Type: { } valueType }
+            && (remainder != 0 || access is not TypeConstraint.Unknown))
+        {
+            return ResolveField(item, valueType, remainder, access, evidence, 1, out failure);
+        }
+
+        if (element is TypeConstraint.ManagedValue { Type: { } narrowed } && NarrowerThan(narrowed))
+        {
+            return LeafOfWidth(ResolveField(item, narrowed, 0, access, evidence, 1, out failure), ref failure);
+        }
+
+        if (element is TypeConstraint.ManagedValue { Type: { } entire } && remainder == 0 && WholeWidth(entire))
+        {
+            return item;
+        }
+
+        failure = remainder == 0 ? "buffer-access-type" : "buffer-interior";
+        return null;
+    }
+
+    private SemanticExpression? ResolveByReferenceTarget(
+        SemanticExpression byRefExpr,
+        TypeKey byRefKey,
+        TypeKey elementKey,
+        LinearAddress address,
+        TypeConstraint access,
+        EvidenceSet evidence,
+        out string? failure)
+    {
+        failure = null;
+        var element = ArrayAddressing.RefineValueElement(ContiguousElementConstraint(elementKey, evidence), lookup, context);
+        if (!ArrayAddressing.TryElementStride(element, lookup, context, out var stride, PointerBytes) || stride <= 0)
+        {
+            failure = "byref-stride";
+            return null;
+        }
+
+        var elemByRef = new TypeConstraint.ManagedByRef(elementKey, evidence);
+        var valueField = new SemanticExpression.Field(new FieldKey(byRefKey, "Value"), byRefExpr, false, elemByRef, evidence);
+        if (address.Terms.Length == 0 && address.Offset == 0)
+        {
+            if (FitsSlot(element, access))
+            {
+                return valueField with { Type = element };
+            }
+
+            if (element is TypeConstraint.ManagedValue { Type: { } vt })
+            {
+                return ResolveField(valueField, vt, 0, access, evidence, 1, out failure);
+            }
+        }
+
+        failure = "byref-indexed";
+        return null;
+    }
+
     private int AccessWidth(TypeConstraint access) => access switch
     {
         TypeConstraint.Integer { Width: > 0 } integer => (integer.Width + 7) / 8,
         TypeConstraint.Float { Width: > 0 } real => (real.Width + 7) / 8,
-        TypeConstraint.ManagedReference or TypeConstraint.NativePointer or TypeConstraint.FunctionPointer => 8,
+        TypeConstraint.ManagedReference or TypeConstraint.NativePointer or TypeConstraint.FunctionPointer => PointerBytes,
         TypeConstraint.ManagedValue { Type: { } key } => lookup.UnboxedInstanceSize(key, context) ?? 0,
         TypeConstraint.Enum { Underlying.Width: > 0 } enumeration => (enumeration.Underlying.Width + 7) / 8,
         _ => 0

@@ -17,7 +17,7 @@ public static class NativeMethodCatalog
         IReadOnlyDictionary<ulong, ScriptMethodRecord> AdjustorThunks);
 
     public static NativeDiscoveryResult Synthesize(
-        ElfImage image,
+        IBinaryImage image,
         GlobalMetadata metadata,
         FactDb facts)
     {
@@ -100,7 +100,8 @@ public static class NativeMethodCatalog
                     token,
                     module.Name)
                 {
-                    MethodDefinitionIndex = entry.Method.Index
+                    MethodDefinitionIndex = entry.Method.Index,
+                    SeparatorIndex = ownerName.Length
                 };
                 synthesized.Add(record);
                 byAssemblyAndTokenRecord[(module.Name, token)] = record;
@@ -123,7 +124,7 @@ public static class NativeMethodCatalog
     /// 映射到其对应的托管方法记录（供调用目标解析器直接识别）。
     /// </summary>
     public static IReadOnlyDictionary<ulong, ScriptMethodRecord> ReadAdjustorThunks(
-        ElfImage image,
+        IBinaryImage image,
         FactDb facts,
         IEnumerable<ScriptMethodRecord> knownMethods)
     {
@@ -150,7 +151,7 @@ public static class NativeMethodCatalog
     }
 
     private static void ReadModuleAdjustorThunks(
-        ElfImage image,
+        IBinaryImage image,
         CodeGenModule module,
         Dictionary<(string Assembly, uint Token), ScriptMethodRecord> byAssemblyAndToken,
         Dictionary<ulong, ScriptMethodRecord> thunks)

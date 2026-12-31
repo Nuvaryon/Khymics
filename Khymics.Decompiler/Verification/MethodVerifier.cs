@@ -43,18 +43,22 @@ public static class MethodVerifier
     public static MethodVerificationMetrics Verify(MachineMethod method, StructuredMethod? structured)
     {
         var baseline = Verify(method);
-        if (structured is null)
+        if (structured is null || structured.EdgeCoverage is null)
         {
-            return baseline;
+            return baseline with
+            {
+                CoveredControlFlowEdges = 0,
+                HasSilentEdgeLoss = baseline.HasSilentEdgeLoss || baseline.ControlFlowEdges > 0
+            };
         }
 
-        var structuredComplete = structured.EdgeCoverage?.IsComplete == true;
+        var structuredComplete = structured.EdgeCoverage.IsComplete;
         var hasSilentLoss = baseline.HasSilentEdgeLoss || (!structuredComplete && baseline.ControlFlowEdges > 0);
         var covered = structuredComplete
             ? baseline.CoveredControlFlowEdges
             : Math.Min(
                 Math.Max(0, baseline.ControlFlowEdges - 1),
-                Math.Min(baseline.CoveredControlFlowEdges, structured.EdgeCoverage?.CoveredEdges.Length ?? 0));
+                Math.Min(baseline.CoveredControlFlowEdges, structured.EdgeCoverage.CoveredEdges.Length));
         return baseline with
         {
             CoveredControlFlowEdges = covered,

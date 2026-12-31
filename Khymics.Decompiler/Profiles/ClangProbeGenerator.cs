@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using Khymics.Decompiler.Model;
 
 namespace Khymics.Decompiler.Profiles;
 
@@ -26,29 +27,69 @@ public sealed class ClangProbeGenerator
         string leafDirectory,
         string sourcePath,
         string outputPath,
-        string compiler = "clang++")
+        string compiler = "clang++") =>
+        Generate(profile, leafDirectory, sourcePath, outputPath, compiler, abiSpec: null, targetTriple: null);
+
+    public ClangProbeArtifact Generate(
+        SourceProfileBundle profile,
+        string leafDirectory,
+        string sourcePath,
+        string outputPath,
+        string compiler,
+        TargetAbiSpec? abiSpec,
+        string? targetTriple = null)
     {
         var leaf = Path.GetFullPath(leafDirectory);
         var probeSource = Path.GetFullPath(sourcePath);
         var probeOutput = Path.GetFullPath(outputPath);
         var source = BuildSource(profile, leaf);
+        var arguments = new List<string>();
+        var resolvedTriple = targetTriple ?? DefaultTriple(abiSpec);
+        if (!string.IsNullOrWhiteSpace(resolvedTriple))
+        {
+            arguments.Add("-target");
+            arguments.Add(resolvedTriple);
+        }
+        else if (abiSpec is { PointerSize: 4 })
+        {
+            arguments.Add("-m32");
+        }
+
+        arguments.AddRange(
+        [
+            "-std=c++17",
+            "-Wno-invalid-offsetof",
+            "-I",
+            leaf,
+            probeSource,
+            "-o",
+            probeOutput
+        ]);
         var command = new ClangProbeCommand(
             SourceProfileSchemas.ProbeCommand,
             compiler,
             leaf,
             probeSource,
             probeOutput,
-            [
-                "-std=c++17",
-                "-Wno-invalid-offsetof",
-                "-I",
-                leaf,
-                probeSource,
-                "-o",
-                probeOutput
-            ]);
+            arguments);
         return new(source, command);
     }
+
+    private static string? DefaultTriple(TargetAbiSpec? spec) => spec?.Abi.CallingConvention switch
+    {
+        "AAPCS64" => "aarch64-linux-gnu",
+        "AppleARM64" => "arm64-apple-darwin",
+        "WinARM64" => "aarch64-pc-windows-msvc",
+        "AAPCS32" => "armv7a-linux-androideabi",
+        "Win64" => "x86_64-pc-windows-msvc",
+        "SysV_x64" => "x86_64-linux-gnu",
+        "x86_cdecl" or "x86_stdcall" => spec.Int64AlignmentBytes == 8
+            ? "i686-pc-windows-msvc"
+            : "i686-linux-gnu",
+        "RV64_LP64D" => "riscv64-linux-gnu",
+        "RV32_ILP32D" => "riscv32-linux-gnu",
+        _ => null
+    };
 
     private static string BuildSource(
         SourceProfileBundle profile,

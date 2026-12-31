@@ -2,42 +2,43 @@ using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using Khymics.Decompiler.Binary;
 using Khymics.Decompiler.Disassembly;
+using Khymics.Decompiler.Ir;
+using Khymics.Decompiler.Model;
 using Khymics.Decompiler.Semantics;
 
 namespace Khymics.Decompiler.Pipeline;
 
 /// <summary>
-/// 按机器码判被调函数读不读它入口栈上的实参区（AAPCS64 的 NSAA 区，相对入口 sp 的 [offset, offset + size)）。
+/// 按机器码判被调函数读不读它入口栈上的实参区（相对入口 sp 的 [offset, offset + size)）。
 ///
-/// 从入口顺着控制流往下走，带着 sp 和「由 sp 算出来的寄存器」（帧指针 <c>mov x29, sp</c>、大帧里的公共基址 <c>add x8, sp, #0x1000</c>）
-/// 相对入口 sp 的偏移；没由 sp 算出来的寄存器（省略帧指针的代码里 x29 也是）是普通指针，经它的访存不在本帧上。
+/// 从入口顺着控制流往下走，带着 sp 和「由 sp 算出来的寄存器」相对入口 sp 的偏移；
 /// 以这些寄存器为基址的读落进这一段就是读了；把指向入参区（偏移 ≥ 0）的地址算进寄存器也算读（取址交给调用、<c>memcpy</c> 的源）。
-/// 派生寄存器拿去做别的运算（按下标算地址）说不清落在哪，也算读。
-/// <c>bl</c> / <c>blr</c> 时 sp 已经低于入口（开了帧），被调方的入参区在本帧里，够不着这一段；sp 还在入口时被调方读的就是这一段，当读了。
-/// 调用之后 x0–x18 不再是原来的值。<c>b</c> 接着往目标走（尾调用的被调方读的就是这一段）。抛异常从调用点进落地点：调用点落在
-/// LSDA 的调用点区间里，就带着调用时的状态再从落地点走一遍。
-/// 被调方已证不返回（<see cref="NoReturnAnalysis"/>）时调用之后没有下一条：编译器在那里不放收尾，紧跟着的是别的函数，不能接着走。
-/// 走到 ABI 声明为不返回的导入（<c>__cxa_throw</c>、<c>abort</c>、<c>__stack_chk_fail</c>……）的 PLT 桩也到此为止：那几个函数的原型是 ABI 定的，
-/// 实参全在寄存器里，不读栈传实参。
-/// 间接跳转、sp 改成算不出的值、解不出的指令、指令看多了：都当读了。答案只在「哪条路都没读」时为 false。
-///
-/// 只按编码与 LSDA 判，不看 Unity 版本、方法名。
+/// 调用之后调用方保存的寄存器（AAPCS64 为 <c>x0–x18</c> 与 <c>x30</c>）不再是原来的值。
+/// 底层读取经 <see cref="IBinaryImage"/>（兼容 ELF / PE / Mach-O）并支持 AArch64 与 ARM32 / x64 变长指令解码。
 /// </summary>
 internal sealed class ElfEntryStackArgumentUse(
-    ElfImage image,
+    IBinaryImage image,
     IInstructionDecoder decoder,
     IExceptionRegionProvider? exceptionRegions,
     IReadOnlyDictionary<ulong, NoReturnProof>? noReturn = null,
     int maximumInstructions = 16384,
-    Func<ulong, int?>? incomingStackSize = null) : IEntryStackArgumentUse
+    Func<ulong, int?>? incomingStackSize = null,
+    TargetAbiDescriptor? abi = null,
+    IInstructionFlowClassifier? flowClassifier = null) : IEntryStackArgumentUse
 {
     private const int StackPointer = 31;
 
-    /// <summary>一次解码多少条（按地址缓存；数据混在代码里时 capstone 在那里停下，下次从下一处再解）。</summary>
-    private const int DecodeChunk = 32;
+    /// <summary>一次解码多少字节（按地址缓存；数据混在代码里时解码器在那里停下，下次从下一处再解）。</summary>
+    private const int DecodeBytesChunk = 64;
 
-    private readonly ElfImage _image = image ?? throw new ArgumentNullException(nameof(image));
+    private const int JumpTableWindow = 24;
+
+    private readonly IBinaryImage _image = image ?? throw new ArgumentNullException(nameof(image));
     private readonly IInstructionDecoder _decoder = decoder ?? throw new ArgumentNullException(nameof(decoder));
+    private readonly TargetAbiDescriptor _abi = abi ?? TargetAbiDescriptor.For(
+        TargetAbiSpec.From(image.Format, image.Architecture, image.IsLittleEndian).Abi);
+    private readonly IInstructionFlowClassifier? _flowClassifier = flowClassifier
+        ?? MachineAnalysisBackendRegistry.TryGetFlowClassifier(image.Architecture);
     private readonly ConcurrentDictionary<ulong, DecodedInstruction?> _instructions = new();
     private readonly ConcurrentDictionary<(ulong Target, int Offset, int Size), bool> _answers = new();
 
@@ -66,7 +67,9 @@ internal sealed class ElfEntryStackArgumentUse(
     public bool ReadsIncoming(ulong target, int offset, int size) =>
         offset < 0 || size <= 0 || _answers.GetOrAdd((target, offset, size), key =>
         {
-            var reads = Scan(key.Target, key.Offset, key.Size, out var why);
+            var reads = _abi.Architecture == TargetArchitecture.Arm64
+                ? Scan(key.Target, key.Offset, key.Size, out var why)
+                : ScanGeneric(key.Target, key.Offset, key.Size, out why);
             if (s_trace)
             {
                 Console.Error.WriteLine($"[stack-arg-use] 0x{key.Target:X} [{key.Offset}, {key.Offset + key.Size}) 读={reads} {why}");
@@ -111,12 +114,19 @@ internal sealed class ElfEntryStackArgumentUse(
                 }
 
                 var mnemonic = instruction.NormalizedMnemonic;
+                var killed = false;
                 var next = Memory(instruction) is { } memory
-                    ? Access(instruction, mnemonic, memory, state, offset, size, out why)
+                    ? Access(instruction, mnemonic, memory, state, offset, size, out killed, out why)
                     : Arithmetic(instruction, mnemonic, word, state, out why);
                 if (next is null)
                 {
                     return true;
+                }
+
+                // 该路径上对 [offset, offset + size) 做了完整覆盖写（如尾调用前覆写入参区），调用方传入的值在此路径上彻底死亡。
+                if (killed)
+                {
+                    break;
                 }
 
                 state = next;
@@ -146,8 +156,8 @@ internal sealed class ElfEntryStackArgumentUse(
                             return true;
                         }
 
-                        // 调用把 x0–x18 换掉了（AAPCS64 调用方保存），被调方保存的还是原值。
-                        state = state with { Derived = state.Derived.RemoveRange(state.Derived.Keys.Where(register => register <= 18)) };
+                        // 调用把 caller-saved 寄存器换掉了（AAPCS64 x0–x18 与 x30/LR 均会被 bl/blr 改写），被调方保存的还是原值。
+                        state = state with { Derived = state.Derived.RemoveRange(state.Derived.Keys.Where(register => register <= 18 || register == 30)) };
                         foreach (var landingPad in LandingPads(entries, address))
                         {
                             pending.Push((landingPad, state));
@@ -161,6 +171,16 @@ internal sealed class ElfEntryStackArgumentUse(
                         address = instruction.NextAddress;
                         continue;
                     case "br" or "braa" or "braaz" or "brab" or "brabz":
+                        if (mnemonic == "br" && JumpTableTargets(entry, address) is { Count: > 0 } switchTargets)
+                        {
+                            foreach (var switchTarget in switchTargets)
+                            {
+                                pending.Push((switchTarget, state));
+                            }
+
+                            break;
+                        }
+
                         why = $"间接跳转@0x{address:X}";
                         return true;
                     case "cbz" or "cbnz" or "tbz" or "tbnz" when instruction.BranchTarget is { } conditional:
@@ -192,6 +212,33 @@ internal sealed class ElfEntryStackArgumentUse(
         return false;
     }
 
+    private IReadOnlyList<ulong>? JumpTableTargets(ulong entry, ulong branch)
+    {
+        if (branch < entry)
+        {
+            return null;
+        }
+
+        var start = branch - entry >= (JumpTableWindow - 1) * 4UL ? branch - (JumpTableWindow - 1) * 4UL : entry;
+        ImmutableArray<DecodedInstruction> window;
+        try
+        {
+            window = _decoder.Decode(_image.ReadBytes(start, checked((int)(branch + 4 - start))).Span, start).Instructions;
+        }
+        catch (InvalidDataException)
+        {
+            return null;
+        }
+
+        if (window.IsDefaultOrEmpty || window[^1].Address != branch)
+        {
+            return null;
+        }
+
+        var table = Arm64JumpTableResolver.TryResolve(_image, window, new MethodBoundary(entry, entry + (1UL << 20)));
+        return table is null ? null : [.. table.Cases.Select(item => item.Target).Distinct()];
+    }
+
     /// <summary>
     /// 访存：基址是 sp 或派生寄存器时按偏移判这次读落没落进这一段，回写更新基址；读进来的寄存器不再是派生的。
     /// 下标寄存器是派生的（按下标访问栈上的数组）说不清落在哪。
@@ -203,8 +250,10 @@ internal sealed class ElfEntryStackArgumentUse(
         State state,
         int offset,
         int size,
+        out bool killed,
         out string why)
     {
+        killed = false;
         why = string.Empty;
         var (operand, postIncrement) = memory;
         if (operand.Index is { } index && TryDerivation(index, state, out _))
@@ -231,6 +280,13 @@ internal sealed class ElfEntryStackArgumentUse(
                     why = $"读@0x{instruction.Address:X} {instruction.Mnemonic} {instruction.OperandText}";
                     return null;
                 }
+            }
+            else if (address.Lo == address.Hi
+                && StoreKillSize(instruction, mnemonic) is > 0 and var storeWidth
+                && address.Lo <= offset
+                && address.Hi + storeWidth >= offset + size)
+            {
+                killed = true;
             }
 
             if (operand.WriteBack || operand.PostIndexed)
@@ -486,6 +542,32 @@ internal sealed class ElfEntryStackArgumentUse(
         return pair ? element * 2 : element;
     }
 
+    /// <summary>无条件纯存储指令精确覆写的字节宽度（排除条件独占 stxr/stxp 与读-改-写原子指令）。</summary>
+    private static int StoreKillSize(DecodedInstruction instruction, string mnemonic)
+    {
+        var isPair = mnemonic is "stp" or "stnp";
+        var isSingle = mnemonic is "str" or "stur" or "strb" or "sturb" or "strh" or "sturh" or "stlr" or "stlrb" or "stlrh";
+        if (!isPair && !isSingle)
+        {
+            return 0;
+        }
+
+        var element = mnemonic switch
+        {
+            _ when mnemonic.EndsWith('b') => 1,
+            _ when mnemonic.EndsWith('h') => 2,
+            _ => instruction.Operands.FirstOrDefault(operand => operand.Kind == OperandKind.Register)?.Register?.Width is > 0 and var bits
+                ? Math.Max(1, bits / 8)
+                : 0
+        };
+        if (element <= 0)
+        {
+            return 0;
+        }
+
+        return isPair ? element * 2 : element;
+    }
+
     /// <summary>调用点落在哪些 LSDA 调用点区间里（本函数和尾调用跳去的函数的），给出那些区间的落地点。</summary>
     private IEnumerable<ulong> LandingPads(List<ulong> entries, ulong callSite)
     {
@@ -511,6 +593,334 @@ internal sealed class ElfEntryStackArgumentUse(
         }
     }
 
+    private sealed record GenericState(long? Sp, ImmutableSortedDictionary<string, Span> Derived)
+    {
+        public string Key => $"{Sp}|{string.Join(",", Derived.Select(entry => $"{entry.Key}:{entry.Value}"))}";
+    }
+
+    private bool ScanGeneric(ulong entry, int offset, int size, out string why)
+    {
+        why = string.Empty;
+        if (_flowClassifier is null)
+        {
+            why = $"未支持架构:{_abi.Architecture}";
+            return true;
+        }
+
+        var callerSavedNames = _abi.CallerSavedRegisters
+            .Where(r => r.Domain == AbiRegisterDomain.Integer)
+            .Select(r => r.CanonicalName)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var entries = new List<ulong> { entry };
+        var seen = new HashSet<(ulong, string)>();
+        var pending = new Stack<(ulong Address, GenericState State)>();
+        pending.Push((entry, new GenericState(0, ImmutableSortedDictionary<string, Span>.Empty)));
+        var count = 0;
+        while (pending.TryPop(out var path))
+        {
+            var (address, state) = path;
+            while (true)
+            {
+                if (!seen.Add((address, state.Key)))
+                {
+                    break;
+                }
+
+                if (++count > maximumInstructions)
+                {
+                    why = "指令太多";
+                    return true;
+                }
+
+                if (noReturn is not null && noReturn.TryGetValue(address, out var proof) && proof == NoReturnProof.AbiNoReturnImport)
+                {
+                    break;
+                }
+
+                if (Instruction(address) is not { } instruction)
+                {
+                    why = $"解不出@0x{address:X}";
+                    return true;
+                }
+
+                var flow = _flowClassifier.Classify(instruction);
+                var mnem = instruction.NormalizedMnemonic;
+                var nextState = StepGeneric(instruction, mnem, flow, state, offset, size, out why);
+                if (nextState is null)
+                {
+                    return true;
+                }
+
+                state = nextState;
+                switch (flow)
+                {
+                    case MachineFlowKind.Return:
+                    case MachineFlowKind.Trap:
+                        break;
+                    case MachineFlowKind.DirectBranch when (_flowClassifier.GetTarget(instruction) ?? instruction.BranchTarget) is { } target:
+                        if (state.Sp == 0)
+                        {
+                            if (incomingStackSize?.Invoke(target) is { } targetStackBytes && targetStackBytes <= offset)
+                            {
+                                break;
+                            }
+
+                            entries.Add(target);
+                        }
+
+                        address = target;
+                        continue;
+                    case MachineFlowKind.DirectCall or MachineFlowKind.IndirectCall:
+                        if (state.Sp is not < 0)
+                        {
+                            why = $"未开帧就调用@0x{address:X}";
+                            return true;
+                        }
+
+                        var clobbered = state.Derived.Keys.Where(callerSavedNames.Contains).ToArray();
+                        state = state with { Derived = state.Derived.RemoveRange(clobbered) };
+                        foreach (var landingPad in LandingPads(entries, address))
+                        {
+                            pending.Push((landingPad, state));
+                        }
+
+                        var callTarget = flow == MachineFlowKind.DirectCall
+                            ? _flowClassifier.GetTarget(instruction) ?? instruction.BranchTarget
+                            : null;
+                        if (noReturn is not null && callTarget is { } callee && noReturn.ContainsKey(callee))
+                        {
+                            break;
+                        }
+
+                        address = instruction.NextAddress;
+                        continue;
+                    case MachineFlowKind.Conditional when (_flowClassifier.GetTarget(instruction) ?? instruction.BranchTarget) is { } condTarget:
+                        pending.Push((condTarget, state));
+                        address = instruction.NextAddress;
+                        continue;
+                    case MachineFlowKind.Normal:
+                        address = instruction.NextAddress;
+                        continue;
+                    default:
+                        why = $"间接或不明跳转@0x{address:X}";
+                        return true;
+                }
+
+                break;
+            }
+        }
+
+        return false;
+    }
+
+    private GenericState? StepGeneric(
+        DecodedInstruction instruction,
+        string mnemonic,
+        MachineFlowKind flow,
+        GenericState state,
+        int offset,
+        int size,
+        out string why)
+    {
+        why = string.Empty;
+        var ptrBytes = Math.Max(1, _abi.PointerSize);
+
+        if (mnemonic == "push" || mnemonic.StartsWith("stm", StringComparison.Ordinal))
+        {
+            var pushedCount = instruction.Operands.Sum(op =>
+                op.Kind == OperandKind.RegisterList ? Math.Max(1, op.RegisterList.Length) : 1);
+            var delta = pushedCount * (long)ptrBytes;
+            return state with { Sp = state.Sp is { } sp ? sp - delta : null };
+        }
+
+        if (mnemonic == "pop" || mnemonic.StartsWith("ldm", StringComparison.Ordinal))
+        {
+            var popped = new List<Register>();
+            foreach (var op in instruction.Operands)
+            {
+                if (op.Register is { } r) popped.Add(r);
+                if (op.Kind == OperandKind.RegisterList) popped.AddRange(op.RegisterList);
+            }
+
+            var updated = state.Derived;
+            foreach (var reg in popped)
+            {
+                if (reg.Class != RegisterClass.StackPointer)
+                {
+                    updated = updated.Remove(reg.CanonicalName);
+                }
+            }
+
+            var delta = Math.Max(1, popped.Count) * (long)ptrBytes;
+            return state with
+            {
+                Sp = state.Sp is { } sp ? sp + delta : null,
+                Derived = updated
+            };
+        }
+
+        if (Memory(instruction) is { } memory)
+        {
+            var (operand, postIncrement) = memory;
+            var isLea = mnemonic == "lea";
+            var isStore = !isLea && (mnemonic.StartsWith("str", StringComparison.Ordinal)
+                || (instruction.Operands.Length > 0 && instruction.Operands[0].Kind == OperandKind.Memory));
+            var isLoad = !isLea && !isStore;
+
+            if (operand.Index is { } index && TryGenericDerivation(index, state, out _))
+            {
+                why = $"栈地址作下标@0x{instruction.Address:X}";
+                return null;
+            }
+
+            if (operand.Base is { } baseReg && TryGenericDerivation(baseReg, state, out var derivation))
+            {
+                if (derivation is not { } baseSpan)
+                {
+                    why = $"基址偏移不明@0x{instruction.Address:X}";
+                    return null;
+                }
+
+                var addrSpan = operand.PostIndexed ? baseSpan : baseSpan.Shift(operand.Displacement);
+                if (isLea && instruction.Operands.Length > 0 && instruction.Operands[0].Register is { } leaDest)
+                {
+                    if (addrSpan.Hi >= 0)
+                    {
+                        why = $"入参区地址交出@0x{instruction.Address:X}";
+                        return null;
+                    }
+
+                    return AssignGeneric(state, leaDest, addrSpan);
+                }
+
+                if (isLoad)
+                {
+                    var width = operand.Base.Width > 0 ? Math.Max(1, operand.Base.Width / 8) : ptrBytes;
+                    if (instruction.Operands.Length > 0 && instruction.Operands[0].Register is { Width: > 0 } destReg)
+                    {
+                        width = Math.Max(1, destReg.Width / 8);
+                    }
+
+                    if (addrSpan.Lo < offset + size && offset < addrSpan.Hi + width)
+                    {
+                        why = $"读@0x{instruction.Address:X} {instruction.Mnemonic} {instruction.OperandText}";
+                        return null;
+                    }
+                }
+
+                if (operand.WriteBack || operand.PostIndexed)
+                {
+                    state = AssignGeneric(state, baseReg, baseSpan.Shift(operand.PostIndexed ? postIncrement : operand.Displacement));
+                }
+            }
+
+            if (isLoad)
+            {
+                foreach (var destination in instruction.Operands.TakeWhile(item => item.Memory is null))
+                {
+                    if (destination.Register is { } reg)
+                    {
+                        state = ForgetGeneric(state, reg);
+                    }
+                }
+            }
+
+            return state;
+        }
+
+        if (flow != MachineFlowKind.Normal || mnemonic is "cmp" or "cmn" or "tst" or "teq" or "test")
+        {
+            return state;
+        }
+
+        var dest = instruction.Operands.FirstOrDefault()?.Register;
+        if (dest is null)
+        {
+            return state;
+        }
+
+        if (mnemonic is "add" or "sub"
+            && instruction.Operands.Length >= 2
+            && instruction.Operands[^1].Immediate is { } imm)
+        {
+            var srcReg = instruction.Operands.Length == 2 ? dest : instruction.Operands[1].Register;
+            var delta = mnemonic == "sub" ? -imm : imm;
+            if (srcReg is not null && TryGenericDerivation(srcReg, state, out var srcSpan))
+            {
+                if (srcSpan is not { } origin)
+                {
+                    why = $"sp 说不清时取栈地址@0x{instruction.Address:X}";
+                    return null;
+                }
+
+                var shifted = origin.Shift(delta);
+                if (dest.Class != RegisterClass.StackPointer && shifted.Hi >= 0)
+                {
+                    why = $"入参区地址交出@0x{instruction.Address:X}";
+                    return null;
+                }
+
+                return AssignGeneric(state, dest, shifted);
+            }
+
+            return ForgetGeneric(state, dest);
+        }
+
+        if (mnemonic == "mov"
+            && instruction.Operands.Length >= 2
+            && instruction.Operands[1].Register is { } movSrc
+            && TryGenericDerivation(movSrc, state, out var copied))
+        {
+            if (copied is not { } value)
+            {
+                why = $"sp 说不清时取栈地址@0x{instruction.Address:X}";
+                return null;
+            }
+
+            return AssignGeneric(state, dest, value);
+        }
+
+        foreach (var srcOp in instruction.Operands.Skip(1))
+        {
+            if (srcOp.Register is { } r && TryGenericDerivation(r, state, out _))
+            {
+                why = $"栈地址参与运算@0x{instruction.Address:X} {instruction.Mnemonic} {instruction.OperandText}";
+                return null;
+            }
+        }
+
+        return ForgetGeneric(state, dest);
+    }
+
+    private static bool TryGenericDerivation(Register register, GenericState state, out Span? offset)
+    {
+        if (register.Class == RegisterClass.StackPointer)
+        {
+            offset = state.Sp is { } sp ? new Span(sp, sp) : null;
+            return true;
+        }
+
+        if (state.Derived.TryGetValue(register.CanonicalName, out var derived))
+        {
+            offset = derived;
+            return true;
+        }
+
+        offset = null;
+        return false;
+    }
+
+    private static GenericState AssignGeneric(GenericState state, Register register, Span value) =>
+        register.Class == RegisterClass.StackPointer
+            ? state with { Sp = value.Lo == value.Hi ? value.Lo : null }
+            : state with { Derived = state.Derived.SetItem(register.CanonicalName, value) };
+
+    private static GenericState ForgetGeneric(GenericState state, Register register) =>
+        register.Class == RegisterClass.StackPointer
+            ? state with { Sp = null }
+            : state with { Derived = state.Derived.Remove(register.CanonicalName) };
+
     private DecodedInstruction? Instruction(ulong address)
     {
         if (_instructions.TryGetValue(address, out var cached))
@@ -518,21 +928,25 @@ internal sealed class ElfEntryStackArgumentUse(
             return cached;
         }
 
-        var bytes = new List<byte>(DecodeChunk * 4);
-        for (var index = 0; index < DecodeChunk; index++)
+        ReadOnlyMemory<byte> slice = ReadOnlyMemory<byte>.Empty;
+        foreach (var length in new[] { DecodeBytesChunk, 32, 16, 8, 4, 2 })
         {
-            if (!_image.TryReadUInt32(address + (ulong)(index * 4), out var word))
+            try
             {
-                break;
+                slice = _image.ReadBytes(address, length);
+                if (slice.Length > 0)
+                {
+                    break;
+                }
             }
-
-            bytes.Add((byte)word);
-            bytes.Add((byte)(word >> 8));
-            bytes.Add((byte)(word >> 16));
-            bytes.Add((byte)(word >> 24));
+            catch (Exception ex) when (ex is InvalidDataException or ArgumentOutOfRangeException or ArgumentException or OverflowException)
+            {
+            }
         }
 
-        ImmutableArray<DecodedInstruction> decoded = bytes.Count == 0 ? [] : _decoder.Decode(bytes.ToArray(), address).Instructions;
+        ImmutableArray<DecodedInstruction> decoded = slice.IsEmpty
+            ? []
+            : _decoder.Decode(slice.Span, address).Instructions;
         foreach (var instruction in decoded)
         {
             _instructions.TryAdd(instruction.Address, instruction);

@@ -5,7 +5,10 @@ namespace Khymics.Decompiler.Model;
 
 public static class ManagedTypeParser
 {
-    public static TypeConstraint Parse(string? name, EvidenceSet? evidence = null)
+    public static TypeConstraint Parse(
+        string? name,
+        EvidenceSet? evidence = null,
+        Func<string, string, string?>? assemblyResolver = null)
     {
         var source = evidence ?? EvidenceSet.Empty;
         if (string.IsNullOrWhiteSpace(name))
@@ -13,11 +16,16 @@ public static class ManagedTypeParser
             return new TypeConstraint.Unknown(source);
         }
 
-        var normalized = name.Trim();
+        var normalized = StripLeadingQualifiers(name.Trim());
+        if (normalized.Length == 0)
+        {
+            return new TypeConstraint.Unknown(source);
+        }
+
         return normalized switch
         {
-            "void" => new TypeConstraint.ManagedValue(
-                new TypeKey("System.Private.CoreLib", "System", "Void"),
+            "void" or "System.Void" => new TypeConstraint.ManagedValue(
+                new TypeKey(ResolveCoreLib(assemblyResolver, "System", "Void"), "System", "Void"),
                 source),
             "bool" or "System.Boolean" => Integer(1, Signedness.Unsigned, source),
             "int8_t" or "sbyte" or "System.SByte" => Integer(8, Signedness.Signed, source),
@@ -35,38 +43,50 @@ public static class ManagedTypeParser
             "uintptr_t" or "System.UIntPtr" => new TypeConstraint.NativePointer(null, MemoryRegion.UnknownHeap, source),
             "System_String_o*" or "string" or "System.String" =>
                 new TypeConstraint.ManagedReference(
-                    new TypeKey("System.Private.CoreLib", "System", "String"),
+                    new TypeKey(ResolveCoreLib(assemblyResolver, "System", "String"), "System", "String"),
                     source),
             "Il2CppObject*" or "object" or "System.Object" =>
                 new TypeConstraint.ManagedReference(
-                    new TypeKey("System.Private.CoreLib", "System", "Object"),
+                    new TypeKey(ResolveCoreLib(assemblyResolver, "System", "Object"), "System", "Object"),
                     source),
-            _ => ParseNamed(normalized, source)
+            _ => ParseNamed(normalized, source, assemblyResolver)
         };
     }
 
-    public static TypeKey ParseTypeKey(string name, string assembly = "Assembly-CSharp")
+    public static TypeKey ParseTypeKey(
+        string name,
+        string? assembly = null,
+        Func<string, string, string?>? assemblyResolver = null)
     {
-        var cleaned = Clean(name);
-        var split = cleaned.LastIndexOf('.');
-        return split < 0
-            ? new TypeKey(assembly, string.Empty, cleaned)
-            : new TypeKey(assembly, cleaned[..split], cleaned[(split + 1)..]);
+        var cleaned = Clean(StripLeadingQualifiers(name));
+        var split = LastTopLevelDot(cleaned);
+        var ns = split < 0 ? string.Empty : cleaned[..split];
+        var typeName = split < 0 ? cleaned : cleaned[(split + 1)..];
+        var resolvedAssembly = assembly ?? assemblyResolver?.Invoke(ns, typeName);
+        if (string.IsNullOrEmpty(resolvedAssembly))
+        {
+            resolvedAssembly = IsSystemNamespace(ns) ? "System.Private.CoreLib" : string.Empty;
+        }
+
+        return new TypeKey(resolvedAssembly, ns, typeName);
     }
 
-    private static TypeConstraint ParseNamed(string name, EvidenceSet evidence)
+    private static TypeConstraint ParseNamed(
+        string name,
+        EvidenceSet evidence,
+        Func<string, string, string?>? assemblyResolver)
     {
         var byRef = name.EndsWith('&');
         var pointer = name.EndsWith('*');
         if (byRef)
         {
             var cleaned = Clean(name);
-            return new TypeConstraint.ManagedByRef(ParseTypeKey(cleaned), evidence);
+            return new TypeConstraint.ManagedByRef(ParseTypeKey(cleaned, assembly: null, assemblyResolver), evidence);
         }
 
         if (pointer)
         {
-            var inner = name[..^1].TrimEnd();
+            var inner = StripLeadingQualifiers(name[..^1].TrimEnd());
             // IL2CPP C++ 托管对象指针以 `_o*` / `_array*` 结尾（如 `UnityEngine_Transform_o*`、`System_Int32_array*`），
             // 在托管语义中表示引用类型；其余 C/C# 原生指针（如 `void*`、`byte*`、`int*`、`double**`、`MyStruct*`）
             // 保留为 NativePointer(pointee)，不再错误伪装成 ManagedReference。
@@ -79,43 +99,96 @@ public static class ManagedTypeParser
                     return new TypeConstraint.NativePointer(null, MemoryRegion.UnknownHeap, evidence);
                 }
 
-                if (inner.EndsWith('*') || IsKnownPrimitiveName(inner))
-                {
-                    var pointee = Parse(inner, evidence);
-                    return new TypeConstraint.NativePointer(pointee, MemoryRegion.UnknownHeap, evidence);
-                }
+                var pointee = Parse(inner, evidence, assemblyResolver);
+                return new TypeConstraint.NativePointer(pointee, MemoryRegion.UnknownHeap, evidence);
             }
 
             var cleanedPointer = Clean(name);
-            return new TypeConstraint.ManagedReference(ParseTypeKey(cleanedPointer), evidence);
+            return new TypeConstraint.ManagedReference(ParseTypeKey(cleanedPointer, assembly: null, assemblyResolver), evidence);
         }
 
-        var key = ParseTypeKey(Clean(name));
+        var key = ParseTypeKey(Clean(name), assembly: null, assemblyResolver);
         return new TypeConstraint.ManagedReference(key, evidence);
     }
 
-    private static bool IsKnownPrimitiveName(string name) => name switch
+    private static string ResolveCoreLib(
+        Func<string, string, string?>? assemblyResolver,
+        string ns,
+        string typeName)
     {
-        "bool" or "System.Boolean"
-            or "int8_t" or "sbyte" or "System.SByte"
-            or "uint8_t" or "byte" or "System.Byte"
-            or "int16_t" or "short" or "System.Int16"
-            or "uint16_t" or "ushort" or "System.UInt16"
-            or "char" or "Il2CppChar" or "System.Char"
-            or "int32_t" or "int" or "System.Int32"
-            or "uint32_t" or "uint" or "System.UInt32"
-            or "int64_t" or "long" or "System.Int64"
-            or "uint64_t" or "ulong" or "System.UInt64"
-            or "float" or "System.Single"
-            or "double" or "System.Double"
-            or "intptr_t" or "System.IntPtr"
-            or "uintptr_t" or "System.UIntPtr" => true,
-        _ => false
-    };
+        var resolved = assemblyResolver?.Invoke(ns, typeName);
+        return string.IsNullOrEmpty(resolved) ? "System.Private.CoreLib" : resolved;
+    }
+
+    private static bool IsSystemNamespace(string ns) =>
+        ns == "System" || ns.StartsWith("System.", StringComparison.Ordinal);
+
+    private static string StripLeadingQualifiers(string name)
+    {
+        var span = name.AsSpan().Trim();
+        while (true)
+        {
+            var stripped = false;
+            foreach (var qualifier in LeadingQualifiers)
+            {
+                if (span.StartsWith(qualifier, StringComparison.Ordinal)
+                    && span.Length > qualifier.Length
+                    && char.IsWhiteSpace(span[qualifier.Length]))
+                {
+                    span = span[qualifier.Length..].TrimStart();
+                    stripped = true;
+                    break;
+                }
+            }
+
+            if (!stripped)
+            {
+                return span.ToString();
+            }
+        }
+    }
+
+    private static readonly string[] LeadingQualifiers = ["const", "volatile", "struct", "class"];
+
+    private static int LastTopLevelDot(string name)
+    {
+        var angleDepth = 0;
+        var squareDepth = 0;
+        for (var i = name.Length - 1; i >= 0; i--)
+        {
+            switch (name[i])
+            {
+                case '>':
+                    angleDepth++;
+                    break;
+                case '<':
+                    if (angleDepth > 0)
+                    {
+                        angleDepth--;
+                    }
+
+                    break;
+                case ']':
+                    squareDepth++;
+                    break;
+                case '[':
+                    if (squareDepth > 0)
+                    {
+                        squareDepth--;
+                    }
+
+                    break;
+                case '.' when angleDepth == 0 && squareDepth == 0:
+                    return i;
+            }
+        }
+
+        return -1;
+    }
 
     private static string Clean(string name)
     {
-        var trimmed = name.TrimEnd('*', '&');
+        var trimmed = name.Trim().TrimEnd('*', '&').TrimEnd();
         var isIl2CppMangled = false;
         if (trimmed.EndsWith("_o", StringComparison.Ordinal))
         {

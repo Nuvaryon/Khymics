@@ -18,15 +18,21 @@ internal sealed partial class MachineExecutionContext
         MachineMethod method,
         ProbeRequest request,
         ProbeBudgetGuard budget,
-        InterpreterMemory memory)
+        InterpreterMemory memory,
+        List<ulong>? executedAddresses = null,
+        List<MemoryAccess>? accesses = null,
+        List<CallObservation>? calls = null)
     {
         _method = method;
         _request = request;
         _budget = budget;
         _memory = memory;
+        ExecutedAddresses = executedAddresses ?? [];
+        _accesses = accesses ?? [];
+        _calls = calls ?? [];
     }
 
-    public List<ulong> ExecutedAddresses { get; } = [];
+    public List<ulong> ExecutedAddresses { get; }
 
     public StopReason CurrentStopReason =>
         _budget.FailureReason ?? StopReason.InterpreterUnsupported;
@@ -35,19 +41,33 @@ internal sealed partial class MachineExecutionContext
         MachineOperation operation,
         out List<EvaluatedValue> inputs)
     {
-        inputs = [];
-        foreach (var id in operation.Inputs)
+        inputs = new List<EvaluatedValue>(operation.Inputs.Length);
+        var allowSpeculativeSkip = operation.Opcode is MachineOpcode.Return
+            or MachineOpcode.Call
+            or MachineOpcode.TailCall;
+        for (var i = 0; i < operation.Inputs.Length; i++)
         {
-            if (!TryResolve(id, out var value))
+            if (TryResolve(operation.Inputs[i], out var value))
             {
-                return false;
+                inputs.Add(value);
+                continue;
             }
 
-            inputs.Add(value);
+            if (allowSpeculativeSkip && IsSpeculativeInput(operation, i))
+            {
+                inputs.Add(new EvaluatedValue(0, 0, string.Empty));
+                continue;
+            }
+
+            return false;
         }
 
         return true;
     }
+
+    private static bool IsSpeculativeInput(MachineOperation operation, int index) =>
+        index is >= 0 and < 32
+        && (operation.SpeculativeInputMask & (1u << index)) != 0;
 
     public bool TryEvaluate(
         MachineOperation operation,
@@ -103,46 +123,74 @@ internal sealed partial class MachineExecutionContext
     {
         foreach (var outputId in operation.Outputs)
         {
-            if (!_method.Values.TryGetValue(outputId, out var output)
-                || !EvaluatedValue.IsSupportedWidth(output.Width))
+            if (!WriteOutput(outputId, result))
             {
-                _budget.Fail(StopReason.InterpreterUnsupported);
                 return;
             }
-
-            _values[outputId] = EvaluatedValue.Create(
-                result.Bits,
-                output.Width,
-                result.Expression);
         }
     }
 
-    public void RecordCall(
+    public bool WriteOutput(ValueId outputId, EvaluatedValue result)
+    {
+        if (!_method.Values.TryGetValue(outputId, out var output)
+            || !EvaluatedValue.IsSupportedWidth(output.Width))
+        {
+            _budget.Fail(StopReason.InterpreterUnsupported);
+            return false;
+        }
+
+        _values[outputId] = EvaluatedValue.Create(
+            result.Bits,
+            output.Width,
+            result.Expression);
+        return true;
+    }
+
+    public static bool TryResolveCallTarget(
         MachineOperation operation,
-        IReadOnlyList<EvaluatedValue> inputs)
+        IReadOnlyList<EvaluatedValue> inputs,
+        out ulong target,
+        out CallKind kind,
+        out int argumentCount)
     {
         var indirect = operation.Attributes.GetValueOrDefault("indirect", "false")
             .Equals("true", StringComparison.OrdinalIgnoreCase);
-        ulong target;
         if (indirect)
         {
             var targetIndex = operation.Attributes.TryGetValue("target-input-index", out var text)
                 && int.TryParse(text, out var parsed)
                     ? parsed
                     : inputs.Count - 1;
-            if (targetIndex < 0 || targetIndex >= inputs.Count)
+            if (targetIndex < 0
+                || targetIndex >= inputs.Count
+                || !EvaluatedValue.IsSupportedWidth(inputs[targetIndex].Width))
             {
-                return;
+                target = 0;
+                kind = CallKind.Indirect;
+                argumentCount = 0;
+                return false;
             }
 
             target = inputs[targetIndex].Bits;
+            kind = CallKind.Indirect;
+            argumentCount = targetIndex;
+            return true;
         }
-        else if (!TryTarget(operation, out target))
+
+        kind = CallKind.Direct;
+        argumentCount = inputs.Count;
+        return TryTarget(operation, out target);
+    }
+
+    public void RecordCall(
+        MachineOperation operation,
+        IReadOnlyList<EvaluatedValue> inputs)
+    {
+        if (!TryResolveCallTarget(operation, inputs, out var target, out var kind, out _))
         {
             return;
         }
 
-        var kind = indirect ? CallKind.Indirect : CallKind.Direct;
         if (!_budget.EnterCall() || !_budget.ConsumeTraceEntries(1))
         {
             return;
@@ -175,20 +223,25 @@ internal sealed partial class MachineExecutionContext
 
     public void SetReturn(EvaluatedValue value) => _returnValue = value;
 
-    public RawTrace Finish(StopReason reason, string? diagnostic = null) =>
-        new(
+    public EvaluatedValue? ReturnValue => _returnValue;
+
+    public RawTrace Finish(StopReason reason, string? diagnostic = null)
+    {
+        var finalReason = _budget.FailureReason ?? reason;
+        return new(
             _request.Case,
             ExecutedAddresses.ToImmutableArray(),
             _accesses.ToImmutableArray(),
             _calls.ToImmutableArray(),
             _returnValue?.Bits,
             _returnValue?.Expression,
-            _budget.FailureReason ?? reason,
+            finalReason,
             _memory.UsedSyntheticZeroPage,
-            false,
+            finalReason == StopReason.PltReturnStub,
             _budget.InstructionCount,
             _budget.PeakMappedBytes,
             diagnostic);
+    }
 
     private bool TryResolve(ValueId id, out EvaluatedValue value)
     {
@@ -216,13 +269,50 @@ internal sealed partial class MachineExecutionContext
         if (machineValue.Kind == MachineValueKind.RegisterInput
             && !string.IsNullOrWhiteSpace(machineValue.Register))
         {
-            var name = machineValue.Register.ToLowerInvariant();
-            var isStack = name == "sp"
-                || _request.Abi.PointerSize == 4 && name == "r13";
+            var trimmed = machineValue.Register.Trim();
+            var name = trimmed.ToLowerInvariant();
+            if (name is "xzr" or "wzr" or "zero")
+            {
+                value = EvaluatedValue.Create(0, machineValue.Width, $"reg:{name}");
+                return true;
+            }
+
+            var abiDescriptor = TargetAbiDescriptor.For(_request.Abi);
+            if (abiDescriptor.IsStackPointerRegister(trimmed))
+            {
+                value = EvaluatedValue.Create(
+                    _memory.StackTop,
+                    machineValue.Width,
+                    $"reg:{name}");
+                return true;
+            }
+
             var register = _request.Registers.FirstOrDefault(item =>
-                item.Name.Equals(machineValue.Register, StringComparison.OrdinalIgnoreCase));
+                item.Name.Trim().Equals(trimmed, StringComparison.OrdinalIgnoreCase));
+            if (register is null)
+            {
+                var canonicalTarget = abiDescriptor.TryClassifyRegister(trimmed, out var targetInfo)
+                    ? targetInfo.CanonicalName
+                    : name;
+                register = _request.Registers.FirstOrDefault(item =>
+                {
+                    var candidateTrimmed = item.Name.Trim();
+                    var canonicalItem = abiDescriptor.TryClassifyRegister(candidateTrimmed, out var itemInfo)
+                        ? itemInfo.CanonicalName
+                        : candidateTrimmed.ToLowerInvariant();
+                    return string.Equals(canonicalItem, canonicalTarget, StringComparison.OrdinalIgnoreCase);
+                });
+            }
+            var rawBits = register?.Value ?? 0;
+            if (name is "ah" or "ch" or "dh" or "bh"
+                && register is not null
+                && !register.Name.Trim().Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                rawBits >>= 8;
+            }
+
             value = EvaluatedValue.Create(
-                isStack ? _memory.StackTop : register?.Value ?? 0,
+                rawBits,
                 machineValue.Width,
                 $"reg:{name}");
             return true;

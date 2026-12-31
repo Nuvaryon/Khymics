@@ -2,6 +2,7 @@ using System.Globalization;
 using Khymics.Decompiler.Disassembly;
 using Khymics.Decompiler.Ir;
 using Khymics.Decompiler.Metadata;
+using Khymics.Decompiler.Model;
 using Khymics.Decompiler.Semantics;
 
 namespace Khymics.Decompiler.Analysis.Origins;
@@ -43,7 +44,40 @@ public readonly record struct ResultRole(ResultRoleKind Kind, int Index = 0, int
 /// </summary>
 public static class CallResultRoles
 {
-    public static ResultRole Of(TypeConstraint? returnType, string register, IAbiLayoutClassifier? abi)
+    public static ResultRole Of(TypeConstraint? returnType, string register, IAbiLayoutClassifier? abi) =>
+        Of(returnType, register, abi, TargetAbiDescriptor.Aapcs64);
+
+    public static ResultRole Of(
+        TypeConstraint? returnType,
+        string register,
+        IAbiLayoutClassifier? abi,
+        TargetAbiDescriptor targetAbi)
+    {
+        ArgumentNullException.ThrowIfNull(targetAbi);
+        if (targetAbi.Architecture == TargetArchitecture.Arm64)
+        {
+            return OfArm64(returnType, register, abi);
+        }
+
+        if (Register(register, targetAbi) is not var (vector, number))
+        {
+            return ResultRole.Unknown;
+        }
+
+        if (!targetAbi.IsReturnRegister(register))
+        {
+            return ResultRole.None;
+        }
+
+        if (targetAbi.Architecture == TargetArchitecture.Arm32)
+        {
+            return OfArm32(returnType, register, vector, number, abi, targetAbi);
+        }
+
+        return OfGenericOrX64(returnType, register, vector, number, abi, targetAbi);
+    }
+
+    private static ResultRole OfArm64(TypeConstraint? returnType, string register, IAbiLayoutClassifier? abi)
     {
         if (Register(register) is not var (vector, number))
         {
@@ -94,20 +128,240 @@ public static class CallResultRoles
         }
     }
 
-    /// <summary>寄存器名 → (是不是 FP / SIMD 寄存器, 号)：<c>x0</c> / <c>w0</c> 是通用寄存器，<c>v0</c> / <c>q0</c> / <c>d0</c> / <c>s0</c> 是 FP。</summary>
-    public static (bool Vector, int Number)? Register(string register)
+    private static ResultRole OfArm32(
+        TypeConstraint? returnType,
+        string register,
+        bool vector,
+        int number,
+        IAbiLayoutClassifier? abi,
+        TargetAbiDescriptor targetAbi)
     {
-        if (register.Length < 2
-            || !int.TryParse(register.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var number))
+        var isDoubleReg = vector && register.Trim().StartsWith("d", StringComparison.OrdinalIgnoreCase);
+        var isSingleReg = vector && register.Trim().StartsWith("s", StringComparison.OrdinalIgnoreCase);
+        var abiLayout = ValueTypeAbiLayout.For(targetAbi.Abi);
+
+        switch (returnType)
+        {
+            case TypeConstraint.ManagedValue { Type: { Namespace: "System", Name: "Void" } }:
+                return ResultRole.None;
+            case TypeConstraint.Float { Width: var width }:
+                if (width <= 32)
+                {
+                    return isSingleReg && number == 0 ? new ResultRole(ResultRoleKind.Whole, 0, width) : ResultRole.None;
+                }
+
+                return isDoubleReg && number == 0 ? new ResultRole(ResultRoleKind.Whole, 0, width) : ResultRole.None;
+            case TypeConstraint.Integer { Width: 64 } or TypeConstraint.Enum { Underlying.Width: 64 }:
+                return !vector && number <= 1 ? new ResultRole(ResultRoleKind.Word, number, 32) : ResultRole.None;
+            case TypeConstraint.Integer or TypeConstraint.Enum or TypeConstraint.ManagedReference or TypeConstraint.ManagedByRef or TypeConstraint.NativePointer:
+                return !vector && number == 0 ? new ResultRole(ResultRoleKind.Whole) : ResultRole.None;
+            case TypeConstraint.ManagedValue managed when abi?.TryClassifyValueTypeReturn(managed) is { } layout:
+                if (layout.IsHomogeneousFloatingAggregate)
+                {
+                    if (!vector || number >= layout.HomogeneousElementCount)
+                    {
+                        return ResultRole.None;
+                    }
+
+                    var elemBits = layout.HomogeneousElementKind == Aapcs64TypeKind.Float64 ? 64 : 32;
+                    if ((elemBits == 64 && isDoubleReg) || (elemBits == 32 && isSingleReg))
+                    {
+                        return new ResultRole(ResultRoleKind.Element, number, elemBits);
+                    }
+
+                    return ResultRole.None;
+                }
+
+                if (vector)
+                {
+                    if (layout.Kind == Aapcs64TypeKind.Float32 && isSingleReg && number == 0)
+                    {
+                        return new ResultRole(ResultRoleKind.Whole, 0, 32);
+                    }
+
+                    if (layout.Kind == Aapcs64TypeKind.Float64 && isDoubleReg && number == 0)
+                    {
+                        return new ResultRole(ResultRoleKind.Whole, 0, 64);
+                    }
+
+                    return ResultRole.None;
+                }
+
+                return number == 0
+                    && layout.Size <= targetAbi.PointerSize
+                    && !abiLayout.IsIndirectStructureReturn(layout)
+                    && layout.Kind is not (Aapcs64TypeKind.Void or Aapcs64TypeKind.Float32 or Aapcs64TypeKind.Float64 or Aapcs64TypeKind.Vector128)
+                    ? new ResultRole(ResultRoleKind.Whole)
+                    : ResultRole.None;
+            case TypeConstraint.ManagedValue:
+                return ResultRole.Unknown;
+            default:
+                return ResultRole.Unknown;
+        }
+    }
+
+    private static ResultRole OfGenericOrX64(
+        TypeConstraint? returnType,
+        string register,
+        bool vector,
+        int number,
+        IAbiLayoutClassifier? abi,
+        TargetAbiDescriptor targetAbi)
+    {
+        var canonical = targetAbi.TryClassifyRegister(register, out var info) ? info.CanonicalName : register;
+        var isPrimaryInt = string.Equals(canonical, targetAbi.IntReturnRegister, StringComparison.OrdinalIgnoreCase);
+        var isSecondInt = targetAbi.SecondIntReturnRegister is { } second
+            && string.Equals(canonical, second, StringComparison.OrdinalIgnoreCase);
+        var isPrimaryFloat = string.Equals(canonical, targetAbi.FloatReturnRegister, StringComparison.OrdinalIgnoreCase);
+        var abiLayout = ValueTypeAbiLayout.For(targetAbi.Abi);
+
+        switch (returnType)
+        {
+            case TypeConstraint.ManagedValue { Type: { Namespace: "System", Name: "Void" } }:
+                return ResultRole.None;
+            case TypeConstraint.Float { Width: var width }:
+                return isPrimaryFloat ? new ResultRole(ResultRoleKind.Whole, 0, width) : ResultRole.None;
+            case TypeConstraint.Integer or TypeConstraint.Enum or TypeConstraint.ManagedReference or TypeConstraint.ManagedByRef or TypeConstraint.NativePointer:
+                if (targetAbi.PointerSize == 4 && returnType is TypeConstraint.Integer { Width: 64 } or TypeConstraint.Enum { Underlying.Width: 64 })
+                {
+                    if (isPrimaryInt) return new ResultRole(ResultRoleKind.Word, 0, 32);
+                    if (isSecondInt) return new ResultRole(ResultRoleKind.Word, 1, 32);
+                    return ResultRole.None;
+                }
+
+                return isPrimaryInt ? new ResultRole(ResultRoleKind.Whole) : ResultRole.None;
+            case TypeConstraint.ManagedValue managed when abi?.TryClassifyValueTypeReturn(managed) is { } layout:
+                if (layout.IsHomogeneousFloatingAggregate)
+                {
+                    return vector && number < layout.HomogeneousElementCount
+                        ? new ResultRole(ResultRoleKind.Element, number, layout.HomogeneousElementKind == Aapcs64TypeKind.Float64 ? 64 : 32)
+                        : ResultRole.None;
+                }
+
+                if (vector)
+                {
+                    return layout.Kind is Aapcs64TypeKind.Float32 or Aapcs64TypeKind.Float64 && isPrimaryFloat
+                        ? new ResultRole(ResultRoleKind.Whole, 0, layout.Kind == Aapcs64TypeKind.Float64 ? 64 : 32)
+                        : ResultRole.None;
+                }
+
+                if (abiLayout.IsTwoRegisterAggregate(layout))
+                {
+                    if (isPrimaryInt) return new ResultRole(ResultRoleKind.Word, 0, targetAbi.PointerBits);
+                    if (isSecondInt) return new ResultRole(ResultRoleKind.Word, 1, targetAbi.PointerBits);
+                    return ResultRole.None;
+                }
+
+                return isPrimaryInt
+                    && layout.Size <= targetAbi.PointerSize
+                    && !abiLayout.IsIndirectStructureReturn(layout)
+                    && layout.Kind is not (Aapcs64TypeKind.Void or Aapcs64TypeKind.Float32 or Aapcs64TypeKind.Float64 or Aapcs64TypeKind.Vector128)
+                    ? new ResultRole(ResultRoleKind.Whole)
+                    : ResultRole.None;
+            case TypeConstraint.ManagedValue:
+                return ResultRole.Unknown;
+            default:
+                return ResultRole.Unknown;
+        }
+    }
+
+    /// <summary>寄存器名 → (是不是 FP / SIMD 寄存器, 号)：<c>x0</c> / <c>w0</c> 是通用寄存器，<c>v0</c> / <c>q0</c> / <c>d0</c> / <c>s0</c> 是 FP。</summary>
+    public static (bool Vector, int Number)? Register(string register) => Register(register, targetAbi: null);
+
+    public static (bool Vector, int Number)? Register(string register, TargetAbiDescriptor? targetAbi)
+    {
+        if (string.IsNullOrEmpty(register))
         {
             return null;
         }
 
-        return register[0] switch
+        if (targetAbi is null || targetAbi.Architecture == TargetArchitecture.Arm64)
         {
-            'x' or 'w' => (false, number),
-            'v' or 'q' or 'd' or 's' => (true, number),
-            _ => null
-        };
+            if (register.Length >= 2
+                && int.TryParse(register.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var number))
+            {
+                switch (register[0])
+                {
+                    case 'x' or 'w' or 'X' or 'W':
+                        return (false, number);
+                    case 'v' or 'q' or 'd' or 's' or 'V' or 'Q' or 'D' or 'S':
+                        return (true, number);
+                }
+            }
+
+            if (targetAbi is not null && targetAbi.TryClassifyRegister(register, out var arm64Info))
+            {
+                if (arm64Info.Domain == AbiRegisterDomain.Integer
+                    && arm64Info.CanonicalName.Length >= 2
+                    && arm64Info.CanonicalName[0] == 'x'
+                    && int.TryParse(arm64Info.CanonicalName.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var gpNum))
+                {
+                    return (false, gpNum);
+                }
+
+                if (arm64Info.Domain is AbiRegisterDomain.Float or AbiRegisterDomain.SimdVector
+                    && arm64Info.CanonicalName.Length >= 2
+                    && int.TryParse(arm64Info.CanonicalName.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var vecNum))
+                {
+                    return (true, vecNum);
+                }
+            }
+
+            return null;
+        }
+
+        if (!targetAbi.TryClassifyRegister(register, out var info)
+            || info.Domain is AbiRegisterDomain.StackPointer or AbiRegisterDomain.Flags or AbiRegisterDomain.Unknown)
+        {
+            return null;
+        }
+
+        var isVector = info.Domain is AbiRegisterDomain.Float or AbiRegisterDomain.SimdVector;
+        if (targetAbi.Architecture == TargetArchitecture.Arm32)
+        {
+            var arm32Num = info.CanonicalName switch
+            {
+                "lr" => 14,
+                "pc" => 15,
+                _ => ParseTrailingNumber(info.CanonicalName)
+            };
+            return arm32Num is { } n ? (isVector, n) : null;
+        }
+
+        if (targetAbi.Architecture is TargetArchitecture.X64 or TargetArchitecture.X86)
+        {
+            if (isVector)
+            {
+                return ParseTrailingNumber(info.CanonicalName) is { } vNum ? (true, vNum) : null;
+            }
+
+            var x86Num = info.CanonicalName switch
+            {
+                "rax" or "eax" => 0,
+                "rdx" or "edx" => 1,
+                "rcx" or "ecx" => 2,
+                "rbx" or "ebx" => 3,
+                "rsi" or "esi" => 4,
+                "rdi" or "edi" => 5,
+                "rbp" or "ebp" => 6,
+                _ => ParseTrailingNumber(info.CanonicalName)
+            };
+            return x86Num is { } gNum ? (false, gNum) : null;
+        }
+
+        return ParseTrailingNumber(info.CanonicalName) is { } genericNum ? (isVector, genericNum) : null;
+    }
+
+    private static int? ParseTrailingNumber(string name)
+    {
+        var i = name.Length;
+        while (i > 0 && char.IsAsciiDigit(name[i - 1]))
+        {
+            i--;
+        }
+
+        return i < name.Length && int.TryParse(name.AsSpan(i), NumberStyles.None, CultureInfo.InvariantCulture, out var n)
+            ? n
+            : null;
     }
 }

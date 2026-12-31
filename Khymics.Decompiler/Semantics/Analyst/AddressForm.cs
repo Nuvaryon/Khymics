@@ -161,8 +161,9 @@ internal sealed class AddressForm
     /// </summary>
     public static AddressForm Of(
         SemanticExpression expression,
-        IReadOnlyDictionary<int, SemanticExpression> definitions) =>
-        Of(expression, definitions, new HashSet<int>(), new Dictionary<int, AddressForm>(), 0);
+        IReadOnlyDictionary<int, SemanticExpression> definitions,
+        int pointerSize = 8) =>
+        Of(expression, definitions, new HashSet<int>(), new Dictionary<int, AddressForm>(), 0, pointerSize);
 
     /// <summary>
     /// 同上，调用方自带按局部记的记忆表：在同一张定义表上问很多个地址时，每条定义链只展开一次。
@@ -170,8 +171,9 @@ internal sealed class AddressForm
     public static AddressForm Of(
         SemanticExpression expression,
         IReadOnlyDictionary<int, SemanticExpression> definitions,
-        Dictionary<int, AddressForm> expanded) =>
-        Of(expression, definitions, new HashSet<int>(), expanded, 0);
+        Dictionary<int, AddressForm> expanded,
+        int pointerSize = 8) =>
+        Of(expression, definitions, new HashSet<int>(), expanded, 0, pointerSize);
 
     /// <summary>
     /// 递归深度的保险（不是语义上的截断）。以前是 24：FGS 体里每开一块 alloca 是两层减法（<c>p - n - n</c>），六七个类型形参的方法
@@ -185,14 +187,20 @@ internal sealed class AddressForm
         IReadOnlyDictionary<int, SemanticExpression> definitions,
         HashSet<int> expanding,
         Dictionary<int, AddressForm> expanded,
-        int depth)
+        int depth,
+        int pointerSize)
     {
         if (depth > MaxDepth)
         {
             return Atom(AtomKey(expression), expression);
         }
 
-        if (SemanticConstants.TryInt64(expression, out var constant))
+        if (FramePointerAddressFolding.TryLostStackPointer(expression, out var lostFrame))
+        {
+            return Atom(FrameAtom, expression).Offset(lostFrame);
+        }
+
+        if (SemanticConstants.TryConstantInt64(expression, out var constant))
         {
             return Const(constant);
         }
@@ -209,64 +217,108 @@ internal sealed class AddressForm
 
             case SemanticExpression.Local local
                 when definitions.TryGetValue(local.Id, out var defined)
-                     && IsAddressArithmetic(defined)
+                     && IsAddressArithmetic(defined, pointerSize)
                      && expanding.Add(local.Id):
             {
-                var result = Of(defined, definitions, expanding, expanded, depth + 1);
+                var result = Of(defined, definitions, expanding, expanded, depth + 1, pointerSize);
                 expanding.Remove(local.Id);
                 expanded[local.Id] = result;
                 return result;
             }
 
             case SemanticExpression.Binary { Operator: "+" or "add" } sum:
-                return Of(sum.Left, definitions, expanding, expanded, depth + 1).Plus(Of(sum.Right, definitions, expanding, expanded, depth + 1));
+                return Of(sum.Left, definitions, expanding, expanded, depth + 1, pointerSize)
+                    .Plus(Of(sum.Right, definitions, expanding, expanded, depth + 1, pointerSize));
 
             case SemanticExpression.Binary { Operator: "-" or "sub" } difference:
-                return Of(difference.Left, definitions, expanding, expanded, depth + 1).Minus(Of(difference.Right, definitions, expanding, expanded, depth + 1));
+                return Of(difference.Left, definitions, expanding, expanded, depth + 1, pointerSize)
+                    .Minus(Of(difference.Right, definitions, expanding, expanded, depth + 1, pointerSize));
 
             case SemanticExpression.Binary { Operator: "<<" } shift
-                when SemanticConstants.TryInt64(shift.Right, out var amount) && amount is >= 0 and < 62:
-                return Of(shift.Left, definitions, expanding, expanded, depth + 1).Times(1L << (int)amount);
+                when SemanticConstants.TryConstantInt64(shift.Right, out var amount) && amount is >= 0 and < 62:
+                return Of(shift.Left, definitions, expanding, expanded, depth + 1, pointerSize).Times(1L << (int)amount);
 
             case SemanticExpression.Binary { Operator: "*" } product
-                when SemanticConstants.TryInt64(product.Right, out var right):
-                return Of(product.Left, definitions, expanding, expanded, depth + 1).Times(right);
+                when SemanticConstants.TryConstantInt64(product.Right, out var right):
+                return Of(product.Left, definitions, expanding, expanded, depth + 1, pointerSize).Times(right);
 
             case SemanticExpression.Binary { Operator: "*" } product
-                when SemanticConstants.TryInt64(product.Left, out var left):
-                return Of(product.Right, definitions, expanding, expanded, depth + 1).Times(left);
+                when SemanticConstants.TryConstantInt64(product.Left, out var left):
+                return Of(product.Right, definitions, expanding, expanded, depth + 1, pointerSize).Times(left);
 
             case SemanticExpression.Unary { Operator: "-" } negated:
-                return Of(negated.Operand, definitions, expanding, expanded, depth + 1).Times(-1);
+                return Of(negated.Operand, definitions, expanding, expanded, depth + 1, pointerSize).Times(-1);
 
-            // 下标进地址前的 sxtw / 截断：数组下标合法时不改变数值（越界早已被边界检查挡下）。
-            case SemanticExpression.Unary { Operator: "sign_extend" or "truncate" or "cast" } widened
-                when widened.Type is TypeConstraint.Integer or TypeConstraint.Unknown or TypeConstraint.NativePointer:
-                return Of(widened.Operand, definitions, expanding, expanded, depth + 1);
+            // 下标进地址前的 sxtw / zero_extend / 不改值宽度的整/指针 cast：只剥离保值转换，绝不剥离 truncate 或浮点<->整数转换。
+            case SemanticExpression.Unary { Operator: "sign_extend" or "zero_extend" } widened
+                when widened.Operand.Type is not TypeConstraint.Float
+                    && widened.Type is TypeConstraint.Integer or TypeConstraint.Unknown or TypeConstraint.NativePointer:
+                return Of(widened.Operand, definitions, expanding, expanded, depth + 1, pointerSize);
+
+            case SemanticExpression.Unary { Operator: "cast" } cast
+                when cast.Operand.Type is not TypeConstraint.Float
+                    && cast.Type is TypeConstraint.Integer or TypeConstraint.Unknown or TypeConstraint.NativePointer
+                        or TypeConstraint.ManagedReference or TypeConstraint.ManagedByRef
+                    && !IsNarrowingCast(cast.Operand.Type, cast.Type, pointerSize):
+                return Of(cast.Operand, definitions, expanding, expanded, depth + 1, pointerSize);
 
             case SemanticExpression.RuntimeIntrinsic { Name: "ptr.add" or "arm64.add", Arguments: [var left, var right] }:
-                return Of(left, definitions, expanding, expanded, depth + 1).Plus(Of(right, definitions, expanding, expanded, depth + 1));
+                return Of(left, definitions, expanding, expanded, depth + 1, pointerSize)
+                    .Plus(Of(right, definitions, expanding, expanded, depth + 1, pointerSize));
+
+            // 只化简访存后的基址寄存器。预变址和后变址的实际访存位置由各自的 load/store 保留。
+            case SemanticExpression.RuntimeIntrinsic writeback when TryWriteback(writeback, out var basis, out var delta):
+                return Of(basis, definitions, expanding, expanded, depth + 1, pointerSize).Offset(delta);
 
             // sbfiz x, #k, #w（w ≥ 32）：x 的低 w 位符号扩展再左移 k，就是下标进地址前的 sxtw + lsl，与上面同一条约定。
             case SemanticExpression.RuntimeIntrinsic { Name: "arm64.sbfiz", Arguments: [var value, var lsb, var width] }
-                when SemanticConstants.TryInt64(lsb, out var shift) && shift is >= 0 and < 62
-                    && SemanticConstants.TryInt64(width, out var bits) && bits >= 32:
-                return Of(value, definitions, expanding, expanded, depth + 1).Times(1L << (int)shift);
+                when SemanticConstants.TryConstantInt64(lsb, out var shift) && shift is >= 0 and < 62
+                    && SemanticConstants.TryConstantInt64(width, out var bits) && bits >= 32:
+                return Of(value, definitions, expanding, expanded, depth + 1, pointerSize).Times(1L << (int)shift);
 
             case SemanticExpression.RuntimeIntrinsic { Name: "ptr.subtract" or "arm64.sub", Arguments: [var left, var right] }:
-                return Of(left, definitions, expanding, expanded, depth + 1).Minus(Of(right, definitions, expanding, expanded, depth + 1));
+                return Of(left, definitions, expanding, expanded, depth + 1, pointerSize)
+                    .Minus(Of(right, definitions, expanding, expanded, depth + 1, pointerSize));
         }
 
         return Atom(AtomKey(expression), expression);
     }
 
-    private static bool IsAddressArithmetic(SemanticExpression expression) => expression switch
+    private static bool TryWriteback(SemanticExpression.RuntimeIntrinsic intrinsic, out SemanticExpression basis, out long delta)
+    {
+        basis = null!;
+        delta = 0;
+        if (!SemanticMethodWalk.IsWritebackIntrinsic(intrinsic.Name)
+            || intrinsic.Arguments is not [var original, var displacement]
+            || !SemanticConstants.TryConstantInt64(displacement, out delta))
+        {
+            return false;
+        }
+
+        basis = original;
+        return true;
+    }
+
+    private static bool IsNarrowingCast(TypeConstraint from, TypeConstraint to, int pointerSize = 8)
+    {
+        var fromWidth = ProposalVerifier.WidthOf(from, pointerSize);
+        var toWidth = ProposalVerifier.WidthOf(to, pointerSize);
+        return fromWidth > 0 && toWidth > 0 && toWidth < fromWidth;
+    }
+
+    private static bool IsAddressArithmetic(SemanticExpression expression, int pointerSize = 8) => expression switch
     {
         SemanticExpression.Constant => true,
         SemanticExpression.Local => true,
         SemanticExpression.Binary { Operator: "+" or "add" or "-" or "sub" or "<<" or "*" } => true,
-        SemanticExpression.Unary { Operator: "-" or "sign_extend" or "truncate" or "cast" } => true,
+        SemanticExpression.Unary { Operator: "-" or "sign_extend" or "zero_extend" } unary => unary.Operand.Type is not TypeConstraint.Float,
+        SemanticExpression.Unary { Operator: "cast" } cast =>
+            cast.Operand.Type is not TypeConstraint.Float
+            && cast.Type is TypeConstraint.Integer or TypeConstraint.Unknown or TypeConstraint.NativePointer
+                or TypeConstraint.ManagedReference or TypeConstraint.ManagedByRef
+            && !IsNarrowingCast(cast.Operand.Type, cast.Type, pointerSize),
         SemanticExpression.RuntimeIntrinsic { Name: "ptr.add" or "arm64.add" or "ptr.subtract" or "arm64.sub" or "arm64.sbfiz" } => true,
+        SemanticExpression.RuntimeIntrinsic intrinsic => TryWriteback(intrinsic, out _, out _),
         SemanticExpression.Unknown unknown => unknown.Reason.Contains("sp#0", StringComparison.Ordinal),
         _ => false
     };

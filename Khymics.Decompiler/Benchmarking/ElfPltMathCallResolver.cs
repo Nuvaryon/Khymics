@@ -1,4 +1,5 @@
 using System.Globalization;
+using Khymics.Decompiler.Binary;
 using Khymics.Decompiler.Evidence;
 using Khymics.Decompiler.Ir;
 using Khymics.Decompiler.Model;
@@ -16,36 +17,53 @@ namespace Khymics.Decompiler.Benchmarking;
 public sealed class ElfPltMathCallResolver(
     IReadOnlyDictionary<ulong, string> pltSymbols,
     ICallTargetResolver fallback,
-    TypeKey? unityMathf = null) : ICallTargetResolver
+    TypeKey? unityMathf = null,
+    TargetAbiSpec? abiSpec = null,
+    string coreLibAssembly = "mscorlib.dll",
+    IBinaryImage? image = null) : ICallTargetResolver
 {
     private readonly IReadOnlyDictionary<ulong, string> _pltSymbols =
         pltSymbols ?? throw new ArgumentNullException(nameof(pltSymbols));
     private readonly ICallTargetResolver _fallback =
         fallback ?? throw new ArgumentNullException(nameof(fallback));
+    private readonly TargetAbiSpec _abiSpec = abiSpec ?? TargetAbiSpec.Aapcs64;
+    private readonly string _coreLibAssembly = string.IsNullOrWhiteSpace(coreLibAssembly) ? "mscorlib.dll" : coreLibAssembly;
+    private readonly IBinaryImage? _image = image;
 
     public ProvenFact<CallTargetBinding>? ResolveCall(
         SsaMethod method,
         SsaOperation operation)
     {
         if (operation.Attributes?.TryGetValue("target", out var text) == true
-            && TryAddress(text, out var address)
-            && _pltSymbols.TryGetValue(address, out var symbol)
-            && LibmMathBindings.TryBind(symbol, unityMathf, operation.Evidence, out var binding))
+            && TryAddress(text, out var address))
         {
-            var proof = new EvidenceSet(
-            [
-                new EvidenceRef(
-                    EvidenceSourceKind.Derived,
+            if (!_pltSymbols.TryGetValue(address, out var symbol) && _image is not null)
+            {
+                var peeled = VeneerResolver.ResolveTarget(_image, address);
+                if (peeled != address)
+                {
+                    _pltSymbols.TryGetValue(peeled, out symbol);
+                }
+            }
+
+            if (symbol is not null
+                && LibmMathBindings.TryBind(symbol, unityMathf, operation.Evidence, out var binding, _coreLibAssembly, _abiSpec))
+            {
+                var proof = new EvidenceSet(
+                [
+                    new EvidenceRef(
+                        EvidenceSourceKind.Derived,
+                        EvidenceConfidence.Fact,
+                        "elf.plt-libm",
+                        $"PLT 导入 {symbol} 对应 {binding.DisplayName}",
+                        AddressStart: address,
+                        AddressEnd: address)
+                ]);
+                return new ProvenFact<CallTargetBinding>(
+                    binding,
                     EvidenceConfidence.Fact,
-                    "elf.plt-libm",
-                    $"PLT 导入 {symbol} 对应 {binding.DisplayName}",
-                    AddressStart: address,
-                    AddressEnd: address)
-            ]);
-            return new ProvenFact<CallTargetBinding>(
-                binding,
-                EvidenceConfidence.Fact,
-                operation.Evidence.Union(proof));
+                    operation.Evidence.Union(proof));
+            }
         }
 
         return _fallback.ResolveCall(method, operation);

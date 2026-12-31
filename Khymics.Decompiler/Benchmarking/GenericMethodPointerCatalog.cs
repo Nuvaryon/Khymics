@@ -20,7 +20,7 @@ namespace Khymics.Decompiler.Benchmarking;
 public static class GenericMethodPointerCatalog
 {
     public static ImmutableArray<ScriptMethodRecord> Synthesize(
-        ElfImage image,
+        IBinaryImage image,
         FactDb facts,
         MetadataTypeNaming naming,
         IReadOnlySet<ulong> known,
@@ -32,7 +32,7 @@ public static class GenericMethodPointerCatalog
     /// （如 <c>SqlInt32..ctor(int)</c> 与 <c>Nullable&lt;int&gt;..ctor(int)</c>）同时保留，交由调用点根据隐藏 <c>MethodInfo*</c> 精确消歧。
     /// </summary>
     public static ImmutableArray<ScriptMethodRecord> Synthesize(
-        ElfImage image,
+        IBinaryImage image,
         FactDb facts,
         MetadataTypeNaming naming,
         IReadOnlySet<(ulong Address, string Name)> knownSites,
@@ -40,7 +40,7 @@ public static class GenericMethodPointerCatalog
         SynthesizeCore(image, facts, naming, knownAddresses: null, knownSites: knownSites, metadata);
 
     private static ImmutableArray<ScriptMethodRecord> SynthesizeCore(
-        ElfImage image,
+        IBinaryImage image,
         FactDb facts,
         MetadataTypeNaming naming,
         IReadOnlySet<ulong>? knownAddresses,
@@ -58,6 +58,7 @@ public static class GenericMethodPointerCatalog
         }
 
         var byAddress = new Dictionary<ulong, List<ScriptMethodRecord>>();
+        var seen = new HashSet<SynthesizedRecordKey>();
         foreach (var (specIndex, pointerIndex) in entries)
         {
             if (pointerIndex < 0
@@ -92,6 +93,13 @@ public static class GenericMethodPointerCatalog
                 continue;
             }
 
+            var classArguments = InstTypes(facts, spec.Value.ClassInstIndex);
+            var methodArguments = InstTypes(facts, spec.Value.MethodInstIndex);
+            if (!seen.Add(new SynthesizedRecordKey(address, fullName, method.Value.Index, classArguments, methodArguments)))
+            {
+                continue;
+            }
+
             var record = new ScriptMethodRecord(
                 address,
                 fullName,
@@ -100,21 +108,122 @@ public static class GenericMethodPointerCatalog
                 owner.Value.AssemblyName)
             {
                 MethodDefinitionIndex = method.Value.Index,
-                ClassArguments = InstTypes(facts, spec.Value.ClassInstIndex),
-                MethodArguments = InstTypes(facts, spec.Value.MethodInstIndex)
+                ClassArguments = classArguments,
+                MethodArguments = methodArguments,
+                SeparatorIndex = ownerName.Length
             };
             if (!byAddress.TryGetValue(address, out var list))
             {
                 byAddress[address] = list = [];
             }
 
-            if (!list.Any(existing => existing.Name == record.Name))
-            {
-                list.Add(record);
-            }
+            list.Add(record);
         }
 
         return [.. byAddress.OrderBy(pair => pair.Key).SelectMany(pair => pair.Value)];
+    }
+
+    private readonly struct SynthesizedRecordKey(
+        ulong address,
+        string name,
+        int methodDefinitionIndex,
+        ImmutableArray<int> classArguments,
+        ImmutableArray<int> methodArguments) : IEquatable<SynthesizedRecordKey>
+    {
+        private readonly int _hash = ComputeHash(address, name, methodDefinitionIndex, classArguments, methodArguments);
+
+        public ulong Address { get; } = address;
+        public string Name { get; } = name;
+        public int MethodDefinitionIndex { get; } = methodDefinitionIndex;
+        public ImmutableArray<int> ClassArguments { get; } = classArguments;
+        public ImmutableArray<int> MethodArguments { get; } = methodArguments;
+
+        public bool Equals(SynthesizedRecordKey other) =>
+            Address == other.Address
+            && MethodDefinitionIndex == other.MethodDefinitionIndex
+            && string.Equals(Name, other.Name, StringComparison.Ordinal)
+            && SequenceEquals(ClassArguments, other.ClassArguments)
+            && SequenceEquals(MethodArguments, other.MethodArguments);
+
+        public override bool Equals(object? obj) => obj is SynthesizedRecordKey other && Equals(other);
+
+        public override int GetHashCode() => _hash;
+
+        private static bool SequenceEquals(ImmutableArray<int> left, ImmutableArray<int> right)
+        {
+            var l = left.IsDefault ? ReadOnlySpan<int>.Empty : left.AsSpan();
+            var r = right.IsDefault ? ReadOnlySpan<int>.Empty : right.AsSpan();
+            return l.SequenceEqual(r);
+        }
+
+        private static int ComputeHash(
+            ulong address,
+            string name,
+            int methodDef,
+            ImmutableArray<int> classArgs,
+            ImmutableArray<int> methodArgs)
+        {
+            var hc = new HashCode();
+            hc.Add(address);
+            hc.Add(name, StringComparer.Ordinal);
+            hc.Add(methodDef);
+            if (!classArgs.IsDefault)
+            {
+                hc.Add(classArgs.Length);
+                foreach (var item in classArgs)
+                {
+                    hc.Add(item);
+                }
+            }
+
+            if (!methodArgs.IsDefault)
+            {
+                hc.Add(methodArgs.Length);
+                foreach (var item in methodArgs)
+                {
+                    hc.Add(item);
+                }
+            }
+
+            return hc.ToHashCode();
+        }
+    }
+
+    /// <summary>
+    /// 单遍同时完成已有记录的泛型实参回填（<see cref="Annotate"/>）与缺失泛型实例入口的合成（<see cref="Synthesize(IBinaryImage,FactDb,MetadataTypeNaming,IReadOnlySet{ValueTuple{ulong,string}},GlobalMetadata?)"/>），
+    /// 避免在大型镜像上对 <c>genericMethodTable</c> 重复扫描与格式化两次。
+    /// </summary>
+    public static (ImmutableArray<ScriptMethodRecord> AnnotatedRecords, ImmutableArray<ScriptMethodRecord> SynthesizedNewRecords) AnnotateAndSynthesize(
+        IBinaryImage image,
+        FactDb facts,
+        MetadataTypeNaming naming,
+        ImmutableArray<ScriptMethodRecord> records,
+        IReadOnlySet<(ulong Address, string Name)> knownSites,
+        GlobalMetadata? metadata = null)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        ArgumentNullException.ThrowIfNull(facts);
+        ArgumentNullException.ThrowIfNull(naming);
+        ArgumentNullException.ThrowIfNull(knownSites);
+
+        var allInstances = SynthesizeCore(image, facts, naming, knownAddresses: null, knownSites: null, metadata);
+        if (allInstances.IsEmpty)
+        {
+            return (records, []);
+        }
+
+        var uniqueBySite = BuildUniqueSiteMap(allInstances);
+        var annotated = ApplyAnnotations(records, uniqueBySite);
+        var synthesizedBuilder = ImmutableArray.CreateBuilder<ScriptMethodRecord>();
+        foreach (var item in allInstances)
+        {
+            if (!knownSites.Contains((item.Address, item.Name)))
+            {
+                synthesizedBuilder.Add(item);
+            }
+        }
+
+        return (annotated, synthesizedBuilder.ToImmutable());
     }
 
     /// <summary>
@@ -124,7 +233,7 @@ public static class GenericMethodPointerCatalog
     /// 完整转储反而少了这份事实。同一地址上按同样的命名规则合成出的名字与转储的名字相同的那一项才认（共享的一份代码对着好几个 MethodSpec）。
     /// </summary>
     public static ImmutableArray<ScriptMethodRecord> Annotate(
-        ElfImage image,
+        IBinaryImage image,
         FactDb facts,
         MetadataTypeNaming naming,
         ImmutableArray<ScriptMethodRecord> records,
@@ -133,39 +242,67 @@ public static class GenericMethodPointerCatalog
         ArgumentNullException.ThrowIfNull(image);
         ArgumentNullException.ThrowIfNull(facts);
         ArgumentNullException.ThrowIfNull(naming);
-        // 若同一地址上多个不同命名空间的同名类型参数（如 UnityEngine.Color 与 System.Drawing.Color）
-        // 在去命名空间的 DumperName 上碰撞，仅当分组唯一（或同一 MethodDefinition+实参表完全一致）时才回填，避免静默附错实参索引。
-        var instances = Synthesize(image, facts, naming, new HashSet<ulong>(), metadata)
-            .GroupBy(record => (record.Address, record.Name))
-            .Where(group =>
-            {
-                var list = group.ToArray();
-                if (list.Length == 1)
-                {
-                    return true;
-                }
-
-                var first = list[0];
-                return list.All(item =>
-                    item.MethodDefinitionIndex == first.MethodDefinitionIndex
-                    && item.ClassArguments.SequenceEqual(first.ClassArguments)
-                    && item.MethodArguments.SequenceEqual(first.MethodArguments));
-            })
-            .ToDictionary(group => group.Key, group => group.First());
-        if (instances.Count == 0)
+        var allInstances = SynthesizeCore(image, facts, naming, knownAddresses: null, knownSites: null, metadata);
+        if (allInstances.IsEmpty)
         {
             return records;
         }
 
-        var builder = records.ToBuilder();
-        for (var index = 0; index < builder.Count; index++)
+        return ApplyAnnotations(records, BuildUniqueSiteMap(allInstances));
+    }
+
+    private static Dictionary<(ulong Address, string Name), ScriptMethodRecord> BuildUniqueSiteMap(
+        ImmutableArray<ScriptMethodRecord> allInstances)
+    {
+        // 若同一地址上多个不同命名空间的同名类型参数（如 UnityEngine.Color 与 System.Drawing.Color）
+        // 在去命名空间的 DumperName 上碰撞，仅当分组唯一（或同一 MethodDefinition+实参表完全一致）时才回填，避免静默附错实参索引。
+        var map = new Dictionary<(ulong Address, string Name), ScriptMethodRecord>();
+        var ambiguous = new HashSet<(ulong Address, string Name)>();
+        foreach (var item in allInstances)
         {
-            var record = builder[index];
+            var key = (item.Address, item.Name);
+            if (ambiguous.Contains(key))
+            {
+                continue;
+            }
+
+            if (!map.TryGetValue(key, out var first))
+            {
+                map[key] = item;
+                continue;
+            }
+
+            if (item.MethodDefinitionIndex != first.MethodDefinitionIndex
+                || !item.ClassArguments.SequenceEqual(first.ClassArguments)
+                || !item.MethodArguments.SequenceEqual(first.MethodArguments))
+            {
+                map.Remove(key);
+                ambiguous.Add(key);
+            }
+        }
+
+        return map;
+    }
+
+    private static ImmutableArray<ScriptMethodRecord> ApplyAnnotations(
+        ImmutableArray<ScriptMethodRecord> records,
+        Dictionary<(ulong Address, string Name), ScriptMethodRecord> instances)
+    {
+        if (instances.Count == 0 || records.IsEmpty)
+        {
+            return records;
+        }
+
+        ImmutableArray<ScriptMethodRecord>.Builder? builder = null;
+        for (var index = 0; index < records.Length; index++)
+        {
+            var record = records[index];
             if (record.MethodDefinitionIndex is null
                 && record.Address != 0
                 && instances.TryGetValue((record.Address, record.Name), out var instance)
                 && (record.Token is null || record.Token == instance.Token))
             {
+                builder ??= records.ToBuilder();
                 builder[index] = record with
                 {
                     MethodDefinitionIndex = instance.MethodDefinitionIndex,
@@ -175,7 +312,7 @@ public static class GenericMethodPointerCatalog
             }
         }
 
-        return builder.ToImmutable();
+        return builder is null ? records : builder.ToImmutable();
     }
 
     /// <summary>
@@ -185,7 +322,7 @@ public static class GenericMethodPointerCatalog
     /// 完全共享（<c>__Il2CppFullySharedGenericType</c>）的体按不定长的值经地址传 T。导出泛型定义时有这一份就用它。
     /// </summary>
     public static IReadOnlyDictionary<int, ulong> ReferenceSharedEntries(
-        ElfImage image,
+        IBinaryImage image,
         FactDb facts,
         MetadataTypeNaming naming,
         GlobalMetadata? metadata = null)
@@ -202,7 +339,7 @@ public static class GenericMethodPointerCatalog
     /// 那里 T 已经是具体的结构体，形参类型、寄存器排法、字段布局全是那一个实例的（`new Color(lane0, lane1, …)` 一类半截残留）。
     /// </summary>
     public static IReadOnlyDictionary<int, ulong> FullySharedEntries(
-        ElfImage image,
+        IBinaryImage image,
         FactDb facts,
         MetadataTypeNaming naming,
         GlobalMetadata? metadata = null)
@@ -217,7 +354,7 @@ public static class GenericMethodPointerCatalog
     /// 其次取共享实参数最多的部分共享体，避免直接跌落到随机单一值特化体。
     /// </summary>
     public static IReadOnlyDictionary<int, ulong> PartiallySharedEntries(
-        ElfImage image,
+        IBinaryImage image,
         FactDb facts,
         MetadataTypeNaming naming,
         GlobalMetadata? metadata = null)
@@ -280,7 +417,7 @@ public static class GenericMethodPointerCatalog
 
     /// <summary>实参全都满足 <paramref name="shared"/> 的第一份有代码的实例，按方法定义记。</summary>
     private static IReadOnlyDictionary<int, ulong> SharedEntries(
-        ElfImage image,
+        IBinaryImage image,
         FactDb facts,
         Func<int, bool> shared,
         GlobalMetadata? metadata)
@@ -343,7 +480,7 @@ public static class GenericMethodPointerCatalog
         };
 
     private static List<(int Spec, int Pointer)>? ResolveEntries(
-        ElfImage image,
+        IBinaryImage image,
         FactDb facts,
         GlobalMetadata? metadata,
         ulong pointerCount)
@@ -464,7 +601,7 @@ public static class GenericMethodPointerCatalog
     /// 步长与位移按目标自己验：每一项的 spec 下标都在 methodSpecs 里、指针下标都在 genericMethodPointers 里（-1 是没有代码）才认。
     /// </summary>
     private static List<(int Spec, int Pointer)>? ReadEntries(
-        ElfImage image,
+        IBinaryImage image,
         RegistrationTable table,
         int specCount,
         ulong pointerCount)
@@ -493,8 +630,12 @@ public static class GenericMethodPointerCatalog
             var valid = true;
             for (var index = 0; index < (int)table.Count && valid; index++)
             {
-                var spec = BinaryPrimitives.ReadInt32LittleEndian(span[(index * stride)..]);
-                var pointer = BinaryPrimitives.ReadInt32LittleEndian(span[(index * stride + pointerOffset)..]);
+                var spec = image.IsLittleEndian
+                    ? BinaryPrimitives.ReadInt32LittleEndian(span[(index * stride)..])
+                    : BinaryPrimitives.ReadInt32BigEndian(span[(index * stride)..]);
+                var pointer = image.IsLittleEndian
+                    ? BinaryPrimitives.ReadInt32LittleEndian(span[(index * stride + pointerOffset)..])
+                    : BinaryPrimitives.ReadInt32BigEndian(span[(index * stride + pointerOffset)..]);
                 valid = spec >= 0 && spec < specCount && pointer >= -1 && (pointer < 0 || (ulong)pointer < pointerCount);
                 entries.Add((spec, pointer));
             }

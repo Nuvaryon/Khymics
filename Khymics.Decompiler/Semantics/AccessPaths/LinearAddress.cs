@@ -112,11 +112,31 @@ internal sealed class AddressEvaluator(AccessPathFacts facts)
                 return LinearAddress.Constant(value);
             case SemanticExpression.Binary { Operator: "+" } add:
                 return Add(Eval(add.Left, depth + 1, ref failure), Eval(add.Right, depth + 1, ref failure), ref failure);
-            // (x << k) | c，0 <= c < 2^k：低位全零，按位或就是加法。
-            case SemanticExpression.Binary { Operator: "|" or "or", Left: SemanticExpression.Binary { Operator: "<<" } high } merged
-                when AccessPathFacts.TryInteger(high.Right, out var highBits) && highBits is > 0 and <= 32
-                    && AccessPathFacts.TryInteger(merged.Right, out var low) && low >= 0 && low < 1L << (int)highBits:
-                return Add(Eval(high, depth + 1, ref failure), LinearAddress.Constant(low), ref failure);
+            case SemanticExpression.Binary { Operator: "|" or "or" } merged:
+            {
+                var high = AccessPathFacts.TryInteger(merged.Right, out var low) ? merged.Left
+                    : AccessPathFacts.TryInteger(merged.Left, out low) ? merged.Right : null;
+                string? ignored = null;
+                if (high is not null && low >= 0
+                    && Eval(high, depth + 1, ref ignored) is { Base: null } linear)
+                {
+                    // 每项系数均为 2^k 的倍数时，低 k 位完全由常量位移决定。
+                    // 在该范围内并入位掩码，不依赖行偏移是局部、连乘还是多次移位。
+                    var scales = 0UL;
+                    foreach (var term in linear.Terms)
+                    {
+                        scales |= (ulong)term.Scale;
+                    }
+
+                    var variableBits = scales | unchecked(0UL - scales);
+                    if (((ulong)low & variableBits) == 0)
+                    {
+                        return linear with { Offset = linear.Offset | low };
+                    }
+                }
+
+                return Leaf(expression, depth, ref failure);
+            }
             case SemanticExpression.Binary { Operator: "-" } sub:
                 return Add(
                     Eval(sub.Left, depth + 1, ref failure),
@@ -197,14 +217,16 @@ internal sealed class AddressEvaluator(AccessPathFacts facts)
                 Arguments: [_, var whenTrue, var whenFalse]
             }:
                 if (AccessPathFacts.TryInteger(whenTrue, out var zeroT) && zeroT == 0
-                    && Eval(whenFalse, depth + 1, ref failure) is { Base: { } arrFalse, Offset: >= ManagedArrayType.VectorOffset } nonNullFalse
+                    && Eval(whenFalse, depth + 1, ref failure) is { Base: { } arrFalse, Offset: var offFalse } nonNullFalse
+                    && offFalse >= facts.ArrayLayout.VectorOffset
                     && ManagedArrayType.IsSingleDimensional(arrFalse.Type))
                 {
                     return nonNullFalse;
                 }
 
                 if (AccessPathFacts.TryInteger(whenFalse, out var zeroF) && zeroF == 0
-                    && Eval(whenTrue, depth + 1, ref failure) is { Base: { } arrTrue, Offset: >= ManagedArrayType.VectorOffset } nonNullTrue
+                    && Eval(whenTrue, depth + 1, ref failure) is { Base: { } arrTrue, Offset: var offTrue } nonNullTrue
+                    && offTrue >= facts.ArrayLayout.VectorOffset
                     && ManagedArrayType.IsSingleDimensional(arrTrue.Type))
                 {
                     return nonNullTrue;
@@ -217,13 +239,23 @@ internal sealed class AddressEvaluator(AccessPathFacts facts)
                 Operator: "sign_extend" or "zero_extend" or "int_convert" or "uint_convert"
             } widen when widen.Operand.Type is TypeConstraint.Integer or TypeConstraint.Enum or TypeConstraint.Unknown:
                 return Eval(widen.Operand, depth + 1, ref failure);
+            // 指针宽度下的引用/指针到整数或指针的显式转换（如 `to_pointer(arr)`）不改变底层机器地址。
+            case SemanticExpression.Unary
+            {
+                Operator: "to_pointer" or "pointer_to_int" or "int_to_pointer" or "cast" or "int_convert" or "uint_convert"
+            } ptrCast when (AccessPathFacts.IsBaseType(ptrCast.Operand.Type) || ptrCast.Operand.Type is TypeConstraint.NativePointer)
+                && (ptrCast.Type is TypeConstraint.NativePointer or TypeConstraint.Unknown
+                    || ptrCast.Type is TypeConstraint.Integer intTarget && intTarget.Width >= facts.PointerBytes * 8):
+                return Eval(ptrCast.Operand, depth + 1, ref failure);
             // ARM64 uxtw 零扩展 32 位下标到 64 位（and x, x, #0xffffffff）：与 zero_extend 等价。
             case SemanticExpression.Binary { Operator: "&" } mask
-                when AccessPathFacts.TryInteger(mask.Right, out var rightMask) && rightMask == 0xFFFFFFFFL
+                when facts.PointerBytes == 8
+                    && AccessPathFacts.TryInteger(mask.Right, out var rightMask) && rightMask == 0xFFFFFFFFL
                     && mask.Left.Type is TypeConstraint.Integer or TypeConstraint.Enum or TypeConstraint.Unknown:
                 return Eval(mask.Left, depth + 1, ref failure);
             case SemanticExpression.Binary { Operator: "&" } mask
-                when AccessPathFacts.TryInteger(mask.Left, out var leftMask) && leftMask == 0xFFFFFFFFL
+                when facts.PointerBytes == 8
+                    && AccessPathFacts.TryInteger(mask.Left, out var leftMask) && leftMask == 0xFFFFFFFFL
                     && mask.Right.Type is TypeConstraint.Integer or TypeConstraint.Enum or TypeConstraint.Unknown:
                 return Eval(mask.Right, depth + 1, ref failure);
             case SemanticExpression.AddressOf { Target: var addrTarget }:
@@ -239,6 +271,12 @@ internal sealed class AddressEvaluator(AccessPathFacts facts)
             // C# fixed (T* p = arr) 产生的可空数组数据指针局部：所有非零赋值都是同一个稳定 / 快照数组 + 32。
             case SemanticExpression.Local pinned when facts.TryPinnedArrayBase(pinned.Id, out var pinnedArray, out var pinnedOffset):
                 return new LinearAddress(pinnedArray, [], pinnedOffset);
+            // 引用快照只借定义的类型。即使字段在本块暂时稳定，也不能把一次读取变成第二次读取。
+            case SemanticExpression.Local { Type: TypeConstraint.Unknown } snapshot
+                when facts.SingleDefinition(snapshot.Id) is { } source && AccessPathFacts.IsBaseType(source.Type)
+                    && source is SemanticExpression.Field or SemanticExpression.ArrayElement
+                        or SemanticExpression.Call or SemanticExpression.Dereference:
+                return Leaf(snapshot, depth, ref failure);
             case SemanticExpression.Local local when facts.TryPureDefinition(local.Id, out var definition)
                 && !AccessPathFacts.IsBaseType(local.Type):
             {
@@ -292,11 +330,35 @@ internal sealed class AddressEvaluator(AccessPathFacts facts)
             // 写多次的地址局部：在这个使用点上唯一到达、且一路透明的那次定义。只展开一层。
             case SemanticExpression.Local local when !_inReaching
                 && Use is { } use
-                && !AccessPathFacts.IsBaseType(local.Type)
                 && facts.AssignCount(local.Id) >= 2
                 && facts.Reaching.TryResolve(local.Id, use, out var reached)
                 && AccessPathFacts.IsLoosePure(reached):
             {
+                if (AccessPathFacts.IsBaseType(local.Type))
+                {
+                    if (reached is SemanticExpression.Local or SemanticExpression.Parameter)
+                    {
+                        return Leaf(expression, depth, ref failure);
+                    }
+
+                    _inReaching = true;
+                    try
+                    {
+                        string? ignored = null;
+                        if (Eval(reached, depth + 1, ref ignored) is { Base: not null } reachedInterior
+                            && (reachedInterior.Offset != 0 || reachedInterior.Terms.Length > 0))
+                        {
+                            return reachedInterior;
+                        }
+                    }
+                    finally
+                    {
+                        _inReaching = false;
+                    }
+
+                    return Leaf(expression, depth, ref failure);
+                }
+
                 _inReaching = true;
                 try
                 {
@@ -500,7 +562,7 @@ internal sealed class AddressEvaluator(AccessPathFacts facts)
             return false;
         }
 
-        if (offset == ManagedArrayType.BoundsOffset)
+        if (offset == facts.ArrayLayout.BoundsOffset)
         {
             var derefOwner = DerefSingle(owner, facts);
             if (ManagedArrayType.IsArray(owner.Type) || ManagedArrayType.IsArray(derefOwner.Type))
@@ -509,10 +571,10 @@ internal sealed class AddressEvaluator(AccessPathFacts facts)
             }
         }
 
-        // &bounds[k]：load(load(arr, 16), k*16)
+        // &bounds[k]：load(load(arr, BoundsOffset), k*BoundsStride)
         return offset >= 0
-            && offset % ManagedArrayType.BoundsStride == 0
-            && offset <= ManagedArrayType.BoundsStride * 32
+            && offset % facts.ArrayLayout.BoundsStride == 0
+            && offset <= facts.ArrayLayout.BoundsStride * 32
             && IsArrayBoundsLike(DerefSingle(owner, facts), facts, depth + 1);
     }
 
@@ -525,12 +587,38 @@ internal sealed class AddressEvaluator(AccessPathFacts facts)
                 Members.IsDefaultOrEmpty: true,
                 CollectionItems.IsDefaultOrEmpty: true
             } when original is SemanticExpression.NewObject => true,
-            SemanticExpression.RuntimeIntrinsic { Name: "call.unknown" or "call.indirect" or "object_new", Arguments: var args } =>
+            SemanticExpression.RuntimeIntrinsic { Operation: RuntimeOperation.ThreadStaticData } => true,
+            SemanticExpression.RuntimeIntrinsic { Name: "call.unknown" or "call.indirect" or "object_new" or "il2cpp.thread_static_data", Arguments: var args } =>
                 args.Any(arg => IsTypeInfoLike(arg, facts)) || (isRoot && current.Type is TypeConstraint.Unknown && args.IsDefaultOrEmpty),
             _ => false
         };
 
-    private static LinearAddress? Add(LinearAddress? left, LinearAddress? right, ref string? failure)
+    private static bool IsArrayBoundLengthDescriptor(SemanticExpression expression, AccessPathFacts facts)
+    {
+        var current = DerefSingle(expression, facts);
+        if (current is SemanticExpression.Call { DisplayName: "GetLength", Receiver: { } lenArr, Arguments: [var dimArg] }
+            && AccessPathFacts.TryInteger(dimArg, out var dim)
+            && dim is >= 0 and < 32
+            && (ManagedArrayType.IsArray(lenArr.Type) || ManagedArrayType.IsArray(DerefSingle(lenArr, facts).Type)))
+        {
+            return true;
+        }
+
+        return current is SemanticExpression.RuntimeIntrinsic { Name: "load.unknown" or "load.compound", Arguments: [var owner, var disp, ..] }
+            && AccessPathFacts.TryInteger(disp, out var offset)
+            && offset >= 0
+            && offset % facts.ArrayLayout.BoundsStride == 0
+            && offset <= facts.ArrayLayout.BoundsStride * 32
+            && IsArrayBoundsPointer(DerefSingle(owner, facts), facts);
+    }
+
+    private static bool IsArrayBoundsPointer(SemanticExpression expression, AccessPathFacts facts) =>
+        expression is SemanticExpression.RuntimeIntrinsic { Name: "load.unknown" or "load.compound", Arguments: [var owner, var disp, ..] }
+        && AccessPathFacts.TryInteger(disp, out var offset)
+        && offset == facts.ArrayLayout.BoundsOffset
+        && (ManagedArrayType.IsArray(owner.Type) || ManagedArrayType.IsArray(DerefSingle(owner, facts).Type));
+
+    private LinearAddress? Add(LinearAddress? left, LinearAddress? right, ref string? failure)
     {
         if (left is null || right is null)
         {
@@ -539,8 +627,24 @@ internal sealed class AddressEvaluator(AccessPathFacts facts)
 
         if (left.Base is not null && right.Base is not null)
         {
-            failure ??= "two-bases";
-            return null;
+            // 多维数组寻址里 arr.GetLength(k) / bounds[k].length 作为整数维长与数组基址相加，不是独立的指针基址。
+            if (left.RuntimeDescriptorOnly && !right.RuntimeDescriptorOnly
+                && left.Terms.Length == 0 && left.Offset == 0
+                && IsArrayBoundLengthDescriptor(left.Base, facts))
+            {
+                left = LinearAddress.OfIndex(left.Base);
+            }
+            else if (right.RuntimeDescriptorOnly && !left.RuntimeDescriptorOnly
+                && right.Terms.Length == 0 && right.Offset == 0
+                && IsArrayBoundLengthDescriptor(right.Base, facts))
+            {
+                right = LinearAddress.OfIndex(right.Base);
+            }
+            else
+            {
+                failure ??= "two-bases";
+                return null;
+            }
         }
 
         var terms = left.Terms.ToList();
@@ -562,7 +666,7 @@ internal sealed class AddressEvaluator(AccessPathFacts facts)
         return new LinearAddress(left.Base ?? right.Base, [.. terms], unchecked(left.Offset + right.Offset), runtimeOnly);
     }
 
-    private static LinearAddress? Scale(LinearAddress? value, long factor, ref string? failure)
+    private LinearAddress? Scale(LinearAddress? value, long factor, ref string? failure)
     {
         if (value is null)
         {
@@ -571,8 +675,18 @@ internal sealed class AddressEvaluator(AccessPathFacts facts)
 
         if (value.Base is not null)
         {
-            failure ??= factor == -1 ? "negated-base" : "scaled-base";
-            return null;
+            // 多维数组寻址里 arr.GetLength(k) / bounds[k].length 被乘以步长或左移（如 GetLength(2) << 2），
+            // 此时它是整数维长项，不应按 &bounds[k] 运行时描述符基址拒掉。
+            if (value.RuntimeDescriptorOnly && value.Terms.Length == 0 && value.Offset == 0
+                && IsArrayBoundLengthDescriptor(value.Base, facts))
+            {
+                value = LinearAddress.OfIndex(value.Base);
+            }
+            else
+            {
+                failure ??= factor == -1 ? "negated-base" : "scaled-base";
+                return null;
+            }
         }
 
         return new LinearAddress(

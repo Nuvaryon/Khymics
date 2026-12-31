@@ -74,9 +74,7 @@ public static class CoreCutover
                 or JsonException
                 or InvalidDataException
                 or ArgumentException
-                or InvalidOperationException
-                or OverflowException
-                or NullReferenceException)
+                or InvalidOperationException)
         {
             return DecompilerCore.PythonOracle;
         }

@@ -2,6 +2,11 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Khymics.Decompiler\Khymics.Decompiler.csproj" />
+    <ProjectReference Include="..\Khymics.Decompiler.Dynamic.Unicorn\Khymics.Decompiler.Dynamic.Unicorn.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Khymics.Decompiler.Tests" />
   </ItemGroup>
 
   <PropertyGroup>

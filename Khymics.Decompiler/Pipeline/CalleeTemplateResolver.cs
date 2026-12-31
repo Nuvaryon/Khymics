@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
 using Khymics.Decompiler.Benchmarking;
 using Khymics.Decompiler.Disassembly;
 using Khymics.Decompiler.Ir;
@@ -17,6 +18,8 @@ namespace Khymics.Decompiler.Pipeline;
 internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
 {
     private const int MaxCandidateBytes = 640;
+    private const int MaxMemberBodyBytes = 1024;
+    private const int MaxLiftBytes = 2048;
     private const int MaxCandidates = 16;
 
     /// <summary>候选声明类型的上限（成员声明类型、外层、嵌在里面的类型合计）：嵌套类型多的类（一堆状态机 / 显示类）不逐个枚举到底。</summary>
@@ -55,6 +58,7 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
     private readonly HashSet<ulong> _lifting = [];
     private readonly bool _modelMatches;
     private readonly Dictionary<string, ImmutableHashSet<string>> _friendAssembliesByImage = new(StringComparer.OrdinalIgnoreCase);
+    private readonly INativeStubInspector _stubInspector;
     private NativeDecompilerSession? _session;
 
     public CalleeTemplateResolver(
@@ -102,6 +106,9 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
             && model.Methods.Length > 0
             && _facts.Methods.TryGetValue(model.Methods.Length / 2, out var probe)
             && string.Equals(probe.Value.Name, model.Methods[model.Methods.Length / 2].Name, StringComparison.Ordinal);
+        _stubInspector = adapters.AbiDescriptor.Architecture == TargetArchitecture.Arm64
+            ? Arm64NativeStubInspector.Instance
+            : new DecodedNativeStubInspector(adapters.AbiDescriptor);
     }
 
     private static readonly int TraceLevel =
@@ -565,7 +572,9 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
         {
             for (var index = definition.Methods.Start; index < definition.Methods.End; index++)
             {
-                if (index != trigger.Index && Candidate(caller, definition, index, receiverType, returning: true) is { IsOverridable: false } candidate)
+                // 字段和方法分表编号，仅排除作为触发点的方法本身。
+                if ((!trigger.IsMethod || index != trigger.Index)
+                    && Candidate(caller, definition, index, receiverType, returning: true) is { IsOverridable: false } candidate)
                 {
                     result.Add(candidate);
                 }
@@ -675,7 +684,7 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
         }
     }
 
-    private enum CandidateTouch
+    internal enum CandidateTouch
     {
         No,
         Unknown,
@@ -719,70 +728,14 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
             return CandidateTouch.Unknown;
         }
 
-        // 字段按位移扫到的读写分两档：基址是入口处的 x0（还没被改写）时是 Receiver，别的基址只是 Direct——位移相同的别的对象的字段
-        // （g3 FakeMediationCallbacks 每个 InvokeOnXxx 都经委托对象读 `[x8, #0x40]`，与 0x40 上的事件字段同位移）。候选按档排、上限之后才截，
-        // 只按 Direct 排时体积小的同类方法占满上限，真正经 this 读这个字段的 InvokeOnRewardedAdHidden 被截掉。
-        var touched = CandidateTouch.No;
-        var receiverLive = true;
-        for (var at = candidate.Address; at < candidate.Address + (ulong)candidate.CodeBytes; at += 4)
-        {
-            if (!_session.TryReadCode(at, out var word))
-            {
-                return CandidateTouch.Unknown;
-            }
-
-            if (targets is not null)
-            {
-                if ((word & 0x7C000000) == 0x14000000
-                    && targets.Contains(unchecked(at + (ulong)((long)((int)(word & 0x3FFFFFF) << 6 >> 6) * 4))))
-                {
-                    return CandidateTouch.Direct;
-                }
-            }
-            else if (Arm64MemoryOperand.TryRange(word, out var start, out var width)
-                // 值类型的字段表可能按装箱布局记，未装箱时差一个对象头。
-                && (offset >= start && offset < start + width
-                    || offset - InstanceOffsetFields.ObjectHeader >= start && offset - InstanceOffsetFields.ObjectHeader < start + width))
-            {
-                if (receiverLive && (word >> 5 & 0x1F) == 0)
-                {
-                    return CandidateTouch.Receiver;
-                }
-
-                touched = CandidateTouch.Direct;
-            }
-
-            receiverLive &= !WritesX0(word);
-        }
-
-        return targets is null ? touched : CandidateTouch.Unknown;
-    }
-
-    /// <summary>
-    /// 这条指令可能改写 x0：调用（返回值、调用者保存寄存器）、目标寄存器字段是 0 的读（读写类看 L 位）和数据处理（比较写 xzr，不算）。
-    /// 宁可多算：多算只是少给一档 Receiver。
-    /// </summary>
-    private static bool WritesX0(uint word)
-    {
-        if ((word & 0x7C000000) == 0x14000000 || (word & 0xFFFFFC1F) == 0xD63F0000)
-        {
-            // BL / B、BLR：B 不返回，BL / BLR 之后 x0 是返回值。
-            return (word & 0x80000000) != 0 || (word & 0xFFFFFC1F) == 0xD63F0000;
-        }
-
-        if ((word & 0x0A000000) == 0x08000000)
-        {
-            // 读写类：只有读改写目标寄存器（成对读的第二个目标在 [14:10]）。
-            var load = (word >> 22 & 1) == 1;
-            return load && ((word & 0x1F) == 0 || (word & 0x3A000000) == 0x28000000 && (word >> 10 & 0x1F) == 0);
-        }
-
-        if ((word & 0x1C000000) == 0x14000000 || (word & 0x1C000000) == 0x10000000 && (word & 0x1F) == 31)
-        {
-            return false;
-        }
-
-        return (word & 0x1F) == 0;
+        var objectHeaderBytes = checked((int)((_adapters as IRuntimeStructureFacts)?.RuntimeLayout?.ObjectHeaderSize
+            ?? _adapters.AbiDescriptor.Abi.ObjectHeaderBytes));
+        return _stubInspector.ClassifyFieldOrCallTouch(
+            _session,
+            candidate,
+            offset,
+            objectHeaderBytes,
+            targets);
     }
 
     /// <inheritdoc cref="ICalleeOutliningFacts.BaseType"/>
@@ -913,9 +866,6 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
         return result;
     }
 
-    /// <summary>AArch64 <c>ret</c>（<c>RET X30</c>）。</summary>
-    private const uint ReturnInstruction = 0xD65F03C0;
-
     public OutliningCandidate? IdentityGetter(MethodKey caller, TypeKey owner, TypeKey result)
     {
         if (!_modelMatches || CallerType(caller) is null || _adapters.OutliningType(owner) is not { } definition)
@@ -931,10 +881,9 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
         OutliningCandidate? found = null;
         for (var index = Math.Max(0, definition.Methods.Start); index < definition.Methods.End; index++)
         {
-            // 体是一条 ret（不是同样 4 字节的尾调用 `b 别的方法`）：x0 原样带回，返回的就是 this。
-            if (Candidate(caller, definition, index, null, returning: true) is { IsStatic: false, IsOverridable: false, CodeBytes: 4 } candidate
-                && _session.TryReadCode(candidate.Address, out var only)
-                && only == ReturnInstruction
+            // 体是一条纯 ret（x0 / 首参寄存器原样带回，返回的就是 this）。
+            if (Candidate(caller, definition, index, null, returning: true) is { IsStatic: false, IsOverridable: false } candidate
+                && _stubInspector.IsIdentityReturnStub(_session, candidate)
                 && _facts.Methods.TryGetValue(index, out var fact)
                 && fact.Value.Parameters.Count == 0
                 && fact.Value.ReturnTypeIndex is { } returned
@@ -1030,91 +979,12 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
             }
         }
 
-        // O(1) 原生 AArch64 指令预检：Extract 严格要求单基本块（Blocks.Count == 1）。
-        // 仅放行可由 ClassInitGuardFolding / MetadataInit 折回单块的短前向跳过（跳过 2..6 条含 BL 的初始化守卫），
-        // 其余任何条件分支、向后循环跳、间接跳转或长前向跳注定产生 ≥2 块，直接剪枝（零 Capstone 分配）。
         if (_session is null)
         {
             return true;
         }
 
-        var start = candidate.Address;
-        var end = start + (ulong)candidate.CodeBytes;
-        for (var offset = 0; offset + 4 <= candidate.CodeBytes; offset += 4)
-        {
-            var pc = start + (ulong)offset;
-            if (!_session.TryReadCode(pc, out var insn))
-            {
-                return true;
-            }
-
-            // BR (indirect branch / jump table)
-            if ((insn & 0xFFFFFC1Fu) == 0xD61F0000u)
-            {
-                return false;
-            }
-
-            long relBytes = 0;
-            var isCondBranch = false;
-            if ((insn & 0xFF000010u) == 0x54000000u) // B.cond (imm19 << 2)
-            {
-                relBytes = SignExtend((insn >> 5) & 0x7FFFFu, 19) << 2;
-                isCondBranch = true;
-            }
-            else if ((insn & 0x7E000000u) == 0x34000000u) // CBZ / CBNZ (imm19 << 2)
-            {
-                relBytes = SignExtend((insn >> 5) & 0x7FFFFu, 19) << 2;
-                isCondBranch = true;
-            }
-            else if ((insn & 0x7E000000u) == 0x36000000u) // TBZ / TBNZ (imm14 << 2)
-            {
-                relBytes = SignExtend((insn >> 5) & 0x3FFFu, 14) << 2;
-                isCondBranch = true;
-            }
-            else if ((insn & 0xFC000000u) == 0x14000000u) // B (imm26 << 2)
-            {
-                relBytes = SignExtend(insn & 0x3FFFFFFu, 26) << 2;
-                var target = unchecked((ulong)((long)pc + relBytes));
-                if (target >= start && target < end)
-                {
-                    return false;
-                }
-
-                continue;
-            }
-
-            if (isCondBranch)
-            {
-                // 仅放行短前向 cctor/metadata 初始化守卫（跳过 2..6 条指令且区间内含 BL）。
-                if (relBytes < 8 || relBytes > 24)
-                {
-                    return false;
-                }
-
-                var hasBlInGuard = false;
-                for (var probe = pc + 4; probe < unchecked((ulong)((long)pc + relBytes)) && probe + 4 <= end; probe += 4)
-                {
-                    if (_session.TryReadCode(probe, out var inner) && (inner & 0xFC000000u) == 0x94000000u)
-                    {
-                        hasBlInGuard = true;
-                        break;
-                    }
-                }
-
-                if (!hasBlInGuard)
-                {
-                    return false;
-                }
-            }
-        }
-
-        return true;
-
-        static long SignExtend(uint value, int bits)
-        {
-            var shift = 64 - bits;
-            return ((long)value << shift) >> shift;
-        }
+        return _stubInspector.MayBeSingleBlockValueFunction(_session, candidate);
     }
 
     /// <inheritdoc />
@@ -1451,93 +1321,13 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
     /// </summary>
     private bool WrapperMayCallTrigger(OutliningCandidate candidate, HashSet<ulong> triggerTargets, out bool directTouch)
     {
-        directTouch = false;
         if (_session is null)
         {
+            directTouch = false;
             return true;
         }
 
-        var end = candidate.Address + (ulong)candidate.CodeBytes;
-        var hasIndirect = false;
-        for (var at = candidate.Address; at < end; at += 4)
-        {
-            if (!_session.TryReadCode(at, out var word))
-            {
-                return true;
-            }
-
-            // B / BL (imm26 << 2)
-            if ((word & 0x7C000000u) == 0x14000000u)
-            {
-                var target = unchecked(at + (ulong)((long)((int)(word & 0x03FFFFFFu) << 6 >> 6) * 4));
-                if (triggerTargets.Contains(target))
-                {
-                    directTouch = true;
-                    return true;
-                }
-
-                // 兼容链接器生成的 1 跳范围扩展 veneer 桩（单条 B 或 ADRP+ADD+BR）。
-                if ((target < candidate.Address || target >= end)
-                    && !_byAddress.ContainsKey(target)
-                    && TryResolveVeneerTarget(target, out var veneerTarget)
-                    && triggerTargets.Contains(veneerTarget))
-                {
-                    directTouch = true;
-                    return true;
-                }
-
-                continue;
-            }
-
-            // BLR Xn / BR Xn（虚分派 / 函数指针 / RGCTX 间接调用）
-            if ((word & 0xFFFFFC1Fu) == 0xD63F0000u || (word & 0xFFFFFC1Fu) == 0xD61F0000u)
-            {
-                hasIndirect = true;
-            }
-        }
-
-        return hasIndirect;
-    }
-
-    private bool TryResolveVeneerTarget(ulong address, out ulong target)
-    {
-        target = 0;
-        if (_session is null || !_session.TryReadCode(address, out var w0))
-        {
-            return false;
-        }
-
-        // 单条 B imm26
-        if ((w0 & 0xFC000000u) == 0x14000000u)
-        {
-            target = unchecked(address + (ulong)((long)((int)(w0 & 0x03FFFFFFu) << 6 >> 6) * 4));
-            return true;
-        }
-
-        // 典型 AArch64 范围扩展桩：ADRP x16/x17, page; ADD x16/x17, x16/x17, #imm12; BR x16/x17
-        if ((w0 & 0x9F000000u) == 0x90000000u
-            && _session.TryReadCode(address + 4, out var w1)
-            && _session.TryReadCode(address + 8, out var w2)
-            && (w1 & 0xFFC00000u) == 0x91000000u
-            && (w2 & 0xFFFFFC1Fu) == 0xD61F0000u)
-        {
-            var rd = w0 & 0x1Fu;
-            var rn1 = (w1 >> 5) & 0x1Fu;
-            var rd1 = w1 & 0x1Fu;
-            var rn2 = (w2 >> 5) & 0x1Fu;
-            if (rd == rn1 && rd == rd1 && rd == rn2)
-            {
-                var immlo = (w0 >> 29) & 0x3u;
-                var immhi = (w0 >> 5) & 0x7FFFFu;
-                var pageOffset = ((long)((int)((immhi << 2) | immlo) << 11 >> 11)) << 12;
-                var pageBase = (address & ~0xFFFUL) + unchecked((ulong)pageOffset);
-                var imm12 = (ulong)((w1 >> 10) & 0xFFFu);
-                target = unchecked(pageBase + imm12);
-                return true;
-            }
-        }
-
-        return false;
+        return _stubInspector.MayCallAnyTarget(_session, candidate, _byAddress, triggerTargets, out directTouch);
     }
 
     /// <param name="forwarder">
@@ -1757,10 +1547,16 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
 
         if (!IsGenericType(owner))
         {
-            // 非泛型类型上的泛型方法有好几份实例：取引用共享的那一份（方法实参全是 object）。
-            return records.Count == 1
-                ? records[0]
-                : records.FirstOrDefault(record => MethodInstantiationArguments(record.Name) is { Count: > 0 } arguments && arguments.All(argument => argument == "object"));
+            // 非泛型类型上的泛型方法有好几份实例：优先取引用共享（全 object），无引用共享（如 where T : struct 值类型约束）时退回首个非完全共享体。
+            if (records.Count == 1)
+            {
+                return records[0];
+            }
+
+            return records.FirstOrDefault(record =>
+                       MethodInstantiationArguments(record.Name) is { Count: > 0 } arguments
+                       && arguments.All(argument => argument == "object"))
+                   ?? records.FirstOrDefault(record => !IsFullySharedRecord(record));
         }
 
         IReadOnlyList<IReadOnlyList<string>>? wanted = null;
@@ -1787,6 +1583,7 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
         }
 
         ScriptMethodRecord? fallback = null;
+        ScriptMethodRecord? valueTypeFallback = null;
         foreach (var record in records)
         {
             if (InstantiationArguments(record.Name) is not { } arguments)
@@ -1809,6 +1606,11 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
 
                     fallback ??= record;
                 }
+                else if (!IsFullySharedRecord(record)
+                         && !arguments.Any(argument => argument.Contains("__Il2CppFullySharedGeneric", StringComparison.Ordinal)))
+                {
+                    valueTypeFallback ??= record;
+                }
 
                 continue;
             }
@@ -1826,8 +1628,11 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
             }
         }
 
-        return fallback;
+        return fallback ?? valueTypeFallback;
     }
+
+    private static bool IsFullySharedRecord(ScriptMethodRecord record) =>
+        record.Name.Contains("__Il2CppFullySharedGeneric", StringComparison.Ordinal);
 
     /// <summary>
     /// 实参在 il2cpp 共享规则下的拼法（与 script.json 的实例化名同一套）：引用类型共享成 object；
@@ -1961,45 +1766,39 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
         _ => null
     };
 
-    /// <summary>script 名 <c>Ns.Type&lt;a, b&gt;$$M</c> 里的类型实参（按顶层逗号切）。</summary>
-    /// <summary>实例记录名里方法名后面那组 <c>&lt;…&gt;</c>（泛型方法的实参）；没有为 null。只认顶层全是简单名字的（<c>M&lt;object, int&gt;</c>）。</summary>
+    /// <summary>实例记录名里方法名后面那组 <c>&lt;…&gt;</c>（泛型方法的实参）；没有为 null，按顶层逗号切（支持嵌套泛型）。</summary>
     internal static IReadOnlyList<string>? MethodInstantiationArguments(string scriptName)
     {
-        var separator = scriptName.LastIndexOf("$$", StringComparison.Ordinal);
-        if (separator < 0 || !scriptName.EndsWith('>'))
+        if (!ScriptMethodNames.TrySplitTypeAndMethod(scriptName, out _, out var methodPart) || !methodPart.EndsWith('>'))
         {
             return null;
         }
 
-        var method = scriptName[(separator + 2)..];
-        var open = method.IndexOf('<');
-        // 编译器起的名字以 `<` 开头（<Start>b__0），那组不是实参。
-        if (open <= 0 || method.IndexOf('<', open + 1) >= 0)
-        {
-            return null;
-        }
-
-        return [.. method[(open + 1)..^1].Split(',').Select(argument => argument.Trim())];
+        return SplitTrailingBalancedArguments(methodPart);
     }
 
     internal static IReadOnlyList<string>? InstantiationArguments(string scriptName)
     {
-        var separator = scriptName.LastIndexOf("$$", StringComparison.Ordinal);
-        var owner = separator < 0 ? scriptName : scriptName[..separator];
-        if (!owner.EndsWith('>'))
+        var owner = ScriptMethodNames.TrySplitTypeAndMethod(scriptName, out var ownerPart, out _) ? ownerPart : scriptName;
+        return SplitTrailingBalancedArguments(owner);
+    }
+
+    private static IReadOnlyList<string>? SplitTrailingBalancedArguments(string segment)
+    {
+        if (!segment.EndsWith('>'))
         {
             return null;
         }
 
         var depth = 0;
         var open = -1;
-        for (var index = owner.Length - 1; index >= 0; index--)
+        for (var index = segment.Length - 1; index >= 0; index--)
         {
-            if (owner[index] == '>')
+            if (segment[index] == '>')
             {
                 depth++;
             }
-            else if (owner[index] == '<' && --depth == 0)
+            else if (segment[index] == '<' && --depth == 0)
             {
                 open = index;
                 break;
@@ -2011,12 +1810,34 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
             return null;
         }
 
+        var prefixDepth = 0;
+        for (var index = 0; index < open; index++)
+        {
+            if (segment[index] == '<')
+            {
+                prefixDepth++;
+            }
+            else if (segment[index] == '>')
+            {
+                prefixDepth--;
+                if (prefixDepth < 0)
+                {
+                    return null;
+                }
+            }
+        }
+
+        if (prefixDepth != 0)
+        {
+            return null;
+        }
+
         var result = new List<string>();
         var start = open + 1;
         depth = 0;
-        for (var index = start; index < owner.Length - 1; index++)
+        for (var index = start; index < segment.Length - 1; index++)
         {
-            switch (owner[index])
+            switch (segment[index])
             {
                 case '<':
                     depth++;
@@ -2025,13 +1846,13 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
                     depth--;
                     break;
                 case ',' when depth == 0:
-                    result.Add(owner[start..index].Trim());
+                    result.Add(segment[start..index].Trim());
                     start = index + 1;
                     break;
             }
         }
 
-        result.Add(owner[start..^1].Trim());
+        result.Add(segment[start..^1].Trim());
         return result;
     }
 
@@ -2058,13 +1879,78 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
     public SemanticMethod? MemberBody(OutliningMember method) =>
         method.IsMethod
         && _modelMatches
+        && _session is { NestedLiftDepth: 0 }
         && method.Index < _model!.Methods.Length
         && _adapters.OutliningTypeAt(method.DeclaringType) is { } owner
         && SelectRecord(owner, _model.Methods[method.Index].Token, null) is { } record
+        && _boundaries.TryGetMethod(record.Address, out var boundary)
+        && boundary.StartAddress == record.Address
+        && boundary.Size <= MaxMemberBodyBytes
             ? Lift(record, out _)
             : null;
 
-    private const int MaxCachedBodyEntries = 4096;
+    internal const int MaxCachedBodyEntries = 4096;
+
+    private sealed class LruTracker
+    {
+        private readonly Lock _gate = new();
+        private readonly Dictionary<ulong, LinkedListNode<ulong>> _nodes = [];
+        private readonly LinkedList<ulong> _order = new();
+
+        public void Record<TValue>(ConcurrentDictionary<ulong, TValue> cache, ulong key, TValue value)
+        {
+            lock (_gate)
+            {
+                if (_nodes.TryGetValue(key, out var existing))
+                {
+                    _order.Remove(existing);
+                    _order.AddLast(existing);
+                }
+                else
+                {
+                    var node = _order.AddLast(key);
+                    _nodes[key] = node;
+                }
+
+                cache[key] = value;
+
+                while (_nodes.Count > MaxCachedBodyEntries && _order.First is { } oldest)
+                {
+                    _order.RemoveFirst();
+                    _nodes.Remove(oldest.Value);
+                    cache.TryRemove(oldest.Value, out _);
+                }
+            }
+        }
+
+        public void Touch(ulong key)
+        {
+            lock (_gate)
+            {
+                if (_nodes.TryGetValue(key, out var existing) && existing.Next is not null)
+                {
+                    _order.Remove(existing);
+                    _order.AddLast(existing);
+                }
+            }
+        }
+    }
+
+    private static readonly ConditionalWeakTable<object, LruTracker> s_bodyTrackers = new();
+
+    internal static bool TryGetBounded<TValue>(ConcurrentDictionary<ulong, TValue> cache, ulong key, out TValue value)
+    {
+        if (cache.TryGetValue(key, out value!))
+        {
+            s_bodyTrackers.GetOrCreateValue(cache).Touch(key);
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static void SetBounded<TValue>(ConcurrentDictionary<ulong, TValue> cache, ulong key, TValue value) =>
+        s_bodyTrackers.GetOrCreateValue(cache).Record(cache, key, value);
 
     /// <inheritdoc cref="ICalleeOutliningFacts.StructuredBody"/>
     public Structuring.StructuredStatement.Block? StructuredBody(OutliningCandidate candidate)
@@ -2074,7 +1960,7 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
             return null;
         }
 
-        if (_structuredBodies.TryGetValue(record.Address, out var cached))
+        if (TryGetBounded(_structuredBodies, record.Address, out var cached))
         {
             return cached;
         }
@@ -2084,9 +1970,9 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
         var semantic = Lift(record, out var transient);
         if (semantic is null)
         {
-            if (!transient && _structuredBodies.Count < MaxCachedBodyEntries)
+            if (!transient)
             {
-                _structuredBodies[record.Address] = null;
+                SetBounded(_structuredBodies, record.Address, null);
             }
 
             return null;
@@ -2103,29 +1989,21 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
         try
         {
             var structuredBody = _session.StructureSemanticRecord(record, semantic, token);
-            if (_structuredBodies.Count < MaxCachedBodyEntries)
-            {
-                _structuredBodies[record.Address] = structuredBody;
-            }
-
+            SetBounded(_structuredBodies, record.Address, structuredBody);
             return structuredBody;
         }
         catch (Exception exception) when (
             exception is KeyNotFoundException
                 or InvalidDataException
                 or NotSupportedException
-                or InvalidOperationException
                 or ArgumentException
-                or IndexOutOfRangeException
-                or OverflowException
-                or NullReferenceException
-                or InsufficientExecutionStackException)
+                or OverflowException)
         {
-            if (_structuredBodies.Count < MaxCachedBodyEntries)
-            {
-                _structuredBodies[record.Address] = null;
-            }
-
+            SetBounded(_structuredBodies, record.Address, null);
+            return null;
+        }
+        catch (InvalidOperationException)
+        {
             return null;
         }
         finally
@@ -2143,9 +2021,17 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
             return null;
         }
 
-        if (_bodies.TryGetValue(record.Address, out var cached))
+        if (TryGetBounded(_bodies, record.Address, out var cached))
         {
             return cached;
+        }
+
+        if (!_boundaries.TryGetMethod(record.Address, out var boundary)
+            || boundary.StartAddress != record.Address
+            || boundary.Size > MaxLiftBytes)
+        {
+            SetBounded(_bodies, record.Address, null);
+            return null;
         }
 
         if (_lifting.Contains(record.Address) || _session.NestedLiftDepth >= MaxNesting)
@@ -2160,11 +2046,7 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
         try
         {
             var body = _session.AnalyzeSemanticRecord(record, token);
-            if (_bodies.Count < MaxCachedBodyEntries)
-            {
-                _bodies[record.Address] = body;
-            }
-
+            SetBounded(_bodies, record.Address, body);
             return body;
         }
         catch (Exception exception) when (
@@ -2172,16 +2054,9 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
                 or InvalidDataException
                 or NotSupportedException
                 or ArgumentException
-                or IndexOutOfRangeException
-                or OverflowException
-                or NullReferenceException
-                or InsufficientExecutionStackException)
+                or OverflowException)
         {
-            if (_bodies.Count < MaxCachedBodyEntries)
-            {
-                _bodies[record.Address] = null;
-            }
-
+            SetBounded(_bodies, record.Address, null);
             return null;
         }
         catch (InvalidOperationException)
@@ -2298,5 +2173,454 @@ internal sealed class CalleeTemplateResolver : ICalleeOutliningFacts
         }
 
         return fields.Count == 0 ? [Everywhere] : fields.ToImmutable();
+    }
+
+    internal interface INativeStubInspector
+    {
+        bool IsIdentityReturnStub(NativeDecompilerSession session, OutliningCandidate candidate);
+
+        CandidateTouch ClassifyFieldOrCallTouch(
+            NativeDecompilerSession session,
+            OutliningCandidate candidate,
+            long offset,
+            int objectHeaderBytes,
+            HashSet<ulong>? targets);
+
+        bool MayBeSingleBlockValueFunction(NativeDecompilerSession session, OutliningCandidate candidate);
+
+        bool MayCallAnyTarget(
+            NativeDecompilerSession session,
+            OutliningCandidate candidate,
+            IReadOnlyDictionary<ulong, ScriptMethodRecord> byAddress,
+            HashSet<ulong> triggerTargets,
+            out bool directTouch);
+    }
+
+    private sealed class Arm64NativeStubInspector : INativeStubInspector
+    {
+        private const uint ReturnInstruction = 0xD65F03C0;
+
+        public static Arm64NativeStubInspector Instance { get; } = new();
+
+        public bool IsIdentityReturnStub(NativeDecompilerSession session, OutliningCandidate candidate) =>
+            candidate.CodeBytes == 4
+            && session.TryReadCode(candidate.Address, out var only)
+            && only == ReturnInstruction;
+
+        public CandidateTouch ClassifyFieldOrCallTouch(
+            NativeDecompilerSession session,
+            OutliningCandidate candidate,
+            long offset,
+            int objectHeaderBytes,
+            HashSet<ulong>? targets)
+        {
+            var touched = CandidateTouch.No;
+            var receiverLive = true;
+            for (var at = candidate.Address; at < candidate.Address + (ulong)candidate.CodeBytes; at += 4)
+            {
+                if (!session.TryReadCode(at, out var word))
+                {
+                    return CandidateTouch.Unknown;
+                }
+
+                if (targets is not null)
+                {
+                    if ((word & 0x7C000000) == 0x14000000
+                        && targets.Contains(unchecked(at + (ulong)((long)((int)(word & 0x3FFFFFF) << 6 >> 6) * 4))))
+                    {
+                        return CandidateTouch.Direct;
+                    }
+                }
+                else if (Arm64MemoryOperand.TryRange(word, out var start, out var width)
+                    && (offset >= start && offset < start + width
+                        || offset - objectHeaderBytes >= start && offset - objectHeaderBytes < start + width))
+                {
+                    if (receiverLive && (word >> 5 & 0x1F) == 0)
+                    {
+                        return CandidateTouch.Receiver;
+                    }
+
+                    touched = CandidateTouch.Direct;
+                }
+
+                receiverLive &= !WritesX0(word);
+            }
+
+            return targets is null ? touched : CandidateTouch.Unknown;
+        }
+
+        public bool MayBeSingleBlockValueFunction(NativeDecompilerSession session, OutliningCandidate candidate)
+        {
+            var start = candidate.Address;
+            var end = start + (ulong)candidate.CodeBytes;
+            for (var offset = 0; offset + 4 <= candidate.CodeBytes; offset += 4)
+            {
+                var pc = start + (ulong)offset;
+                if (!session.TryReadCode(pc, out var insn))
+                {
+                    return true;
+                }
+
+                if ((insn & 0xFFFFFC1Fu) == 0xD61F0000u)
+                {
+                    return false;
+                }
+
+                long relBytes = 0;
+                var isCondBranch = false;
+                if ((insn & 0xFF000010u) == 0x54000000u)
+                {
+                    relBytes = SignExtend((insn >> 5) & 0x7FFFFu, 19) << 2;
+                    isCondBranch = true;
+                }
+                else if ((insn & 0x7E000000u) == 0x34000000u)
+                {
+                    relBytes = SignExtend((insn >> 5) & 0x7FFFFu, 19) << 2;
+                    isCondBranch = true;
+                }
+                else if ((insn & 0x7E000000u) == 0x36000000u)
+                {
+                    relBytes = SignExtend((insn >> 5) & 0x3FFFu, 14) << 2;
+                    isCondBranch = true;
+                }
+                else if ((insn & 0xFC000000u) == 0x14000000u)
+                {
+                    relBytes = SignExtend(insn & 0x3FFFFFFu, 26) << 2;
+                    var target = unchecked((ulong)((long)pc + relBytes));
+                    if (target >= start && target < end)
+                    {
+                        return false;
+                    }
+
+                    continue;
+                }
+
+                if (isCondBranch)
+                {
+                    if (relBytes < 8 || relBytes > 24)
+                    {
+                        return false;
+                    }
+
+                    var hasBlInGuard = false;
+                    for (var probe = pc + 4; probe < unchecked((ulong)((long)pc + relBytes)) && probe + 4 <= end; probe += 4)
+                    {
+                        if (session.TryReadCode(probe, out var inner) && (inner & 0xFC000000u) == 0x94000000u)
+                        {
+                            hasBlInGuard = true;
+                            break;
+                        }
+                    }
+
+                    if (!hasBlInGuard)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+
+            static long SignExtend(uint value, int bits)
+            {
+                var shift = 64 - bits;
+                return ((long)value << shift) >> shift;
+            }
+        }
+
+        public bool MayCallAnyTarget(
+            NativeDecompilerSession session,
+            OutliningCandidate candidate,
+            IReadOnlyDictionary<ulong, ScriptMethodRecord> byAddress,
+            HashSet<ulong> triggerTargets,
+            out bool directTouch)
+        {
+            directTouch = false;
+            var end = candidate.Address + (ulong)candidate.CodeBytes;
+            var hasIndirect = false;
+            for (var at = candidate.Address; at < end; at += 4)
+            {
+                if (!session.TryReadCode(at, out var word))
+                {
+                    return true;
+                }
+
+                if ((word & 0x7C000000u) == 0x14000000u)
+                {
+                    var target = unchecked(at + (ulong)((long)((int)(word & 0x03FFFFFFu) << 6 >> 6) * 4));
+                    if (triggerTargets.Contains(target))
+                    {
+                        directTouch = true;
+                        return true;
+                    }
+
+                    if ((target < candidate.Address || target >= end)
+                        && !byAddress.ContainsKey(target)
+                        && TryResolveVeneerTarget(session, target, out var veneerTarget)
+                        && triggerTargets.Contains(veneerTarget))
+                    {
+                        directTouch = true;
+                        return true;
+                    }
+
+                    continue;
+                }
+
+                if ((word & 0xFFFFFC1Fu) == 0xD63F0000u || (word & 0xFFFFFC1Fu) == 0xD61F0000u)
+                {
+                    hasIndirect = true;
+                }
+            }
+
+            return hasIndirect;
+        }
+
+        private static bool TryResolveVeneerTarget(NativeDecompilerSession session, ulong address, out ulong target)
+        {
+            target = 0;
+            if (!session.TryReadCode(address, out var w0))
+            {
+                return false;
+            }
+
+            if ((w0 & 0xFC000000u) == 0x14000000u)
+            {
+                target = unchecked(address + (ulong)((long)((int)(w0 & 0x03FFFFFFu) << 6 >> 6) * 4));
+                return true;
+            }
+
+            if ((w0 & 0x9F000000u) == 0x90000000u
+                && session.TryReadCode(address + 4, out var w1)
+                && session.TryReadCode(address + 8, out var w2)
+                && (w1 & 0xFFC00000u) == 0x91000000u
+                && (w2 & 0xFFFFFC1Fu) == 0xD61F0000u)
+            {
+                var rd = w0 & 0x1Fu;
+                var rn1 = (w1 >> 5) & 0x1Fu;
+                var rd1 = w1 & 0x1Fu;
+                var rn2 = (w2 >> 5) & 0x1Fu;
+                if (rd == rn1 && rd == rd1 && rd == rn2)
+                {
+                    var immlo = (w0 >> 29) & 0x3u;
+                    var immhi = (w0 >> 5) & 0x7FFFFu;
+                    var pageOffset = ((long)((int)((immhi << 2) | immlo) << 11 >> 11)) << 12;
+                    var pageBase = (address & ~0xFFFUL) + unchecked((ulong)pageOffset);
+                    var imm12 = (ulong)((w1 >> 10) & 0xFFFu);
+                    target = unchecked(pageBase + imm12);
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool WritesX0(uint word)
+        {
+            if ((word & 0x7C000000) == 0x14000000 || (word & 0xFFFFFC1F) == 0xD63F0000)
+            {
+                return (word & 0x80000000) != 0 || (word & 0xFFFFFC1F) == 0xD63F0000;
+            }
+
+            if ((word & 0x0A000000) == 0x08000000)
+            {
+                var load = (word >> 22 & 1) == 1;
+                return load && ((word & 0x1F) == 0 || (word & 0x3A000000) == 0x28000000 && (word >> 10 & 0x1F) == 0);
+            }
+
+            if ((word & 0x1C000000) == 0x14000000 || (word & 0x1C000000) == 0x10000000 && (word & 0x1F) == 31)
+            {
+                return false;
+            }
+
+            return (word & 0x1F) == 0;
+        }
+    }
+
+    private sealed class DecodedNativeStubInspector(
+        TargetAbiDescriptor abiDescriptor) : INativeStubInspector
+    {
+        private readonly string? _firstArgRegister = abiDescriptor.CallArgumentRegisters.FirstOrDefault();
+
+        public bool IsIdentityReturnStub(NativeDecompilerSession session, OutliningCandidate candidate)
+        {
+            if (candidate.CodeBytes <= 0 || candidate.CodeBytes > 8)
+            {
+                return false;
+            }
+
+            if (session.TryReadCodeBytes(candidate.Address, candidate.CodeBytes) is not { } bytes)
+            {
+                return false;
+            }
+
+            var instructions = session.InstructionDecoder.Decode(bytes.Span, candidate.Address).Instructions;
+            if (instructions.Length != 1)
+            {
+                return false;
+            }
+
+            var classifier = MachineAnalysisBackendRegistry.TryGetFlowClassifier(session.BinaryImage.Architecture);
+            return classifier?.Classify(instructions[0]) == MachineFlowKind.Return;
+        }
+
+        public CandidateTouch ClassifyFieldOrCallTouch(
+            NativeDecompilerSession session,
+            OutliningCandidate candidate,
+            long offset,
+            int objectHeaderBytes,
+            HashSet<ulong>? targets)
+        {
+            if (candidate.CodeBytes <= 0 || session.TryReadCodeBytes(candidate.Address, candidate.CodeBytes) is not { } bytes)
+            {
+                return CandidateTouch.Unknown;
+            }
+
+            var instructions = session.InstructionDecoder.Decode(bytes.Span, candidate.Address).Instructions;
+            var classifier = MachineAnalysisBackendRegistry.TryGetFlowClassifier(session.BinaryImage.Architecture);
+            var touched = CandidateTouch.No;
+            var receiverLive = _firstArgRegister is not null;
+            foreach (var instruction in instructions)
+            {
+                var flow = classifier?.Classify(instruction) ?? MachineFlowKind.Normal;
+                if (targets is not null)
+                {
+                    if (flow is MachineFlowKind.DirectCall or MachineFlowKind.DirectBranch
+                        && (classifier?.GetTarget(instruction) ?? instruction.BranchTarget) is { } target
+                        && targets.Contains(target))
+                    {
+                        return CandidateTouch.Direct;
+                    }
+                }
+                else
+                {
+                    foreach (var operand in instruction.Operands)
+                    {
+                        if (operand.Memory is not { } memory)
+                        {
+                            continue;
+                        }
+
+                        var disp = memory.Displacement;
+                        var width = Math.Max(1, abiDescriptor.PointerSize);
+                        if ((offset >= disp && offset < disp + width)
+                            || (offset - objectHeaderBytes >= disp && offset - objectHeaderBytes < disp + width))
+                        {
+                            var baseCanon = memory.Base is { } reg
+                                ? abiDescriptor.CanonicalArgumentRegister(reg.CanonicalName)
+                                : null;
+                            if (receiverLive && string.Equals(baseCanon, _firstArgRegister, StringComparison.OrdinalIgnoreCase))
+                            {
+                                return CandidateTouch.Receiver;
+                            }
+
+                            touched = CandidateTouch.Direct;
+                        }
+                    }
+                }
+
+                if (flow is MachineFlowKind.DirectCall or MachineFlowKind.IndirectCall)
+                {
+                    receiverLive = false;
+                }
+                else if (instruction.Operands.Length > 0
+                    && instruction.Operands[0].Register is { } written
+                    && string.Equals(
+                        abiDescriptor.CanonicalArgumentRegister(written.CanonicalName),
+                        _firstArgRegister,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    receiverLive = false;
+                }
+            }
+
+            return targets is null ? touched : CandidateTouch.Unknown;
+        }
+
+        public bool MayBeSingleBlockValueFunction(NativeDecompilerSession session, OutliningCandidate candidate)
+        {
+            if (candidate.CodeBytes <= 0 || session.TryReadCodeBytes(candidate.Address, candidate.CodeBytes) is not { } bytes)
+            {
+                return true;
+            }
+
+            var instructions = session.InstructionDecoder.Decode(bytes.Span, candidate.Address).Instructions;
+            var classifier = MachineAnalysisBackendRegistry.TryGetFlowClassifier(session.BinaryImage.Architecture);
+            if (classifier is null)
+            {
+                return true;
+            }
+
+            var start = candidate.Address;
+            var end = start + (ulong)candidate.CodeBytes;
+            foreach (var instruction in instructions)
+            {
+                var flow = classifier.Classify(instruction);
+                if (flow == MachineFlowKind.IndirectBranch)
+                {
+                    return false;
+                }
+
+                if (flow == MachineFlowKind.Conditional)
+                {
+                    var target = classifier.GetTarget(instruction) ?? instruction.BranchTarget;
+                    if (target is not { } dst || dst <= instruction.Address || dst - instruction.Address > 32)
+                    {
+                        return false;
+                    }
+                }
+                else if (flow == MachineFlowKind.DirectBranch)
+                {
+                    var target = classifier.GetTarget(instruction) ?? instruction.BranchTarget;
+                    if (target is { } dst && dst >= start && dst < end)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        public bool MayCallAnyTarget(
+            NativeDecompilerSession session,
+            OutliningCandidate candidate,
+            IReadOnlyDictionary<ulong, ScriptMethodRecord> byAddress,
+            HashSet<ulong> triggerTargets,
+            out bool directTouch)
+        {
+            directTouch = false;
+            if (candidate.CodeBytes <= 0 || session.TryReadCodeBytes(candidate.Address, candidate.CodeBytes) is not { } bytes)
+            {
+                return true;
+            }
+
+            var instructions = session.InstructionDecoder.Decode(bytes.Span, candidate.Address).Instructions;
+            var classifier = MachineAnalysisBackendRegistry.TryGetFlowClassifier(session.BinaryImage.Architecture);
+            if (classifier is null)
+            {
+                return true;
+            }
+
+            var hasIndirect = false;
+            foreach (var instruction in instructions)
+            {
+                var flow = classifier.Classify(instruction);
+                if (flow is MachineFlowKind.DirectCall or MachineFlowKind.DirectBranch)
+                {
+                    var target = classifier.GetTarget(instruction) ?? instruction.BranchTarget;
+                    if (target is { } resolved && triggerTargets.Contains(resolved))
+                    {
+                        directTouch = true;
+                        return true;
+                    }
+                }
+                else if (flow is MachineFlowKind.IndirectCall or MachineFlowKind.IndirectBranch)
+                {
+                    hasIndirect = true;
+                }
+            }
+
+            return hasIndirect;
+        }
     }
 }

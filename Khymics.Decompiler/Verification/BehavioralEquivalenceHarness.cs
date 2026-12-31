@@ -99,34 +99,71 @@ public sealed class LoadedDecompiledAssembly : IDisposable
             return candidates[0];
         }
 
-        var matched = candidates.FirstOrDefault(m =>
+        var bestScore = -1;
+        var bestMatches = new List<MethodInfo>();
+        foreach (var candidate in candidates)
         {
-            var parameters = m.GetParameters();
+            var parameters = candidate.GetParameters();
+            var compatible = true;
+            var score = 0;
             for (var i = 0; i < parameters.Length; i++)
             {
+                var paramType = parameters[i].ParameterType;
+                var targetType = paramType.IsByRef ? paramType.GetElementType()! : paramType;
                 if (args[i] is null)
                 {
-                    if (parameters[i].ParameterType.IsValueType && Nullable.GetUnderlyingType(parameters[i].ParameterType) is null)
+                    if (targetType.IsValueType && Nullable.GetUnderlyingType(targetType) is null)
                     {
-                        return false;
+                        compatible = false;
+                        break;
                     }
+
+                    score += Nullable.GetUnderlyingType(targetType) is not null ? 2 : 1;
                 }
                 else
                 {
-                    var targetType = parameters[i].ParameterType.IsByRef
-                        ? parameters[i].ParameterType.GetElementType()!
-                        : parameters[i].ParameterType;
-                    if (!targetType.IsInstanceOfType(args[i]))
+                    var argType = args[i]!.GetType();
+                    if (targetType == argType)
                     {
-                        return false;
+                        score += 3;
+                    }
+                    else if (targetType.IsInstanceOfType(args[i]))
+                    {
+                        score += 1;
+                    }
+                    else
+                    {
+                        compatible = false;
+                        break;
                     }
                 }
             }
 
-            return true;
-        });
+            if (!compatible)
+            {
+                continue;
+            }
 
-        return matched ?? throw new MissingMethodException(type.FullName, methodName);
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestMatches.Clear();
+                bestMatches.Add(candidate);
+            }
+            else if (score == bestScore)
+            {
+                bestMatches.Add(candidate);
+            }
+        }
+
+        if (bestMatches.Count > 1)
+        {
+            throw new AmbiguousMatchException($"方法 {type.FullName}.{methodName} 存在 {bestMatches.Count} 个同等匹配的重载。");
+        }
+
+        return bestMatches.Count == 1
+            ? bestMatches[0]
+            : throw new MissingMethodException(type.FullName, methodName);
     }
 
     internal sealed class CollectibleLoadContext() : AssemblyLoadContext(isCollectible: true)
@@ -238,21 +275,11 @@ public static class BehavioralEquivalenceHarness
 
         if (expected is float ef && actual is float af)
         {
-            if (float.IsNaN(ef) && float.IsNaN(af))
-            {
-                return true;
-            }
-
             return BitConverter.SingleToInt32Bits(ef) == BitConverter.SingleToInt32Bits(af);
         }
 
         if (expected is double ed && actual is double ad)
         {
-            if (double.IsNaN(ed) && double.IsNaN(ad))
-            {
-                return true;
-            }
-
             return BitConverter.DoubleToInt64Bits(ed) == BitConverter.DoubleToInt64Bits(ad);
         }
 
@@ -326,10 +353,11 @@ public static class BehavioralEquivalenceHarness
             var actualFields = actualType.GetFields(fieldFlags);
             if (expectedFields.Length == actualFields.Length)
             {
+                var actualByName = actualFields.ToDictionary(f => f.Name, StringComparer.Ordinal);
                 for (var i = 0; i < expectedFields.Length; i++)
                 {
-                    if (expectedFields[i].Name != actualFields[i].Name
-                        || !ValuesBitEqual(expectedFields[i].GetValue(expected), actualFields[i].GetValue(actual)))
+                    if (!actualByName.TryGetValue(expectedFields[i].Name, out var actualField)
+                        || !ValuesBitEqual(expectedFields[i].GetValue(expected), actualField.GetValue(actual)))
                     {
                         return false;
                     }
@@ -392,11 +420,38 @@ public static class BehavioralEquivalenceHarness
         if (value is Array array)
         {
             var cloned = (Array)array.Clone();
-            if (array.Rank == 1 && !array.GetType().GetElementType()!.IsValueType)
+            var elementType = array.GetType().GetElementType()!;
+            if (!elementType.IsValueType && cloned.Length > 0)
             {
-                for (var i = 0; i < cloned.Length; i++)
+                if (array.Rank == 1)
                 {
-                    cloned.SetValue(CloneValue(cloned.GetValue(i)), i);
+                    for (var i = 0; i < cloned.Length; i++)
+                    {
+                        cloned.SetValue(CloneValue(cloned.GetValue(i)), i);
+                    }
+                }
+                else
+                {
+                    var indices = new int[array.Rank];
+                    for (var dim = 0; dim < array.Rank; dim++)
+                    {
+                        indices[dim] = array.GetLowerBound(dim);
+                    }
+
+                    for (var flat = 0; flat < cloned.Length; flat++)
+                    {
+                        cloned.SetValue(CloneValue(cloned.GetValue(indices)), indices);
+                        for (var dim = array.Rank - 1; dim >= 0; dim--)
+                        {
+                            indices[dim]++;
+                            if (indices[dim] < array.GetLowerBound(dim) + array.GetLength(dim))
+                            {
+                                break;
+                            }
+
+                            indices[dim] = array.GetLowerBound(dim);
+                        }
+                    }
                 }
             }
 

@@ -42,12 +42,18 @@ public static class WellKnownBclMembers
             : PropertyName(new FieldKey(declaringType, field));
 
     /// <summary>
-    /// 64 位 il2cpp 里 <c>List&lt;T&gt;</c> / <c>Stack&lt;T&gt;</c> 的
-    /// <c>_size</c> 都在对象头之后 8 字节处（偏移 24）。<c>Queue&lt;T&gt;</c>
-    /// 先放 head/tail，不能用这个偏移。
+    /// il2cpp 里 <c>List&lt;T&gt;</c> / <c>Stack&lt;T&gt;</c> 的
+    /// <c>_size</c> 位于对象头及数组引用之后（64 位对象头 16 字节时偏移 24；32 位对象头 8 字节时偏移 12）。
+    /// <c>Queue&lt;T&gt;</c> 先放 head/tail，不能用这个偏移。
     /// </summary>
     public static bool HasInlinedCountAtListSizeOffset(TypeKey type) =>
         IsBclCollection(type, "List") || IsBclCollection(type, "Stack");
+
+    public static long ListSizeOffset(int objectHeaderBytes = 16) =>
+        objectHeaderBytes + (objectHeaderBytes / 2);
+
+    public static bool HasInlinedCountAtListSizeOffset(TypeKey type, long fieldOffset, int objectHeaderBytes = 16) =>
+        HasInlinedCountAtListSizeOffset(type) && fieldOffset == ListSizeOffset(objectHeaderBytes);
 
     public static bool IsBclCollection(TypeKey type) =>
         IsCollectionsNamespace(type.Namespace)
@@ -166,7 +172,8 @@ public static class WellKnownBclMembers
     }
 
     private static bool IsSystemString(TypeKey type) =>
-        type.Namespace == "System" && type.Name == "String";
+        (type.Namespace == "System" && type.Name == "String")
+        || (string.IsNullOrEmpty(type.Namespace) && type.Name == "string");
 
     private static bool IsStringLengthField(string name) =>
         name is "_stringLength" or "m_stringLength" or "length";

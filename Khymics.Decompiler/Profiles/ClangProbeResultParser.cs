@@ -1,3 +1,5 @@
+using Khymics.Decompiler.Model;
+
 namespace Khymics.Decompiler.Profiles;
 
 public sealed record ClangTypeLayout(
@@ -80,11 +82,24 @@ public static class ClangProbeResultParser
 
     public static SourceProfileBundle Attach(
         SourceProfileBundle profile,
-        string probeOutput)
+        string probeOutput) =>
+        Attach(profile, probeOutput, abiSpec: null);
+
+    public static SourceProfileBundle Attach(
+        SourceProfileBundle profile,
+        string probeOutput,
+        TargetAbiSpec? abiSpec)
     {
         ArgumentNullException.ThrowIfNull(profile);
         var layouts = Parse(probeOutput);
-        var updated = profile with { CompiledLayouts = layouts, ContentHash = string.Empty };
+        var updated = profile with
+        {
+            CompiledLayouts = layouts,
+            DataModel = abiSpec?.DataModel ?? profile.DataModel,
+            Int64AlignmentBytes = abiSpec is not null ? abiSpec.Int64AlignmentBytes : profile.Int64AlignmentBytes,
+            DoubleAlignmentBytes = abiSpec is not null ? abiSpec.DoubleAlignmentBytes : profile.DoubleAlignmentBytes,
+            ContentHash = string.Empty
+        };
         return SourceProfileJson.WithContentHash(updated);
     }
 

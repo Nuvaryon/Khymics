@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using Khymics.Decompiler.Model;
 
 namespace Khymics.Decompiler.Profiles;
 
@@ -23,6 +24,15 @@ public sealed record SourceProfileBundle(
 {
     public Dictionary<string, ClangTypeLayout> CompiledLayouts { get; init; } =
         new(StringComparer.Ordinal);
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TargetDataModel? DataModel { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Int64AlignmentBytes { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? DoubleAlignmentBytes { get; init; }
 }
 
 public sealed record LayoutProfile(

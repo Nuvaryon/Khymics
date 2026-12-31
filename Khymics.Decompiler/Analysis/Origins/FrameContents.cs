@@ -92,6 +92,7 @@ public sealed class FrameContents
     private const long MaximumWork = 3_000_000;
 
     private readonly OriginFacts _facts;
+    private readonly TargetAbiDescriptor _abi;
     private readonly Func<SsaOperation, int, long, (FrameCallEffect Effect, int Size)?>? _callEffects;
     private readonly Func<SsaOperation, int?>? _stackArgumentBytes;
     private readonly Func<SsaOperation, int, bool>? _isNotPassed;
@@ -113,8 +114,8 @@ public sealed class FrameContents
     /// <summary>搬 / 填内存的调用按调用方给的原样（<see cref="_memoryShapes"/> 里的字节数每轮按当时的事实补上）。</summary>
     private readonly Dictionary<SsaOperation, FrameMemoryCall> _memoryDeclared = new(ReferenceEqualityComparer.Instance);
 
-    /// <summary>地址被取走过的帧位移（见 <see cref="IsAddressTaken"/>）。</summary>
-    private readonly SortedSet<long> _taken = [];
+    /// <summary>地址被取走过的帧字节区间 [Start, End)（见 <see cref="IsAddressTaken"/>）。</summary>
+    private readonly List<(long Start, long End)> _taken = [];
 
     /// <summary>「整段帧可能被改」的那些定义（签名答不出的调用、地址流出之后的调用 / 写）：内容完全不可知。</summary>
     private readonly HashSet<int> _wild = [];
@@ -159,7 +160,12 @@ public sealed class FrameContents
     private bool _frameHolds;
     private bool _dynamicHolds;
     private bool _anyClobber;
+    private bool _solvingInProgress;
+    private bool _coarsened;
     private bool _solved;
+    private Dictionary<BlockId, (List<BlockId> Normal, List<BlockId> Handlers)>? _blockEdges;
+    private Dictionary<BlockId, int>? _rpoRank;
+    private BlockId[]? _rpoOrder;
 
     private FrameContents(
         OriginFacts facts,
@@ -172,6 +178,7 @@ public sealed class FrameContents
         Func<SsaOperation, MemorySite, bool>? loadIsNotAnAddress)
     {
         _facts = facts;
+        _abi = facts.Abi;
         _callEffects = callEffects;
         _stackArgumentBytes = stackArgumentBytes;
         _isNotPassed = isNotPassed;
@@ -278,6 +285,9 @@ public sealed class FrameContents
         }
 
         var settled = false;
+        Dictionary<OriginRoot, TargetSet>? prevTargets = null;
+        Dictionary<OriginRoot, long>? prevExact = null;
+        Dictionary<OriginRoot, long>? prevConstants = null;
         for (var round = 0; round < MaximumRounds; round++)
         {
             DecompilerCancellation.ThrowIfCancellationRequested();
@@ -287,7 +297,7 @@ public sealed class FrameContents
             var copied = _copiedTargets;
             CloseExact();
             CloseTargets();
-            if (mayRestart && MissingPoints() is { Count: > 0 } missing)
+            if (mayRestart && !_coarsened && MissingPoints() is { Count: > 0 } missing)
             {
                 return missing;
             }
@@ -303,6 +313,10 @@ public sealed class FrameContents
                 return null;
             }
 
+            prevTargets = targets;
+            prevExact = exact;
+            prevConstants = constants;
+
             // 起步的那一份到此为止：上面那几步是按它看的，下面如实重算。
             _hopeful = false;
             BuildEffects();
@@ -312,7 +326,59 @@ public sealed class FrameContents
             settled = earlier.SetEquals(_retainedAt);
         }
 
-        // 没收敛：不回答（不拿半截的结论去落地）。
+        if (!hopeful && prevTargets is not null && prevExact is not null && prevConstants is not null)
+        {
+            // 非乐观模式下仍未收敛时：对未稳定的根放宽为 TargetSet.Any、撤回不稳定的精确等价，再做两趟单调收尾，避免整函数退回不可用。
+            var widened = new Dictionary<OriginRoot, TargetSet>();
+            foreach (var (root, set) in _rootTargets)
+            {
+                widened[root] = prevTargets.TryGetValue(root, out var old) && old.Equals(set) ? set : TargetSet.Any;
+            }
+
+            foreach (var root in prevTargets.Keys)
+            {
+                if (!widened.ContainsKey(root))
+                {
+                    widened[root] = TargetSet.Any;
+                }
+            }
+
+            _rootTargets = widened;
+            _exactRoots = _exactRoots.Where(pair => prevExact.TryGetValue(pair.Key, out var v) && v == pair.Value)
+                .ToDictionary(pair => pair.Key, pair => pair.Value);
+            _constantRoots = _constantRoots.Where(pair => prevConstants.TryGetValue(pair.Key, out var v) && v == pair.Value)
+                .ToDictionary(pair => pair.Key, pair => pair.Value);
+            _exactLanes = _exactLanes
+                .Where(pair => _facts.SiteOfOperation(pair.Key) is { } s && ExactOf(s.Address) is not null)
+                .ToDictionary(pair => pair.Key, pair => pair.Value, (IEqualityComparer<SsaOperation>)ReferenceEqualityComparer.Instance);
+
+            var pinnedAny = widened.Where(pair => pair.Value.IsAny).Select(pair => pair.Key).ToList();
+            for (var pass = 0; pass < 2; pass++)
+            {
+                BuildEffects();
+                Solve();
+                UpdateRetained();
+                var earlierTargets = _rootTargets;
+                CloseTargets();
+                foreach (var root in pinnedAny)
+                {
+                    _rootTargets[root] = TargetSet.Any;
+                }
+
+                foreach (var (root, set) in earlierTargets)
+                {
+                    if (set.IsAny)
+                    {
+                        _rootTargets[root] = TargetSet.Any;
+                    }
+                }
+            }
+
+            IsUsable = true;
+            return null;
+        }
+
+        // 乐观试探未收敛时交由外层切换至非乐观重算。
         _entry.Clear();
         return null;
     }
@@ -461,7 +527,12 @@ public sealed class FrameContents
             var term = root.Kind is OriginRootKind.Memory or OriginRootKind.Phi or OriginRootKind.SignExtended or OriginRootKind.ZeroExtended
                 && Evaluate(whole, _exactRoots, _constantRoots, null, out var held) == 3
                     ? LinearForm.Const(held, form.Width)
-                    : form.Width == 64 ? ResolveRoot(root) : null;
+                    : form.Width == _abi.PointerBits ? ResolveRoot(root) : null;
+            if (term is not null && term.Width != form.Width)
+            {
+                term = null;
+            }
+
             replaced |= term is not null;
             result = result.Plus((term ?? whole).Times(coefficient));
         }
@@ -484,14 +555,17 @@ public sealed class FrameContents
         // 先占位：绕回自己的不换。
         _resolved[root] = null;
         LinearForm? result = null;
+        var pointerBytes = _abi.PointerSize;
+        var pointerBits = _abi.PointerBits;
         if (_facts.LoadOf(root.Value) is { } site
             && LanesOf(site.Operation) is { } lanes
             && Array.FindIndex(lanes, lane => lane.Value == root.Value) is >= 0 and var index
-            && lanes[index].End - lanes[index].Start == 8
+            && lanes[index].End - lanes[index].Start == pointerBytes
             && StoredValueAt(site.Operation, lanes[index].Start, lanes[index].End) is { } stored
             && _facts.Method.Values.TryGetValue(stored, out var described)
-            && described.Width <= 64
-            && _facts.FormAs(stored, 64) is { Width: 64 } inner)
+            && described.Width <= pointerBits
+            && _facts.FormAs(stored, pointerBits) is { Width: var innerWidth } inner
+            && innerWidth == pointerBits)
         {
             result = Resolve(inner);
         }
@@ -505,7 +579,19 @@ public sealed class FrameContents
     /// 经那个地址的读看不见（不是地址正好落在这里的读指令），所以落在这段上的写不能因为「后面没有读指令读它」就当成死写。
     /// 与路径、先后无关（保守）。
     /// </summary>
-    public bool IsAddressTaken(long start, long end) => end > start && _taken.GetViewBetween(start, end - 1).Count > 0;
+    public bool IsAddressTaken(long start, long end) =>
+        end > start && _taken.Any(range => range.Start < end && start < range.End);
+
+    private void RecordTaken(long start, long size)
+    {
+        var end = size is > 0 and < UnknownExtent
+            ? (start > long.MaxValue - size ? long.MaxValue : start + size)
+            : long.MaxValue;
+        if (end > start)
+        {
+            _taken.Add((start, end));
+        }
+    }
 
     /// <summary>
     /// 这条读 / 写指令访问的帧字节（每路一段，成对读写按读出 / 存入的值的次序）：地址字面上是 <c>入口 sp + c</c> 的，
@@ -706,10 +792,26 @@ public sealed class FrameContents
 
                         break;
                     case MachineOpcode.Call or MachineOpcode.TailCall when _memoryShapes.TryGetValue(operation, out var shape):
-                        if (!shape.Fills && Pointed(operation.Inputs[shape.Source], shape.Size is > 0 ? shape.Size : null) is var source
-                            && (source is null ? Tainted(operation.Inputs[shape.Source]) : source.Any()))
+                        if (!shape.Fills)
                         {
-                            result.Add((operation, Visible(state, source), false));
+                            var sourceInput = operation.Inputs[shape.Source];
+                            var source = Pointed(sourceInput, shape.Size is > 0 ? shape.Size : null);
+                            if (source is null)
+                            {
+                                if (Tainted(sourceInput) || state.Retained)
+                                {
+                                    result.Add((operation, Visible(state, null), true));
+                                }
+                            }
+                            else if (source.Any())
+                            {
+                                result.Add((operation, Visible(state, source), false));
+                            }
+                            else if (state.Retained)
+                            {
+                                // 帧地址此前已流出时，源指针目标未知的 memcpy/memmove 可能读到任意流出帧格。
+                                result.Add((operation, Visible(state, null), true));
+                            }
                         }
 
                         break;
@@ -1004,9 +1106,10 @@ public sealed class FrameContents
     private bool Prepare()
     {
         var method = _facts.Method;
+        var pointerBits = _abi.PointerBits;
         foreach (var value in method.Values.Values)
         {
-            if (value.Variable == "sp" && value.Width == 64 && value.Constant is null)
+            if (_abi.IsStackPointerRegister(value.Variable) && value.Width == pointerBits && value.Constant is null)
             {
                 var form = _facts.FormOf(value.Id);
                 if (_facts.Classify(form).Kind == AddressKind.StackRegion && !_dynamicStacks.Contains(form))
@@ -1019,7 +1122,6 @@ public sealed class FrameContents
         var points = new SortedSet<long>();
         // 出参区到此为止的位移：被本方法读的段、地址被取走的对象（出参区只写不读、没人取它的地址）。
         var anchors = new SortedSet<long>();
-        var taken = _taken;
         foreach (var site in _facts.Sites)
         {
             if (_facts.Classify(site.Address) is not { Kind: AddressKind.Frame, Offset: var offset })
@@ -1076,7 +1178,7 @@ public sealed class FrameContents
                             }
 
                             anchors.Add(at);
-                            taken.Add(at);
+                            RecordTaken(at, shape.Size is { } bytesTaken and > 0 ? bytesTaken : UnknownExtent);
                         }
                     }
 
@@ -1120,7 +1222,7 @@ public sealed class FrameContents
                             }
 
                             anchors.Add(offset);
-                            taken.Add(offset);
+                            RecordTaken(offset, effect is { Size: < UnknownExtent and > 0 } knownSize ? knownSize.Size : UnknownExtent);
                             break;
                         }
                         case MachineOpcode.Store when site is not null && index >= site.Values.Length && _lanes.ContainsKey(operation):
@@ -1130,14 +1232,14 @@ public sealed class FrameContents
                         case MachineOpcode.Load or MachineOpcode.Store:
                             // 被当成值写进内存，或是一次说不清落点的访问的基址。
                             anchors.Add(offset);
-                            taken.Add(offset);
+                            RecordTaken(offset, UnknownExtent);
                             break;
                         default:
                             // 线性运算（加减常数、拷贝）出来的还是帧地址，看它自己被怎么用；别的运算把地址变成了说不清的值。
                             if (operation.Outputs.Length == 0 || operation.Outputs.Any(output => FrameOffset(output) is null))
                             {
                                 anchors.Add(offset);
-                                taken.Add(offset);
+                                RecordTaken(offset, UnknownExtent);
                             }
 
                             break;
@@ -1149,7 +1251,7 @@ public sealed class FrameContents
                     if (FrameOffset(input.Value) is { } joined)
                     {
                         anchors.Add(joined);
-                        taken.Add(joined);
+                        RecordTaken(joined, UnknownExtent);
                     }
                 }
             }
@@ -1205,8 +1307,104 @@ public sealed class FrameContents
             }
         }
 
+        if ((long)method.Blocks.Count * (points.Count - 1) > MaximumWork)
+        {
+            var maxAtoms = (int)(MaximumWork / Math.Max(1, method.Blocks.Count));
+            if (maxAtoms < 1)
+            {
+                return false;
+            }
+
+            var maxPoints = maxAtoms + 1;
+            var prioritized = new SortedSet<long> { low, high };
+            foreach (var anchor in anchors)
+            {
+                if (anchor >= low && anchor <= high)
+                {
+                    prioritized.Add(anchor);
+                }
+            }
+
+            foreach (var window in _windows.Values)
+            {
+                if (window.Start >= low && window.Start <= high)
+                {
+                    prioritized.Add(window.Start);
+                }
+
+                if (window.End >= low && window.End <= high)
+                {
+                    prioritized.Add(window.End);
+                }
+            }
+
+            if (prioritized.Count <= maxPoints)
+            {
+                var all = points.ToList();
+                var budget = maxPoints - prioritized.Count;
+                if (budget > 0 && all.Count > prioritized.Count)
+                {
+                    var step = Math.Max(1.0, (double)(all.Count - 1) / maxPoints);
+                    for (var cursor = step; cursor < all.Count - 1 && prioritized.Count < maxPoints; cursor += step)
+                    {
+                        prioritized.Add(all[(int)cursor]);
+                    }
+                }
+
+                points = prioritized;
+            }
+            else
+            {
+                var source = prioritized.ToList();
+                var reduced = new SortedSet<long> { low, high };
+                var interiorBudget = maxPoints - 2;
+                if (interiorBudget > 0)
+                {
+                    for (var i = 0; i < interiorBudget; i++)
+                    {
+                        var idx = 1 + (int)((long)i * (source.Count - 2) / interiorBudget);
+                        reduced.Add(source[idx]);
+                    }
+                }
+
+                points = reduced;
+            }
+
+            _coarsened = true;
+        }
+
+        CoalesceTaken();
         _boundaries.AddRange(points);
         return (long)method.Blocks.Count * (_boundaries.Count - 1) <= MaximumWork;
+    }
+
+    private void CoalesceTaken()
+    {
+        if (_taken.Count <= 1)
+        {
+            return;
+        }
+
+        _taken.Sort((left, right) => left.Start != right.Start ? left.Start.CompareTo(right.Start) : left.End.CompareTo(right.End));
+        var writeIndex = 0;
+        for (var i = 1; i < _taken.Count; i++)
+        {
+            var current = _taken[i];
+            var last = _taken[writeIndex];
+            if (current.Start <= last.End)
+            {
+                _taken[writeIndex] = (last.Start, Math.Max(last.End, current.End));
+            }
+            else
+            {
+                _taken[++writeIndex] = current;
+            }
+        }
+
+        if (writeIndex + 1 < _taken.Count)
+        {
+            _taken.RemoveRange(writeIndex + 1, _taken.Count - (writeIndex + 1));
+        }
     }
 
     private Dictionary<SsaOperation, SsaValueId?>? _stackAtCalls;
@@ -1258,10 +1456,12 @@ public sealed class FrameContents
 
         // 挪之前的栈顶：那条指令的操作数里有一个栈地址，正好比挪之后的 sp 高一个正的常数。
         long extent = 0;
+        var pointerBits = _abi.PointerBits;
         foreach (var input in moved.Inputs)
         {
             var above = Resolve(_facts.FormOf(input));
-            if (above.Width == 64
+            if (above.Width == pointerBits
+                && above.Width == top.Width
                 && _facts.Classify(above).Kind is AddressKind.StackRegion or AddressKind.Frame
                 && (!fixedFrame || FrameOffset(above) is < 0)
                 && above.Minus(top) is { IsConstant: true, Constant: > 0 and <= 4096 and var room })
@@ -1289,7 +1489,9 @@ public sealed class FrameContents
             if (operation.Opcode != MachineOpcode.Store
                 || _facts.SiteOfOperation(operation) is not { Size: > 0, Values.Length: > 0 } site
                 || site.Size % site.Values.Length != 0
-                || Resolve(site.Address).Minus(top) is not { IsConstant: true, Constant: var start }
+                || Resolve(site.Address) is not { } resolvedSite
+                || resolvedSite.Width != top.Width
+                || resolvedSite.Minus(top) is not { IsConstant: true, Constant: var start }
                 || start < 0
                 || start + site.Size > extent)
             {
@@ -1318,7 +1520,7 @@ public sealed class FrameContents
         SsaValueId? entry = null;
         foreach (var value in method.Values.Values)
         {
-            if (value.Variable == "sp"
+            if (_abi.IsStackPointerRegister(value.Variable)
                 && _facts.DefinitionOf(value.Id) is null
                 && _facts.FormOf(value.Id).TrySingleRoot(out var root, out var offset)
                 && offset == 0
@@ -1331,77 +1533,84 @@ public sealed class FrameContents
 
         var exits = new Dictionary<BlockId, SsaValueId?>();
         var result = new Dictionary<SsaOperation, SsaValueId?>(ReferenceEqualityComparer.Instance);
-        var order = method.Blocks.Keys.OrderBy(id => id.Id).ToList();
-        for (var round = 0; round < order.Count + 2; round++)
+        var pending = new SortedSet<int>();
+        foreach (var id in method.Blocks.Keys)
+        {
+            pending.Add(id.Id);
+        }
+
+        var maxSteps = Math.Max(16, method.Blocks.Count * 16);
+        var steps = 0;
+        while (pending.Count > 0 && steps++ < maxSteps)
         {
             DecompilerCancellation.ThrowIfCancellationRequested();
-            var changed = false;
-            foreach (var id in order)
+            var id = new BlockId(pending.Min);
+            pending.Remove(id.Id);
+            if (!method.Blocks.TryGetValue(id, out var block))
             {
-                var block = method.Blocks[id];
-                var current = id == method.EntryBlock ? entry : null;
-                if (current is null)
+                continue;
+            }
+
+            var current = id == method.EntryBlock ? entry : null;
+            if (current is null)
+            {
+                // 校验所有已到达前驱的 sp 一致性：若不同前驱带着不同栈深汇合到无 φ 块，保守置 null，不再盲目取第一个非空前驱。
+                var agreed = false;
+                foreach (var predecessor in block.Predecessors)
                 {
-                    // 校验所有已到达前驱的 sp 一致性：若不同前驱带着不同栈深汇合到无 φ 块，保守置 null，不再盲目取第一个非空前驱。
-                    var agreed = false;
-                    foreach (var predecessor in block.Predecessors)
+                    if (!exits.TryGetValue(predecessor, out var known))
                     {
-                        if (!exits.TryGetValue(predecessor, out var known))
-                        {
-                            continue;
-                        }
-
-                        if (known is null)
-                        {
-                            current = null;
-                            break;
-                        }
-
-                        if (!agreed)
-                        {
-                            current = known;
-                            agreed = true;
-                        }
-                        else if (current != known)
-                        {
-                            current = null;
-                            break;
-                        }
-                    }
-                }
-
-                foreach (var operation in block.Operations)
-                {
-                    if (operation.Opcode is MachineOpcode.Call or MachineOpcode.TailCall)
-                    {
-                        result[operation] = current;
+                        continue;
                     }
 
-                    foreach (var output in operation.Outputs)
+                    if (known is null)
                     {
-                        if (method.Values.TryGetValue(output, out var described) && described.Variable == "sp")
-                        {
-                            current = output;
-                        }
+                        current = null;
+                        break;
                     }
 
-                    // 数据流上死掉的 sp 写（mov sp, x20）：墓碑上记着写进去的那颗值。
-                    if (_facts.StackPointerWrittenBy(operation) is { } written)
+                    if (!agreed)
                     {
-                        current = written;
+                        current = known;
+                        agreed = true;
                     }
-                }
-
-                if (!exits.TryGetValue(id, out var before) || before != current)
-                {
-                    exits[id] = current;
-                    changed = true;
+                    else if (current != known)
+                    {
+                        current = null;
+                        break;
+                    }
                 }
             }
 
-            if (!changed)
+            foreach (var operation in block.Operations)
             {
-                break;
+                if (operation.Opcode is MachineOpcode.Call or MachineOpcode.TailCall)
+                {
+                    result[operation] = current;
+                }
+
+                foreach (var output in operation.Outputs)
+                {
+                    if (method.Values.TryGetValue(output, out var described) && _abi.IsStackPointerRegister(described.Variable))
+                    {
+                        current = output;
+                    }
+                }
+
+                // 数据流上死掉的 sp 写（mov sp, x20）：墓碑上记着写进去的那颗值。
+                if (_facts.StackPointerWrittenBy(operation) is { } written)
+                {
+                    current = written;
+                }
+            }
+
+            if (!exits.TryGetValue(id, out var before) || before != current)
+            {
+                exits[id] = current;
+                foreach (var successor in block.Successors)
+                {
+                    pending.Add(successor.Id);
+                }
             }
         }
 
@@ -1410,7 +1619,7 @@ public sealed class FrameContents
 
     /// <summary>值的线性形正好是 <c>入口 sp + c</c>：c；否则为空。</summary>
     private long? FrameOffset(SsaValueId value) =>
-        _facts.Method.Values.TryGetValue(value, out var described) && described.Width == 64 && described.Constant is null
+        _facts.Method.Values.TryGetValue(value, out var described) && described.Width == _abi.PointerBits && described.Constant is null
             ? FrameOffset(_facts.FormOf(value))
             : null;
 
@@ -1423,7 +1632,7 @@ public sealed class FrameContents
     /// </summary>
     private bool IsDynamic(LinearForm form)
     {
-        if (form.Width != 64)
+        if (form.Width != _abi.PointerBits)
         {
             return false;
         }
@@ -1455,7 +1664,7 @@ public sealed class FrameContents
 
     /// <summary>这颗值必然等于 <c>入口 sp + c</c>（字面上就是，或经汇合 / 帧格读回仍然是）：c。</summary>
     private long? ExactOf(SsaValueId value) =>
-        _facts.Method.Values.TryGetValue(value, out var described) && described.Width == 64 && described.Constant is null
+        _facts.Method.Values.TryGetValue(value, out var described) && described.Width == _abi.PointerBits && described.Constant is null
             ? ExactOf(_facts.FormOf(value))
             : null;
 
@@ -1496,7 +1705,7 @@ public sealed class FrameContents
                 case OriginRootKind.SignExtended or OriginRootKind.ZeroExtended when depth < 8:
                 {
                     var source = _facts.FormOf(root.Value);
-                    verdict = source.Width is > 0 and < 64 ? Evaluate(source, exact, constants, refuted, out held, depth + 1) : 0;
+                    verdict = source.Width > 0 && source.Width < _abi.PointerBits ? Evaluate(source, exact, constants, refuted, out held, depth + 1) : 0;
                     if (verdict == 1)
                     {
                         verdict = 0;
@@ -1521,7 +1730,7 @@ public sealed class FrameContents
                     pending = true;
                     break;
                 case 1:
-                    if (frame || coefficient != 1 || form.Width != 64)
+                    if (frame || coefficient != 1 || form.Width != _abi.PointerBits)
                     {
                         return 0;
                     }
@@ -1574,7 +1783,7 @@ public sealed class FrameContents
         if (form.TrySingleRoot(out var single, out var offset))
         {
             var set = RootTargets(single, form, roots);
-            return set.IsEmpty || set.IsAny ? set : form.Width == 64 ? set.Shift(offset) : TargetSet.Any;
+            return set.IsEmpty || set.IsAny ? set : form.Width == _abi.PointerBits ? set.Shift(offset) : TargetSet.Any;
         }
 
         foreach (var (root, _) in form.Terms)
@@ -1628,30 +1837,42 @@ public sealed class FrameContents
             return method.Values.ContainsKey(value) ? ProbeForm(_facts.FormAs(value, width), out held) : 0;
         }
 
-        Lane[]? Lanes(MemorySite site)
+        // 0：说不出；1：落点已知；2：地址还在等环上别的值。
+        int ProbeLanes(MemorySite site, out Lane[]? lanes)
         {
-            if (_lanes.TryGetValue(site.Operation, out var direct))
+            if (_lanes.TryGetValue(site.Operation, out lanes))
             {
-                return direct;
+                return 1;
             }
 
+            lanes = null;
             if (FrameOffset(site.Address) is not null
-                || ProbeForm(site.Address, out var at) != 1
                 || site.Size <= 0
                 || site.Values.Length == 0
                 || site.Size % site.Values.Length != 0)
             {
-                return null;
+                return 0;
+            }
+
+            var addrVerdict = ProbeForm(site.Address, out var at);
+            if (addrVerdict == 2)
+            {
+                return 2;
+            }
+
+            if (addrVerdict != 1)
+            {
+                return 0;
             }
 
             var width = site.Size / site.Values.Length;
-            var lanes = new Lane[site.Values.Length];
+            lanes = new Lane[site.Values.Length];
             for (var index = 0; index < lanes.Length; index++)
             {
                 lanes[index] = new Lane(at + (long)index * width, at + (long)(index + 1) * width, site.Values[index]);
             }
 
-            return lanes;
+            return 1;
         }
 
         // 一格帧上那一刻的内容：0 说不清；1 必然是帧地址 value；2 还没定；3 必然是常数 value（按这一格的宽度）。
@@ -1677,13 +1898,47 @@ public sealed class FrameContents
                 {
                     var definition = _definitions[id];
                     if (definition is not { Kind: FrameDefinitionKind.Store, Value: { } stored }
-                        || definition.Start != lane.Start
-                        || definition.End != lane.End)
+                        || definition.Start > lane.Start
+                        || definition.End < lane.End)
                     {
                         return 0;
                     }
 
-                    var verdict = Probe(stored, bits, out var held);
+                    int verdict;
+                    long held;
+                    if (definition.Start == lane.Start && definition.End == lane.End)
+                    {
+                        verdict = Probe(stored, bits, out held);
+                    }
+                    else
+                    {
+                        var storeBytes = definition.End - definition.Start;
+                        if (storeBytes is <= 0 or > 8)
+                        {
+                            return 0;
+                        }
+
+                        var storeBits = (int)storeBytes * 8;
+                        verdict = Probe(stored, storeBits, out var rawHeld);
+                        if (verdict == 1)
+                        {
+                            // 帧地址指针不能按子字节切片。
+                            return 0;
+                        }
+
+                        if (verdict == 3)
+                        {
+                            var byteShift = _facts.Method.Abi.IsLittleEndian
+                                ? (int)(lane.Start - definition.Start)
+                                : (int)(definition.End - lane.End);
+                            held = LinearForm.Const(unchecked((long)((ulong)rawHeld >> (byteShift * 8))), bits).Constant;
+                        }
+                        else
+                        {
+                            held = 0;
+                        }
+                    }
+
                     if (verdict == 0 || verdict != 2 && agreed is { } other && other != (verdict, held))
                     {
                         return 0;
@@ -1732,6 +1987,7 @@ public sealed class FrameContents
         bool changed;
         do
         {
+            DecompilerCancellation.ThrowIfCancellationRequested();
             changed = false;
             foreach (var (id, block) in method.Blocks)
             {
@@ -1777,7 +2033,8 @@ public sealed class FrameContents
                         case MachineOpcode.Load:
                         {
                             var site = _facts.SiteOfOperation(operation);
-                            var lanes = site is null ? null : Lanes(site);
+                            Lane[]? lanes = null;
+                            var laneVerdict = site is null ? 0 : ProbeLanes(site, out lanes);
                             foreach (var output in operation.Outputs)
                             {
                                 var root = new OriginRoot(OriginRootKind.Memory, output);
@@ -1790,15 +2047,40 @@ public sealed class FrameContents
                                 var verdict = 0;
                                 long value = 0;
 
-                                // 读出来的值与那一格同宽（不带扩展的读）：读回来的就是存进去的。
-                                if (state is not null
+                                if (state is not null && laneVerdict == 2 && index >= 0)
+                                {
+                                    verdict = 2;
+                                }
+                                else if (state is not null
+                                    && laneVerdict == 1
                                     && lanes is not null
                                     && index >= 0
                                     && index < lanes.Length
-                                    && method.Values.TryGetValue(output, out var loaded)
-                                    && loaded.Width == (lanes[index].End - lanes[index].Start) * 8)
+                                    && method.Values.TryGetValue(output, out var loaded))
                                 {
-                                    verdict = Stored(state, lanes[index], out value);
+                                    var laneBits = (int)(lanes[index].End - lanes[index].Start) * 8;
+                                    if (loaded.Width == laneBits)
+                                    {
+                                        verdict = Stored(state, lanes[index], out value);
+                                    }
+                                    else if (loaded.Width > laneBits && laneBits is 8 or 16 or 32)
+                                    {
+                                        verdict = Stored(state, lanes[index], out value);
+                                        if (verdict == 1)
+                                        {
+                                            verdict = 0;
+                                        }
+                                        else if (verdict == 3)
+                                        {
+                                            var mnemonic = site!.Operation.Attributes?.GetValueOrDefault("mnemonic");
+                                            var isSigned = string.Equals(site.Operation.Attributes?.GetValueOrDefault("signedness"), "signed", StringComparison.OrdinalIgnoreCase)
+                                                || (mnemonic is not null && (mnemonic.StartsWith("ldrs", StringComparison.OrdinalIgnoreCase)
+                                                    || string.Equals(mnemonic, "ldpsw", StringComparison.OrdinalIgnoreCase)));
+                                            value = isSigned
+                                                ? LinearForm.Const(value, loaded.Width).Constant
+                                                : LinearForm.Const(value & ((1L << laneBits) - 1), loaded.Width).Constant;
+                                        }
+                                    }
                                 }
 
                                 changed |= Settle(root, verdict, value);
@@ -1822,7 +2104,7 @@ public sealed class FrameContents
         var indirect = new Dictionary<SsaOperation, Lane[]>(ReferenceEqualityComparer.Instance);
         foreach (var site in _facts.Sites)
         {
-            if (!_lanes.ContainsKey(site.Operation) && Lanes(site) is { } lanes)
+            if (!_lanes.ContainsKey(site.Operation) && ProbeLanes(site, out var lanes) == 1 && lanes is not null)
             {
                 indirect[site.Operation] = lanes;
             }
@@ -1881,6 +2163,7 @@ public sealed class FrameContents
         bool changed;
         do
         {
+            DecompilerCancellation.ThrowIfCancellationRequested();
             changed = false;
             foreach (var (id, block) in method.Blocks)
             {
@@ -1978,7 +2261,8 @@ public sealed class FrameContents
                                 foreach (var value in operation.Outputs.Concat(operation.Kills))
                                 {
                                     if (method.Values.TryGetValue(value, out var described)
-                                        && CallResultRoles.Register(described.Variable) is (false, <= 1)
+                                        && _abi.IsReturnRegister(described.Variable)
+                                        && _abi.IsGeneralPurposeRegister(described.Variable)
                                         && _resultIsNotAnAddress?.Invoke(operation, described.Variable) != true)
                                     {
                                         changed |= Add(new OriginRoot(OriginRootKind.Call, value), returned);
@@ -2107,9 +2391,9 @@ public sealed class FrameContents
         }
 
         // 帧以外的内存（指针也可能根本没指着帧）：只有帧地址流出去之后才可能读回一个帧地址。
-        // 不足 8 字节的标量读装不下 64 位栈帧指针；从运行时只读元数据（RGCTX / TypeInfo / MethodInfo / 虚表）读出的指针也不是当前栈帧地址。
+        // 不足指针宽度的标量读装不下栈帧指针；从运行时只读元数据（RGCTX / TypeInfo / MethodInfo / 虚表）读出的指针也不是当前栈帧地址。
         var laneWidth = site.Size > 0 && site.Values.Length > 0 && site.Size % site.Values.Length == 0 ? site.Size / site.Values.Length : 0;
-        if (laneWidth is > 0 and < 8)
+        if (laneWidth > 0 && laneWidth < _abi.PointerSize)
         {
             return TargetSet.None;
         }
@@ -2504,11 +2788,12 @@ public sealed class FrameContents
     {
         var read = new List<(long Start, long End)>(effect.Checked);
         var changed = new List<(long Start, long End)>();
+        var pointerSize = _abi.PointerSize;
         foreach (var (start, end, call, input) in effect.Arrays)
         {
-            for (var cell = start; cell + 8 <= end; cell += 8)
+            for (var cell = start; cell + pointerSize <= end; cell += pointerSize)
             {
-                var targets = CellTargets(state, cell, cell + 8);
+                var targets = CellTargets(state, cell, cell + pointerSize);
                 if (targets.IsEmpty)
                 {
                     continue;
@@ -2595,6 +2880,11 @@ public sealed class FrameContents
         if (all)
         {
             var id = Definition(operation, Low, High, FrameDefinitionKind.Clobbered, null);
+            if (_solvingInProgress)
+            {
+                _anyClobber = true;
+            }
+
             _wild.Add(id);
             for (var atom = 0; atom < state.Atoms.Length; atom++)
             {
@@ -2606,6 +2896,11 @@ public sealed class FrameContents
         foreach (var (start, end) in all ? [] : changed)
         {
             var id = Definition(operation, start, end, FrameDefinitionKind.Clobbered, null);
+            if (_solvingInProgress)
+            {
+                _anyClobber = true;
+            }
+
             for (var atom = 0; atom + 1 < _boundaries.Count; atom++)
             {
                 if (_boundaries[atom] < end && _boundaries[atom + 1] > start)
@@ -2621,6 +2916,11 @@ public sealed class FrameContents
             var weak = may || written == FrameDefinitionKind.Clobbered || exceptional && written is FrameDefinitionKind.CallResult or FrameDefinitionKind.Copied or FrameDefinitionKind.Filled;
             var kind = weak && written != FrameDefinitionKind.Store ? FrameDefinitionKind.Clobbered : written;
             var id = Definition(operation, start, end, kind, kind == FrameDefinitionKind.Store ? value : null);
+            if (_solvingInProgress && kind == FrameDefinitionKind.Clobbered)
+            {
+                _anyClobber = true;
+            }
+
             for (var atom = 0; atom + 1 < _boundaries.Count; atom++)
             {
                 if (_boundaries[atom] >= end)
@@ -2654,86 +2954,164 @@ public sealed class FrameContents
 
         // 「整段帧可能被改」的定义按这一轮的作用重记（上一轮有、这一轮没有了的不留）。
         _wild.Clear();
+        _anyClobber = false;
         if (!method.Blocks.ContainsKey(method.EntryBlock))
         {
             return;
         }
 
-        var initial = Single(Definition(null, Low, High, FrameDefinitionKind.Entry, null));
-        _entry[method.EntryBlock] = new State([.. Enumerable.Repeat(initial, atoms)], false);
-        var pending = new SortedSet<int> { method.EntryBlock.Id };
-        while (pending.Count > 0)
+        _solvingInProgress = true;
+        try
         {
-            var id = new BlockId(pending.Min);
-            pending.Remove(id.Id);
-            if (!method.Blocks.TryGetValue(id, out var block))
+            if (_blockEdges is null)
             {
-                continue;
-            }
-
-            var handlers = block.Edges
-                .Where(edge => edge.Kind == ControlFlowEdgeKind.Exception && edge.Target is not null)
-                .Select(edge => edge.Target!.Value)
-                .ToHashSet();
-            var normal = block.Edges
-                .Where(edge => edge.Kind != ControlFlowEdgeKind.Exception && edge.Target is not null)
-                .Select(edge => edge.Target!.Value)
-                .ToHashSet();
-            foreach (var successor in block.Successors)
-            {
-                if (!handlers.Contains(successor))
+                var builtEdges = new Dictionary<BlockId, (List<BlockId> Normal, List<BlockId> Handlers)>(method.Blocks.Count);
+                foreach (var (blockId, blk) in method.Blocks)
                 {
-                    normal.Add(successor);
-                }
-            }
-
-            var state = _entry[id].Clone();
-            State? thrown = null;
-            foreach (var operation in block.Operations)
-            {
-                if (handlers.Count > 0 && operation.Opcode == MachineOpcode.Call)
-                {
-                    // 异常从这次调用里出来：处理器看到的是调用执行到一半的帧。
-                    var during = state.Clone();
-                    Transfer(operation, during, exceptional: true);
-                    if (thrown is null)
+                    HashSet<BlockId>? handlerSet = null;
+                    foreach (var edge in blk.Edges)
                     {
-                        thrown = during;
+                        if (edge.Kind == ControlFlowEdgeKind.Exception && edge.Target is { } h)
+                        {
+                            (handlerSet ??= []).Add(h);
+                        }
+                    }
+
+                    var normalSet = new HashSet<BlockId>();
+                    foreach (var edge in blk.Edges)
+                    {
+                        if (edge.Kind != ControlFlowEdgeKind.Exception && edge.Target is { } n)
+                        {
+                            normalSet.Add(n);
+                        }
+                    }
+
+                    foreach (var successor in blk.Successors)
+                    {
+                        if (handlerSet is null || !handlerSet.Contains(successor))
+                        {
+                            normalSet.Add(successor);
+                        }
+                    }
+
+                    builtEdges[blockId] = ([.. normalSet], handlerSet is null ? [] : [.. handlerSet]);
+                }
+
+                // 一次计算并缓存反向后序（RPO），使多轮迭代里的每次 Solve() 均按拓扑数据流序推进，显著减少回边重访。
+                var postOrder = new List<BlockId>(method.Blocks.Count);
+                var visited = new HashSet<BlockId>();
+                var dfs = new Stack<(BlockId Id, int NextIndex, List<BlockId> Succs)>();
+                void PushBlock(BlockId startId)
+                {
+                    if (!visited.Add(startId) || !builtEdges.TryGetValue(startId, out var e))
+                    {
+                        return;
+                    }
+
+                    var succs = e.Handlers.Count == 0 ? e.Normal : [.. e.Normal, .. e.Handlers];
+                    dfs.Push((startId, 0, succs));
+                }
+
+                PushBlock(method.EntryBlock);
+                while (dfs.Count > 0)
+                {
+                    var top = dfs.Pop();
+                    if (top.NextIndex < top.Succs.Count)
+                    {
+                        dfs.Push((top.Id, top.NextIndex + 1, top.Succs));
+                        PushBlock(top.Succs[top.NextIndex]);
                     }
                     else
                     {
-                        Join(thrown, during);
+                        postOrder.Add(top.Id);
                     }
                 }
 
-                Transfer(operation, state);
-            }
-
-            if (handlers.Count > 0 && thrown is null)
-            {
-                // 有异常边却没有调用：保守取块头与块尾之并。
-                thrown = _entry[id].Clone();
-                Join(thrown, state);
-            }
-
-            foreach (var successor in normal)
-            {
-                if (Flow(successor, state))
+                postOrder.Reverse();
+                var rpoOrder = postOrder.ToArray();
+                var rpoRank = new Dictionary<BlockId, int>(rpoOrder.Length);
+                for (var i = 0; i < rpoOrder.Length; i++)
                 {
-                    pending.Add(successor.Id);
+                    rpoRank[rpoOrder[i]] = i;
+                }
+
+                _blockEdges = builtEdges;
+                _rpoOrder = rpoOrder;
+                _rpoRank = rpoRank;
+            }
+
+            var blockEdges = _blockEdges;
+            var rpoOrderCached = _rpoOrder!;
+            var rpoRankCached = _rpoRank!;
+
+            var initial = Single(Definition(null, Low, High, FrameDefinitionKind.Entry, null));
+            _entry[method.EntryBlock] = new State([.. Enumerable.Repeat(initial, atoms)], false);
+            var pending = new SortedSet<int> { rpoRankCached[method.EntryBlock] };
+            while (pending.Count > 0)
+            {
+                DecompilerCancellation.ThrowIfCancellationRequested();
+                var rank = pending.Min;
+                pending.Remove(rank);
+                var id = rpoOrderCached[rank];
+                if (!method.Blocks.TryGetValue(id, out var block))
+                {
+                    continue;
+                }
+
+                var (normal, handlers) = blockEdges[id];
+
+                var state = _entry[id].Clone();
+                State? thrown = null;
+                foreach (var operation in block.Operations)
+                {
+                    if (handlers.Count > 0 && operation.Opcode == MachineOpcode.Call)
+                    {
+                        // 异常从这次调用里出来：处理器看到的是调用执行到一半的帧。
+                        var during = state.Clone();
+                        Transfer(operation, during, exceptional: true);
+                        if (thrown is null)
+                        {
+                            thrown = during;
+                        }
+                        else
+                        {
+                            Join(thrown, during);
+                        }
+                    }
+
+                    Transfer(operation, state);
+                }
+
+                if (handlers.Count > 0 && thrown is null)
+                {
+                    // 有异常边却没有调用：保守取块头与块尾之并。
+                    thrown = _entry[id].Clone();
+                    Join(thrown, state);
+                }
+
+                foreach (var successor in normal)
+                {
+                    if (Flow(successor, state) && rpoRankCached.TryGetValue(successor, out var succRank))
+                    {
+                        pending.Add(succRank);
+                    }
+                }
+
+                foreach (var handler in handlers)
+                {
+                    if (Flow(handler, thrown!) && rpoRankCached.TryGetValue(handler, out var handlerRank))
+                    {
+                        pending.Add(handlerRank);
+                    }
                 }
             }
 
-            foreach (var handler in handlers)
-            {
-                if (Flow(handler, thrown!))
-                {
-                    pending.Add(handler.Id);
-                }
-            }
+            _solved = true;
         }
-
-        _solved = true;
+        finally
+        {
+            _solvingInProgress = false;
+        }
     }
 
     private bool Flow(BlockId target, State state)
@@ -2829,7 +3207,6 @@ public sealed class FrameContents
         {
             _ids[(operation, start, end, kind)] = id = _definitions.Count;
             _definitions.Add(new FrameDefinition(id, kind, operation, start, end, value));
-            _anyClobber |= kind == FrameDefinitionKind.Clobbered;
         }
 
         return id;

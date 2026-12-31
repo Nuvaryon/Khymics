@@ -33,7 +33,7 @@ public readonly record struct ProbeCacheKey
         ArgumentException.ThrowIfNullOrWhiteSpace(executorId);
         ArgumentException.ThrowIfNullOrWhiteSpace(irSchema);
         var canonical = FormattableString.Invariant(
-            $"cache=il2cpp-probe-cache/1\nimage={request.ImageHash.Trim().ToLowerInvariant()}\nentry=0x{request.EntryAddress:x}\nprofile={request.ProfileHash.Trim().ToLowerInvariant()}\narch={request.Abi.Architecture}\npointer={request.Abi.PointerSize}\nendian={request.Abi.Endianness}\nthumb={request.Arm32Thumb}\ncase={request.Case}\nconfig={BehaviorDigestBuilder.ComputeConfigHash(config)}\nrequest={ComputeRequestHash(request)}\nexecutor={executorId}\nir={irSchema}");
+            $"cache=il2cpp-probe-cache/1\nimage={request.ImageHash.Trim().ToLowerInvariant()}\nentry=0x{request.EntryAddress:x}\nprofile={request.ProfileHash.Trim().ToLowerInvariant()}\narch={request.Abi.Architecture}\npointer={request.Abi.PointerSize}\nendian={request.Abi.Endianness}\nthumb={request.Arm32Thumb}\nret={request.ExpectsReturnValue}\ncc={request.Abi.CallingConvention}\ndm={request.Abi.DataModel}\ncase={request.Case}\nconfig={BehaviorDigestBuilder.ComputeConfigHash(config)}\nrequest={ComputeRequestHash(request)}\nexecutor={executorId}\nir={irSchema}");
         return new(BehaviorDigestBuilder.Hash(canonical));
     }
 

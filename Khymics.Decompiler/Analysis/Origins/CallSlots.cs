@@ -28,20 +28,42 @@ public static class CallSlots
                 continue;
             }
 
-            var prefix = part[0];
-            if (!int.TryParse(part[1..dash], NumberStyles.None, CultureInfo.InvariantCulture, out var from)
-                || !int.TryParse(part[(dash + 2)..], NumberStyles.None, CultureInfo.InvariantCulture, out var to))
+            var startText = part[..dash].Trim();
+            var endText = part[(dash + 1)..].Trim();
+            if (!TrySplitRegister(startText, out var startPrefix, out var from)
+                || !TrySplitRegister(endText, out var endPrefix, out var to)
+                || !string.Equals(startPrefix, endPrefix, StringComparison.OrdinalIgnoreCase)
+                || from > to)
             {
                 return null;
             }
 
             for (var register = from; register <= to; register++)
             {
-                names.Add(string.Create(CultureInfo.InvariantCulture, $"{prefix}{register}"));
+                names.Add(string.Create(CultureInfo.InvariantCulture, $"{startPrefix}{register}"));
             }
         }
 
         return (TargetInput(call) ?? call.Inputs.Length) == names.Count ? [.. names] : null;
+    }
+
+    private static bool TrySplitRegister(string name, out string prefix, out int number)
+    {
+        prefix = string.Empty;
+        number = 0;
+        var digitIndex = 0;
+        while (digitIndex < name.Length && !char.IsAsciiDigit(name[digitIndex]))
+        {
+            digitIndex++;
+        }
+
+        if (digitIndex == 0 || digitIndex >= name.Length)
+        {
+            return false;
+        }
+
+        prefix = name[..digitIndex];
+        return int.TryParse(name.AsSpan(digitIndex), NumberStyles.None, CultureInfo.InvariantCulture, out number);
     }
 
     /// <summary>间接调用（<c>blr xn</c>）的目标在输入里的下标；直接调用为空。</summary>

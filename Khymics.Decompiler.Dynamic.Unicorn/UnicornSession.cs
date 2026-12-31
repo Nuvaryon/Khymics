@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using Khymics.Decompiler.Dynamic;
+using Khymics.Decompiler.Ir;
 using Khymics.Decompiler.Model;
 
 namespace Khymics.Decompiler.Dynamic.Unicorn;
@@ -11,6 +12,7 @@ internal sealed partial class UnicornSession : IDisposable
     private readonly ProbeConfig _config;
     private readonly ProbeBudgetGuard _budget;
     private readonly UnicornRuntimeLayout _layout;
+    private readonly UnicornMemoryMap _map;
     private readonly List<ulong> _addresses = [];
     private readonly List<MemoryAccess> _accesses = [];
     private readonly List<CallObservation> _calls = [];
@@ -29,13 +31,15 @@ internal sealed partial class UnicornSession : IDisposable
         ProbeRequest request,
         ProbeConfig config,
         ProbeBudgetGuard budget,
-        UnicornRuntimeLayout layout)
+        UnicornRuntimeLayout layout,
+        UnicornMemoryMap map)
     {
         _engine = engine;
         _request = request;
         _config = config;
         _budget = budget;
         _layout = layout;
+        _map = map;
         _codeHook = OnCode;
         _memoryHook = OnMemory;
         _invalidMemoryHook = OnInvalidMemory;
@@ -47,24 +51,28 @@ internal sealed partial class UnicornSession : IDisposable
         var begin = _request.Arm32Thumb
             ? _request.EntryAddress | 1UL
             : _request.EntryAddress;
+        var until = checked(
+            _layout.ReturnMarker + (ulong)UnicornRequestSupport.ReturnMarkerBytes(_request).Length);
         var timeout = checked((ulong)Math.Max(
             1,
             Math.Ceiling(_config.WallClockBudget.TotalMilliseconds * 1000)));
         var error = UnicornNative.Emulate(
             _engine,
             begin,
-            _layout.ReturnMarker + 4,
+            until,
             timeout,
             0);
 
         var reason = ResolveStopReason(error);
         ulong? returnValue = null;
-        var returnRegister = _request.Abi.Architecture == TargetArchitecture.Arm64
-            ? UcRegister.Arm64X0
-            : UcRegister.ArmR0;
-        if (UnicornNative.RegisterRead(_engine, returnRegister, out var value) == UcError.Ok)
+        if (reason.IsSuccessful() && _request.ExpectsReturnValue)
         {
-            returnValue = _request.Abi.PointerSize == 4 ? value & uint.MaxValue : value;
+            var intReturnReg = TargetAbiDescriptor.For(_request.Abi).IntReturnRegister;
+            if (UnicornRequestSupport.TryGetRegister(_request, intReturnReg, out var returnRegister)
+                && UnicornNative.RegisterRead(_engine, returnRegister, out var value) == UcError.Ok)
+            {
+                returnValue = _request.Abi.PointerSize == 4 ? value & uint.MaxValue : value;
+            }
         }
 
         return new(

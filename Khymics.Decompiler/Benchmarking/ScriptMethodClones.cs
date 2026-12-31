@@ -17,15 +17,15 @@ namespace Khymics.Decompiler.Benchmarking;
 /// 共享泛型 / ICF 合并项记为歧义永不误绑。索引惰性构建，无未知调用时零开销。
 /// </summary>
 public sealed class ScriptMethodClones(
-    ElfImage image,
+    IBinaryImage image,
     IEnumerable<ScriptMethodRecord> records,
     Func<ulong, bool>? isRuntimeHelper = null,
     Func<ScriptMethodRecord, (string ReturnType, int ParamCount, bool HasPointerParam, bool IsStatic)?>? describeMethod = null,
-    IReadOnlyDictionary<ulong, ulong>? precomputedBounds = null)
+    IReadOnlyDictionary<ulong, ulong>? precomputedBounds = null) : IMethodCloneRecognizer
 {
     private const int MinimumBytes = 16;
 
-    private readonly ElfImage _image = image ?? throw new ArgumentNullException(nameof(image));
+    private readonly IBinaryImage _image = image ?? throw new ArgumentNullException(nameof(image));
     private readonly ScriptMethodRecord[] _records = [.. (records ?? throw new ArgumentNullException(nameof(records))).Where(r => r.Address != 0)];
     private readonly Func<ulong, bool>? _isRuntimeHelper = isRuntimeHelper;
     private readonly Func<ScriptMethodRecord, (string ReturnType, int ParamCount, bool HasPointerParam, bool IsStatic)?>? _describeMethod = describeMethod;
@@ -102,10 +102,15 @@ public sealed class ScriptMethodClones(
                 return;
             }
 
+            if (_image.Architecture != BinaryArchitecture.AArch64)
+            {
+                _bounds = new Dictionary<ulong, ulong>();
+                Volatile.Write(ref _index, new Dictionary<ulong, List<IndexedFunction>>());
+                return;
+            }
+
             var bounds = _precomputedBounds
-                ?? EhFrameReader.Parse(_image).Fdes
-                    .GroupBy(fde => fde.StartAddress)
-                    .ToDictionary(group => group.Key, group => group.Min(fde => fde.EndAddress));
+                ?? new BinaryUnwindReader().ReadFunctionBounds(_image);
             var built = new Dictionary<ulong, List<IndexedFunction>>();
 
             foreach (var group in _records.GroupBy(r => r.Address))
@@ -718,15 +723,24 @@ public sealed class ScriptMethodClones(
                 return;
             }
 
+            if (_image.Architecture != BinaryArchitecture.AArch64)
+            {
+                _metadataCallIndex = new Dictionary<ulong, List<CanonicalFunction>>();
+                Volatile.Write(ref _canonicalIndex, new Dictionary<ulong, List<CanonicalFunction>>());
+                return;
+            }
+
             _bssRanges = [.. _image.Sections
-                .Where(s => s.Type == ElfSectionType.NoBits && s.Size > 0)
-                .Select(s => (s.Address, s.Address + s.Size))];
-            _gotRanges = [.. _image.GotRanges.Select(r => (r.Start, r.Start + r.Size))];
+                .Where(s => (s.IsNoBits || s.Name is ".bss" or "__bss") && s.Size > 0)
+                .Select(s => (s.VirtualAddress, s.VirtualAddress + s.Size))];
+            _gotRanges = _image is ElfImage elfImage && !elfImage.GotRanges.IsDefaultOrEmpty
+                ? [.. elfImage.GotRanges.Select(r => (r.Start, r.Start + r.Size))]
+                : [];
             if (_gotRanges.Length == 0)
             {
                 _gotRanges = [.. _image.Sections
-                    .Where(s => s.Name is ".got" or ".got.plt" && s.Size > 0)
-                    .Select(s => (s.Address, s.Address + s.Size))];
+                    .Where(s => s.Name is ".got" or ".got.plt" or "__got" or "__la_symbol_ptr" && s.Size > 0)
+                    .Select(s => (s.VirtualAddress, s.VirtualAddress + s.Size))];
             }
 
             var builtCanonical = new Dictionary<ulong, List<CanonicalFunction>>();
@@ -886,7 +900,7 @@ public sealed class ScriptMethodClones(
             return true;
         }
 
-        return _image.TryReadUInt64(slot, out target) && target != 0;
+        return _image.TryReadPointer(slot, out target) && target != 0;
     }
 
     private bool TryBuildCanonicalTokens(ulong start, ulong end, out CanonicalFunction canonical, out ulong hash)
@@ -1021,7 +1035,7 @@ public sealed class ScriptMethodClones(
                 continue;
             }
 
-            // ldrb wD, [xN, #imm12] — 识别 .bss 标志读（不限于入口前 16 条：内联辅助会带入多处 .bss 守卫）
+            // ldrb wD, [xN, #imm12] 或 ldarb wD, [xN] — 识别 .bss 标志读（不限于入口前 16 条：内联辅助会带入多处 .bss 守卫）
             if ((w & 0xFFC00000u) == 0x39400000u)
             {
                 var rd = (int)(w & 0x1Fu);
@@ -1042,8 +1056,28 @@ public sealed class ScriptMethodClones(
                 continue;
             }
 
+            if ((w & 0xFFFFFC00u) == 0x08DFFC00u)
+            {
+                var rd = (int)(w & 0x1Fu);
+                var rn = (int)((w >> 5) & 0x1Fu);
+                if (activeGuardBranchIdx < 0 && rn != 31 && (resolvedReg[rn] ?? adrpPage[rn]) is { } addr && IsBssAddress(addr))
+                {
+                    bssLoadReg = rd;
+                    bssFlagAddr = addr;
+                    bssLoadIdx = i;
+                }
+
+                if (rd != 31)
+                {
+                    adrpPage[rd] = null;
+                    resolvedReg[rd] = null;
+                }
+
+                continue;
+            }
+
             // cbnz wT, skip / tbnz wT, #0, skip（跳过初始化块）
-            // 以及入口处的反向极性 cbz wT, initStart / tbz wT, #0, initStart（跨过复制的快速路径跳进初始化块，末尾 strb 写同一 .bss 标志后即正文）。
+            // 以及入口处的反向极性 cbz wT, initStart / tbz wT, #0, initStart（跨过复制的快速路径跳进初始化块，末尾 strb/stlrb 写同一 .bss 标志后即正文）。
             if (activeGuardBranchIdx < 0 && bssLoadIdx >= 0 && i - bssLoadIdx <= 4)
             {
                 var rt = (int)(w & 0x1Fu);
@@ -1077,50 +1111,52 @@ public sealed class ScriptMethodClones(
                     var targetIdx = (int)((branchTarget - start) / 4);
                     if (!jumpsToInit)
                     {
-                        // 验证跳转前最后一条写回的是同一 .bss 标志（strb w, [xBss, #off]）
+                        // 验证跳转前最后一条写回的是同一 .bss 标志（strb w, [xBss, #off] 或 stlrb w, [xBss]）
                         if (targetIdx >= i + 3)
                         {
-                            var lastWord = words[targetIdx - 1];
-                            if ((lastWord & 0xFFC00000u) == 0x39000000u)
+                            var scanAdrp = (ulong?[])adrpPage.Clone();
+                            var scanResolved = (ulong?[])resolvedReg.Clone();
+                            for (var k = i + 1; k < targetIdx - 1; k++)
                             {
-                                var srn = (int)((lastWord >> 5) & 0x1Fu);
-                                var soff = (lastWord >> 10) & 0xFFFu;
-                                if (srn != 31 && adrpPage[srn] is { } sPage && sPage + soff == bssFlagAddr)
-                                {
-                                    activeGuardBranchIdx = i;
-                                    activeSkipIdx = targetIdx;
-                                    if (guardRanges.Count == 0 && bssLoadIdx < 16)
-                                    {
-                                        bodyStartIdx = targetIdx;
-                                    }
+                                AdvanceAdrpAddTracking(words[k], start + (ulong)(k * 4), scanAdrp, scanResolved);
+                            }
 
-                                    guardRanges.Add((i, targetIdx, bssLoadIdx));
-                                    bssLoadIdx = -1;
+                            var lastWord = words[targetIdx - 1];
+                            if (TryMatchBssFlagStore(lastWord, scanAdrp, scanResolved, bssFlagAddr))
+                            {
+                                activeGuardBranchIdx = i;
+                                activeSkipIdx = targetIdx;
+                                if (guardRanges.Count == 0 && bssLoadIdx < 16)
+                                {
+                                    bodyStartIdx = targetIdx;
                                 }
+
+                                guardRanges.Add((i, targetIdx, bssLoadIdx));
+                                bssLoadIdx = -1;
                             }
                         }
                     }
                     else if (targetIdx <= i + 6)
                     {
-                        // 正向扫描 init 块直至写回同一 .bss 标志的 strb，之后即正文起点。
+                        // 正向扫描 init 块直至写回同一 .bss 标志的 strb / stlrb，并跟踪块内 adrp / add 对基址寄存器的更新。
                         var limit = Math.Min(count, targetIdx + 96);
+                        var scanAdrp = (ulong?[])adrpPage.Clone();
+                        var scanResolved = (ulong?[])resolvedReg.Clone();
                         for (var k = targetIdx; k < limit; k++)
                         {
                             var kw = words[k];
-                            if ((kw & 0xFFC00000u) == 0x39000000u)
+                            var kpc = start + (ulong)(k * 4);
+                            if (TryMatchBssFlagStore(kw, scanAdrp, scanResolved, bssFlagAddr) && k >= targetIdx + 2)
                             {
-                                var srn = (int)((kw >> 5) & 0x1Fu);
-                                var soff = (kw >> 10) & 0xFFFu;
-                                if (srn != 31 && adrpPage[srn] is { } sPage && sPage + soff == bssFlagAddr && k >= targetIdx + 2)
-                                {
-                                    activeGuardBranchIdx = targetIdx - 1;
-                                    activeSkipIdx = k + 1;
-                                    bodyStartIdx = k + 1;
-                                    guardRanges.Add((targetIdx - 1, k + 1, bssLoadIdx));
-                                    bssLoadIdx = -1;
-                                    break;
-                                }
+                                activeGuardBranchIdx = targetIdx - 1;
+                                activeSkipIdx = k + 1;
+                                bodyStartIdx = k + 1;
+                                guardRanges.Add((targetIdx - 1, k + 1, bssLoadIdx));
+                                bssLoadIdx = -1;
+                                break;
                             }
+
+                            AdvanceAdrpAddTracking(kw, kpc, scanAdrp, scanResolved);
                         }
                     }
                 }
@@ -1550,6 +1586,72 @@ public sealed class ScriptMethodClones(
         }
 
         return (word, 0UL);
+    }
+
+    private static void AdvanceAdrpAddTracking(
+        uint kw,
+        ulong kpc,
+        ulong?[] scanAdrp,
+        ulong?[] scanResolved)
+    {
+        if ((kw & 0x9F000000u) == 0x90000000u)
+        {
+            var krd = (int)(kw & 0x1Fu);
+            var kimmlo = (kw >> 29) & 0x3u;
+            var kimmhi = (kw >> 5) & 0x7FFFFu;
+            var kimm21 = SignExtend((kimmhi << 2) | kimmlo, 21);
+            if (krd != 31)
+            {
+                scanAdrp[krd] = unchecked((ulong)((long)(kpc & ~0xFFFUL) + (kimm21 << 12)));
+                scanResolved[krd] = null;
+            }
+        }
+        else if ((kw & 0xFFC00000u) == 0x91000000u)
+        {
+            var krd = (int)(kw & 0x1Fu);
+            var krn = (int)((kw >> 5) & 0x1Fu);
+            if (krd != 31)
+            {
+                if (krn != 31 && scanAdrp[krn] is { } kpage)
+                {
+                    scanResolved[krd] = kpage + ((kw >> 10) & 0xFFFu);
+                    scanAdrp[krd] = null;
+                }
+                else
+                {
+                    scanAdrp[krd] = null;
+                    scanResolved[krd] = null;
+                }
+            }
+        }
+        else
+        {
+            ClearWrittenAdrpPages(kw, scanAdrp, scanResolved);
+        }
+    }
+
+    private static bool TryMatchBssFlagStore(
+        uint word,
+        ulong?[] adrpPage,
+        ulong?[] resolvedReg,
+        ulong bssFlagAddr)
+    {
+        if ((word & 0xFFC00000u) == 0x39000000u)
+        {
+            var srn = (int)((word >> 5) & 0x1Fu);
+            var soff = (word >> 10) & 0xFFFu;
+            return srn != 31 && adrpPage[srn] is { } sPage && sPage + soff == bssFlagAddr;
+        }
+
+        if ((word & 0xFFFFFC00u) == 0x089FFC00u)
+        {
+            var srn = (int)((word >> 5) & 0x1Fu);
+            return srn != 31
+                && ((resolvedReg[srn] is { } r && r == bssFlagAddr)
+                    || (adrpPage[srn] is { } p && p == bssFlagAddr));
+        }
+
+        return false;
     }
 
     private static long SignExtend(uint value, int bits)

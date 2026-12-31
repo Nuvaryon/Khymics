@@ -12,8 +12,15 @@ namespace Khymics.Decompiler.Pipeline;
 /// 与 metadata 用法给的 <c>("LTDescr", "ActionMethodDelegate")</c> 对不上：委托构造合不成 <c>new</c>、lambda 折不回去；
 /// 各个类里重名的 <c>&lt;Start&gt;d__5</c> 也分不开。按 (镜像, token) 从 metadata 取声明类型的嵌套链补全，各处看到的就是同一种名字。
 /// </summary>
-internal static class ScriptMethodNames
+public static class ScriptMethodNames
 {
+    public static bool TrySplitTypeAndMethod(
+        string? fullName,
+        out string typeName,
+        out string methodName,
+        int? separatorIndex = null,
+        Func<string, bool>? typeExists = null) =>
+        ScriptMethodRecord.TrySplitTypeAndMethod(fullName, out typeName, out methodName, separatorIndex, typeExists);
     /// <summary>
     /// 所有者正是 metadata 里嵌套声明类型的最内层名字、方法名也对得上的记录补全所有者（泛型实例的实参照抄在尾巴上，
     /// 完整转储也这么写：<c>IEnumeratorAwaitExtensions.&lt;&gt;c__DisplayClass12_0&lt;__Il2CppFullySharedGenericType&gt;$$…</c>）；
@@ -49,8 +56,8 @@ internal static class ScriptMethodNames
         MetadataMemberModel model,
         Dictionary<(string Image, uint Token), int> methods)
     {
-        var separator = record.Name.LastIndexOf("$$", StringComparison.Ordinal);
-        if (separator <= 0
+        if (!TrySplitTypeAndMethod(record.Name, out var rawOwner, out var rawMethod, record.SeparatorIndex)
+            || rawOwner.Length == 0
             || record.Token is not { } token
             || !methods.TryGetValue((StripDll(record.ImageName), token), out var index))
         {
@@ -58,8 +65,33 @@ internal static class ScriptMethodNames
         }
 
         var method = model.Methods[index];
-        var (owner, ownerArguments) = SplitArguments(record.Name[..separator]);
-        var (name, methodArguments) = SplitArguments(record.Name[(separator + 2)..]);
+        var (owner, ownerArguments) = SplitArguments(rawOwner);
+        var (name, methodArguments) = SplitArguments(rawMethod);
+        if (!string.Equals(name, method.Name, StringComparison.Ordinal)
+            && record.SeparatorIndex is null
+            && record.Name.Contains("$$$", StringComparison.Ordinal))
+        {
+            // 转储未带 SeparatorIndex 且含 `$$$` 串时，对照 metadata 方法名精确对齐切分点。
+            var last = record.Name.LastIndexOf("$$", StringComparison.Ordinal);
+            var runStart = last;
+            while (runStart > 0 && record.Name[runStart - 1] == '$')
+            {
+                runStart--;
+            }
+
+            for (var pos = Math.Max(runStart, 1); pos <= last; pos++)
+            {
+                var (candName, candMethodArgs) = SplitArguments(record.Name[(pos + 2)..]);
+                if (string.Equals(candName, method.Name, StringComparison.Ordinal))
+                {
+                    (owner, ownerArguments) = SplitArguments(record.Name[..pos]);
+                    (name, methodArguments) = (candName, candMethodArgs);
+                    record = record with { SeparatorIndex = pos };
+                    break;
+                }
+            }
+        }
+
         if (!string.Equals(name, method.Name, StringComparison.Ordinal)
             || !model.DeclaringTypes.ContainsKey(method.DeclaringTypeIndex)
             || model.TypeAt(method.DeclaringTypeIndex) is not { } declaring
@@ -69,7 +101,12 @@ internal static class ScriptMethodNames
             return record;
         }
 
-        return record with { Name = OwnerName(model, method.DeclaringTypeIndex) + ownerArguments + "$$" + name + methodArguments };
+        var qualifiedOwner = OwnerName(model, method.DeclaringTypeIndex) + ownerArguments;
+        return record with
+        {
+            Name = qualifiedOwner + "$$" + name + methodArguments,
+            SeparatorIndex = qualifiedOwner.Length
+        };
     }
 
     /// <summary>

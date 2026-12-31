@@ -13,17 +13,21 @@ namespace Khymics.Decompiler.Semantics;
 ///
 /// 非基元的值类型同理：寄存器里装着的小结构体，按寄存器用的那几次出现停在 64 位整数 / Unknown 上
 /// （SkillDataSO 的 <c>x0 = arr[i]</c> 定成 <c>SkillUpgradeData</c>，比较里那次还是 <c>truncate(x0:i64)</c>），
-/// 那就是这颗值的首个寄存器字（<see cref="RegisterWordFieldFolding"/> 按值类型解成字段）。值类型只收这两种弱出现：
+/// 那就是这颗值的首个寄存器字（位切片寄存器格按值类型解成字段）。值类型只收这两种弱出现：
 /// 原生指针 / 引用类型的出现说明那颗值是它的地址，不是它。
 /// </summary>
 public static class LocalTypeUnification
 {
-    public static AccessPathFoldingResult Apply(SemanticMethod method)
+    public static (SemanticMethod Method, int Folded) Apply(
+        SemanticMethod method,
+        IAbiLayoutClassifier? abi = null,
+        int? pointerSize = null)
     {
         ArgumentNullException.ThrowIfNull(method);
+        var pointerBits = SemanticLayoutHelper.ResolvePointerSize(method, null, abi, pointerSize) * 8;
         var strong = new Dictionary<int, TypeConstraint>();
         var conflicted = new HashSet<int>();
-        foreach (var expr in method.Blocks.SelectMany(block => block.Statements)
+        foreach (var expr in SemanticMethodWalk.AllStatements(method)
                      .SelectMany(SemanticExpressionWalk.All))
         {
             switch (expr)
@@ -32,17 +36,16 @@ public static class LocalTypeUnification
                     conflicted.Add(addressed.Id);
                     break;
                 case SemanticExpression.Unary { Operand: SemanticExpression.Local operand } unary
-                    when unary.Operator.Contains("addr", StringComparison.OrdinalIgnoreCase)
-                        || unary.Operator is "&" or "ref" or "out":
+                    when SemanticMethodWalk.IsAddressTakenUnary(unary):
                     conflicted.Add(operand.Id);
                     break;
-                case SemanticExpression.Local local when IsStrong(local.Type):
-                    if (strong.TryGetValue(local.Id, out var seen) && !SameStrong(seen, local.Type))
+                case SemanticExpression.Local local when IsStrong(local.StorageType):
+                    if (strong.TryGetValue(local.Id, out var seen) && !SameStrong(seen, local.StorageType))
                     {
                         conflicted.Add(local.Id);
                     }
 
-                    strong.TryAdd(local.Id, local.Type);
+                    strong.TryAdd(local.Id, local.StorageType);
                     break;
             }
         }
@@ -50,11 +53,12 @@ public static class LocalTypeUnification
         // out/ref 实参写入不在 Assign 左侧出现，不能跨活区间强行统一。
         conflicted.UnionWith(SemanticDefinitions.ByRefArguments(method));
 
-        foreach (var statement in AllStatements(method))
+        foreach (var statement in SemanticMethodWalk.AllStatements(method))
         {
             if (statement is SemanticStatement.Assign { Target: SemanticExpression.Local target, Value: var value }
                 && strong.TryGetValue(target.Id, out var type)
-                && !IsCompatibleAssignedValue(type, target.Type, value))
+                && !IsCompatibleAssignedValue(type, target.StorageType,
+                    value is SemanticExpression.Local read ? read.WithoutRefinement() : value, pointerBits))
             {
                 conflicted.Add(target.Id);
             }
@@ -69,7 +73,7 @@ public static class LocalTypeUnification
 
         if (strong.Count == 0)
         {
-            return new AccessPathFoldingResult(method, 0);
+            return (method, 0);
         }
 
         var folded = 0;
@@ -79,44 +83,19 @@ public static class LocalTypeUnification
             {
                 if (expression is SemanticExpression.Local local
                     && strong.TryGetValue(local.Id, out var unified)
-                    && IsWeakFor(unified, local.Type))
+                    && IsWeakFor(unified, local.StorageType, pointerBits))
                 {
                     folded++;
-                    return local with { Type = unified };
+                    var storage = local.WithoutRefinement() with { Type = unified };
+                    return ReferenceEquals(local.StorageType, local.Type) ? storage : storage.AtRead(local.Type);
                 }
 
                 return expression;
             }, descendIntoLambdas: true))]
         }).ToList();
         return folded == 0
-            ? new AccessPathFoldingResult(method, 0)
-            : new AccessPathFoldingResult(AccessPathFolding.WithBlocks(method, blocks), folded);
-    }
-
-    private static IEnumerable<SemanticStatement> AllStatements(SemanticMethod method)
-    {
-        foreach (var statement in method.Blocks.SelectMany(block => block.Statements))
-        {
-            yield return statement;
-            foreach (var expr in SemanticExpressionWalk.All(statement))
-            {
-                if (expr is SemanticExpression.Lambda lambda)
-                {
-                    foreach (var bodyStmt in lambda.Body)
-                    {
-                        yield return bodyStmt;
-                    }
-
-                    if (lambda.Graph is { } graph)
-                    {
-                        foreach (var graphStmt in graph.Blocks.SelectMany(b => b.Statements))
-                        {
-                            yield return graphStmt;
-                        }
-                    }
-                }
-            }
-        }
+            ? (method, 0)
+            : (SemanticReachability.WithBlocks(method, blocks), folded);
     }
 
     /// <summary>
@@ -126,14 +105,20 @@ public static class LocalTypeUnification
     private static bool IsCompatibleAssignedValue(
         TypeConstraint strong,
         TypeConstraint targetType,
-        SemanticExpression value)
+        SemanticExpression value,
+        int pointerBits)
     {
+        if (ArrayLocalRetyping.IsNonIdentityPointerOrArithmetic(value))
+        {
+            return false;
+        }
+
         if (SameStrong(strong, value.Type))
         {
             return true;
         }
 
-        if (!IsWeakFor(strong, value.Type))
+        if (!IsWeakFor(strong, value.Type, pointerBits))
         {
             return false;
         }
@@ -144,7 +129,7 @@ public static class LocalTypeUnification
                 || (value is SemanticExpression.Local
                     or SemanticExpression.RuntimeIntrinsic
                     or SemanticExpression.Call { Method: null }
-                    && value.Type is TypeConstraint.Integer { Width: 64 });
+                    && value.Type is TypeConstraint.Integer { Width: var w } && w == pointerBits);
         }
 
         // ManagedReference: null / 0 常量恒相容
@@ -196,24 +181,36 @@ public static class LocalTypeUnification
         || type is TypeConstraint.ManagedValue { Type: var value } && !IsPrimitiveValue(value);
 
     /// <summary>对 <paramref name="strong"/> 这种硬类型来说，<paramref name="type"/> 这次出现是不是只是没定下来。</summary>
-    private static bool IsWeakFor(TypeConstraint strong, TypeConstraint type) =>
+    private static bool IsWeakFor(TypeConstraint strong, TypeConstraint type, int pointerBits) =>
         strong is TypeConstraint.ManagedValue
-            ? type is TypeConstraint.Unknown or TypeConstraint.Integer { Width: 64 }
-            : IsWeak(type);
+            ? type is TypeConstraint.Unknown
+                || (type is TypeConstraint.Integer { Width: var w } && w == pointerBits)
+                || (type is TypeConstraint.Conflict conflict && IsRefinableConflict(conflict))
+            : IsWeak(type, pointerBits);
 
     private static bool IsPrimitiveValue(Model.TypeKey key) =>
         key.Namespace == "System"
         && key.Name is "Boolean" or "Char" or "SByte" or "Byte" or "Int16" or "UInt16" or "Int32" or "UInt32"
             or "Int64" or "UInt64" or "Single" or "Double" or "IntPtr" or "UIntPtr" or "Void";
 
-    private static bool IsWeak(TypeConstraint type) => type switch
+    private static bool IsWeak(TypeConstraint type, int pointerBits) => type switch
     {
         TypeConstraint.Unknown or TypeConstraint.NativePointer { Pointee: null } => true,
-        TypeConstraint.Integer { Width: 64 } => true,
+        TypeConstraint.Integer { Width: var w } when w == pointerBits => true,
+        TypeConstraint.Conflict conflict => IsRefinableConflict(conflict),
         TypeConstraint.ManagedReference { Type: null } => true,
         TypeConstraint.ManagedReference { Type: { } key } => IsGenericRoot(key),
         _ => false
     };
+
+    private static bool IsRefinableConflict(TypeConstraint type, int depth = 0) =>
+        depth < 8 && type switch
+        {
+            TypeConstraint.Unknown or TypeConstraint.NativePointer or TypeConstraint.Integer or TypeConstraint.Float => true,
+            TypeConstraint.Conflict conflict => IsRefinableConflict(conflict.Left, depth + 1)
+                && IsRefinableConflict(conflict.Right, depth + 1),
+            _ => false
+        };
 
     private static bool IsGenericRoot(Model.TypeKey key) =>
         key.FullName is "System.Object" or "System.Array";

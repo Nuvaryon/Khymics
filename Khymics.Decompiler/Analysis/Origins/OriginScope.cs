@@ -128,42 +128,89 @@ public static class OriginScope
             return null;
         }
 
+        var pointerBits = facts.Abi.PointerBits;
         switch (expression)
         {
             case SemanticExpression.Local local when TryValue(local, out _, out var value):
-                return Wide(facts.FormOf(value));
+                return PointerSized(facts.FormOf(value));
             // 形参结点：入口时那颗寄存器里的值（按地址传的结构体形参就是那份拷贝的地址）。
             case SemanticExpression.Parameter parameter when CurrentTypes?.EntryValueOf(parameter.Index) is { } entry:
-                return Wide(facts.FormOf(entry));
+                return PointerSized(facts.FormOf(entry));
             case SemanticExpression.Constant constant when Semantics.SemanticConstants.TryInt64(constant, out var bits):
-                return LinearForm.Const(bits, 64);
-            case SemanticExpression.Binary { Operator: "+" or "-" } binary:
             {
-                var left = FormOf(binary.Left);
-                var right = FormOf(binary.Right);
-                return left is null || right is null ? null : binary.Operator == "+" ? left.Plus(right) : left.Minus(right);
+                var width = constant.Type switch
+                {
+                    TypeConstraint.Integer { Width: > 0 and <= 64 and var w } => w,
+                    TypeConstraint.Enum { Underlying.Width: > 0 and <= 64 and var ew } => ew,
+                    _ => pointerBits
+                };
+                return LinearForm.Const(bits, width);
             }
+            case SemanticExpression.Binary { Operator: "+" or "-" } binary:
+                return CombineBinary(binary.Left, binary.Right, binary.Operator == "+");
 
             case SemanticExpression.RuntimeIntrinsic { Name: "ptr.add" or "ptr.subtract", Arguments: [var lhs, var rhs] } ptr:
-            {
-                var left = FormOf(lhs);
-                var right = FormOf(rhs);
-                return left is null || right is null ? null : ptr.Name == "ptr.add" ? left.Plus(right) : left.Minus(right);
-            }
+                return CombineBinary(lhs, rhs, ptr.Name == "ptr.add");
 
             case SemanticExpression.RuntimeIntrinsic { Name: "load.unknown" or "load.compound" } load:
-                return LoadedForm(facts, load) is { } loaded ? Wide(loaded) : null;
+                return LoadedForm(facts, load) is { } loaded ? PointerSized(loaded) : null;
             default:
                 return null;
         }
 
-        static LinearForm? Wide(LinearForm form) => form.Width == 64 ? form : null;
+        LinearForm? PointerSized(LinearForm form) => form.Width == pointerBits ? form : null;
+
+        LinearForm? CombineBinary(SemanticExpression lhsExpr, SemanticExpression rhsExpr, bool add)
+        {
+            var left = FormOf(lhsExpr);
+            var right = FormOf(rhsExpr);
+            if (left is null || right is null)
+            {
+                return null;
+            }
+
+            if (left.Width != right.Width)
+            {
+                if (right.IsConstant)
+                {
+                    var rhsBits = rhsExpr is SemanticExpression.Constant rc && Semantics.SemanticConstants.TryInt64(rc, out var rawRhs)
+                        ? rawRhs
+                        : right.Constant;
+                    right = LinearForm.Const(rhsBits, left.Width);
+                }
+                else if (left.IsConstant)
+                {
+                    var lhsBits = lhsExpr is SemanticExpression.Constant lc && Semantics.SemanticConstants.TryInt64(lc, out var rawLhs)
+                        ? rawLhs
+                        : left.Constant;
+                    left = LinearForm.Const(lhsBits, right.Width);
+                }
+                else
+                {
+                    return null;
+                }
+            }
+
+            return add ? left.Plus(right) : left.Minus(right);
+        }
     }
 
-    /// <summary>一个读结点读出来的值：证据里的指令地址上正好有一个读访存点、读出一颗值时，就是那颗值的线性形。</summary>
+    /// <summary>一个读结点读出来的值：支持多条指令证据及多路并行读（<c>ldp</c>/<c>ldrd</c>）按字节偏移匹配对应车道。</summary>
     private static LinearForm? LoadedForm(OriginFacts facts, SemanticExpression.RuntimeIntrinsic load)
     {
-        MemorySite? found = null;
+        LinearForm? loadAddress = null;
+        if (load.Name == "load.unknown" && load.Arguments.Length is 1 or 2)
+        {
+            loadAddress = FormOf(load.Arguments[0]);
+            if (loadAddress is not null && load.Arguments.Length == 2)
+            {
+                loadAddress = Semantics.SemanticConstants.TryInt64(load.Arguments[1], out var disp)
+                    ? loadAddress.Offset(disp)
+                    : null;
+            }
+        }
+
+        LinearForm? agreed = null;
         foreach (var item in load.Evidence.Items)
         {
             if (item.SourceKind != Evidence.EvidenceSourceKind.Instruction || item.AddressStart is not { } address)
@@ -178,16 +225,56 @@ public static class OriginScope
                     continue;
                 }
 
-                if (found is not null && !ReferenceEquals(found, site))
+                LinearForm? candidate = null;
+                if (load.Name == "load.compound")
+                {
+                    if (site.Values.Length == 1)
+                    {
+                        candidate = facts.FormOf(site.Values[0]);
+                    }
+                }
+                else if (site.Values.Length == 1)
+                {
+                    if (load.AccessWidth == 0 || load.AccessWidth == site.Size)
+                    {
+                        candidate = facts.FormOf(site.Values[0]);
+                    }
+                }
+                else if (site.Values.Length > 1 && site.Size > 0 && site.Size % site.Values.Length == 0)
+                {
+                    var laneBytes = site.Size / site.Values.Length;
+                    if ((load.AccessWidth == 0 || load.AccessWidth == laneBytes)
+                        && loadAddress is not null
+                        && loadAddress.Width == site.Address.Width
+                        && loadAddress.Minus(site.Address) is { IsConstant: true, Constant: var delta }
+                        && delta >= 0
+                        && delta % laneBytes == 0)
+                    {
+                        var laneIndex = (int)(delta / laneBytes);
+                        if (laneIndex < site.Values.Length)
+                        {
+                            candidate = facts.FormOf(site.Values[laneIndex]);
+                        }
+                    }
+                }
+
+                if (candidate is null)
+                {
+                    continue;
+                }
+
+                if (agreed is null)
+                {
+                    agreed = candidate;
+                }
+                else if (!agreed.Equals(candidate))
                 {
                     return null;
                 }
-
-                found = site;
             }
         }
 
-        return found is { Values: [var single] } ? facts.FormOf(single) : null;
+        return agreed;
     }
 
     /// <summary>
@@ -211,18 +298,18 @@ public static class OriginScope
         return facts is not null
             && local.SsaIdentity != 0
             && local.SsaIdentity == Identity(facts.Token, local.Id)
-            && facts.Method.Values.TryGetValue(value, out var described)
-            && string.Equals(described.Variable, local.PreferredName, StringComparison.Ordinal);
+            && facts.Method.Values.ContainsKey(value);
     }
 
     /// <summary>
-    /// 这颗局部是不是一枚通用寄存器的值（当前方法里的一颗 64 位通用寄存器 SSA 值，正好装一个 8 字节的寄存器字）：是 / 不是；
-    /// 问不出（不是 SSA 值——成对读的令牌、后面的趟新造的局部）为空。局部被标成了什么类型不是这个问题的答案：
-    /// 成对读（<c>ldp x0, x1</c>）的令牌装着 16 个字节，降层却把它标成引用。
+    /// 这颗局部是不是一枚通用寄存器的值（当前方法里的一颗指针宽度的通用寄存器 SSA 值）：是 / 不是；
+    /// 问不出（不是 SSA 值——成对读的令牌、后面的趟新造的局部）为空。
     /// </summary>
     public static bool? IsGeneralRegisterWord(SemanticExpression.Local local) =>
         TryValue(local, out var facts, out var value)
-            ? facts.Method.Values[value] is { Width: 64, Variable: var register } && CallResultRoles.Register(register) is (false, _)
+            ? facts.Method.Values[value] is { Width: var width, Variable: var register }
+              && width == facts.Abi.PointerBits
+              && CallResultRoles.Register(register, facts.Abi) is (false, _)
             : null;
 
     /// <summary>

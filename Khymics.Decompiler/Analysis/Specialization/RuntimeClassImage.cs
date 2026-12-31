@@ -25,7 +25,12 @@ public readonly record struct ClassShape(
     bool? IsNullable = null,
     bool? IsByRefLike = null,
     bool? IsGenericDefinition = null,
-    bool? HasInlineArray = null);
+    bool? HasInlineArray = null,
+    bool? IsSealed = null,
+    bool? IsInterface = null,
+    bool? IsAbstract = null,
+    byte? TypeEnum = null,
+    bool? HasStaticConstructor = null);
 
 /// <summary>
 /// <c>Il2CppClass</c> 的「像」：类型的形状定下来之后，libil2cpp 初始化这个类时写进结构体的那些布局量是确定的
@@ -41,17 +46,28 @@ public sealed class RuntimeClassImage
     private readonly RuntimeStructure? _field;
     private readonly long _pointerSize;
     private readonly long _objectHeader;
+    private readonly bool _isLittleEndian;
 
-    private RuntimeClassImage(RuntimeStructure klass, RuntimeStructure? type, RuntimeStructure? field, long pointerSize, long objectHeader)
+    private RuntimeClassImage(
+        RuntimeStructure klass,
+        RuntimeStructure? type,
+        RuntimeStructure? field,
+        long pointerSize,
+        long objectHeader,
+        bool isLittleEndian)
     {
         _klass = klass;
         _type = type;
         _field = field;
         _pointerSize = pointerSize;
         _objectHeader = objectHeader;
+        _isLittleEndian = isLittleEndian;
     }
 
-    public static RuntimeClassImage? Create(Il2CppRuntimeLayout? layout)
+    public static RuntimeClassImage? Create(Il2CppRuntimeLayout? layout) =>
+        Create(layout, isLittleEndian: true);
+
+    public static RuntimeClassImage? Create(Il2CppRuntimeLayout? layout, bool isLittleEndian)
     {
         if (layout?.Structures is not { } model
             || model.Find("Il2CppClass") is not { } klass
@@ -60,7 +76,7 @@ public sealed class RuntimeClassImage
             return null;
         }
 
-        return new RuntimeClassImage(klass, model.Find("Il2CppType"), model.Find("FieldInfo"), layout.PointerSize, header);
+        return new RuntimeClassImage(klass, model.Find("Il2CppType"), model.Find("FieldInfo"), layout.PointerSize, header, isLittleEndian);
     }
 
     /// <summary><c>Il2CppClass.fields</c> 的位移（这个类的 <c>FieldInfo</c> 表）。</summary>
@@ -73,8 +89,8 @@ public sealed class RuntimeClassImage
             : null;
 
     /// <summary>
-    /// 形状为 <paramref name="shape"/> 的类，它的 <c>Il2CppClass</c> 在 <c>[offset, offset + size)</c> 上的已知位（小端拼成一个整数）。
-    /// <paramref name="exact"/> 为假表示这个类只知道是「静态类型为它的某个对象的运行期类」：只有不随派生变化的量（数组元素宽）才算已知。
+    /// 形状为 <paramref name="shape"/> 的类，它的 <c>Il2CppClass</c> 在 <c>[offset, offset + size)</c> 上的已知位（按目标端序拼成一个整数）。
+    /// <paramref name="exact"/> 为假表示这个类只知道是「静态类型为它的某个对象的运行期类」：只有不随派生变化的量（数组元素宽、静态已知的 sealed 标志）才算已知。
     /// 一位都不知道时为空。
     /// </summary>
     public KnownBits? Member(ClassShape shape, bool exact, long offset, int size)
@@ -96,17 +112,52 @@ public sealed class RuntimeClassImage
                     continue;
                 }
 
-                var shift = (int)at * 8;
-                value |= ((unitValue >> shift) & 0xFF) << (index * 8);
-                mask |= ((unitMask >> shift) & 0xFF) << (index * 8);
+                var unitShift = _isLittleEndian ? (int)at * 8 : (unitSize - 1 - (int)at) * 8;
+                var destShift = _isLittleEndian ? index * 8 : (size - 1 - index) * 8;
+                value |= ((unitValue >> unitShift) & 0xFF) << destShift;
+                mask |= ((unitMask >> unitShift) & 0xFF) << destShift;
             }
         }
 
-        return mask == 0 ? null : new KnownBits(value & mask, mask);
+        if (mask != 0)
+        {
+            return new KnownBits(value & mask, mask);
+        }
+
+        if (exact
+            && size == _pointerSize
+            && ((_klass.Member("element_class") is { IsBitField: false } elem && elem.Offset == offset && elem.Size == size)
+                || (_klass.Member("castClass") is { IsBitField: false } cast && cast.Offset == offset && cast.Size == size)))
+        {
+            return new KnownBits(0, 0, NonZero: true);
+        }
+
+        return null;
     }
+
+    private ulong UnitMaskOf(RuntimeStructureMember member)
+    {
+        if (!member.IsBitField || _isLittleEndian)
+        {
+            return member.UnitMask;
+        }
+
+        var unitBits = member.Size * 8;
+        var beOffset = Math.Max(0, unitBits - member.BitOffset - member.BitWidth);
+        return member.BitWidth >= 64 ? ulong.MaxValue : ((1UL << member.BitWidth) - 1) << beOffset;
+    }
+
+    private int BitShiftOf(RuntimeStructureMember member) =>
+        _isLittleEndian
+            ? member.BitOffset
+            : Math.Max(0, (member.Size * 8) - member.BitOffset - member.BitWidth);
 
     private IEnumerable<(long Offset, int Size, ulong Value, ulong Mask)> Units(ClassShape shape, bool exact)
     {
+        const ulong TypeAttributeInterface = 0x20;
+        const ulong TypeAttributeAbstract = 0x80;
+        const ulong TypeAttributeSealed = 0x100;
+
         if (shape is { IsArray: true, ElementSize: { } element } && Scalar("element_size") is { } elementSize)
         {
             yield return (elementSize.Offset, elementSize.Size, (ulong)element, elementSize.UnitMask);
@@ -114,6 +165,13 @@ public sealed class RuntimeClassImage
 
         if (!exact)
         {
+            // 对静态 sealed 类型（值类型、数组、string、sealed 类），即使实际运行时类型是子类也必然保持 TYPE_ATTRIBUTE_SEALED。
+            var sealedKnown = shape.IsSealed ?? (shape.IsValueType || shape.IsArray ? true : null);
+            if (sealedKnown == true && Scalar("flags") is { } nonExactFlags)
+            {
+                yield return (nonExactFlags.Offset, nonExactFlags.Size, TypeAttributeSealed & nonExactFlags.UnitMask, TypeAttributeSealed & nonExactFlags.UnitMask);
+            }
+
             yield break;
         }
 
@@ -141,9 +199,44 @@ public sealed class RuntimeClassImage
             }
         }
 
-        // Il2CppClass 自身的静态类型位域（enumtype / nullabletype / is_byref_like / is_generic）：
-        // 引用类型（包括 FGS 按引用实例化的 T）前三者恒为 0；具体值类型按 metadata 事实回答。
-        // 运行期初始化状态位（initialized / has_cctor / size_inited……）不属静态形状，不在此列。
+        if (Scalar("flags") is { } flagsMember)
+        {
+            ulong flagValue = 0;
+            ulong flagMask = 0;
+            if ((shape.IsSealed ?? (shape.IsValueType || shape.IsArray ? true : null)) is { } isSealed)
+            {
+                flagMask |= TypeAttributeSealed;
+                if (isSealed) flagValue |= TypeAttributeSealed;
+            }
+
+            if ((shape.IsInterface ?? (shape.IsValueType || shape.IsArray ? false : null)) is { } isInterface)
+            {
+                flagMask |= TypeAttributeInterface;
+                if (isInterface) flagValue |= TypeAttributeInterface;
+            }
+
+            if ((shape.IsAbstract ?? (shape.IsValueType || shape.IsArray ? false : null)) is { } isAbstract)
+            {
+                flagMask |= TypeAttributeAbstract;
+                if (isAbstract) flagValue |= TypeAttributeAbstract;
+            }
+
+            flagMask &= flagsMember.UnitMask;
+            if (flagMask != 0)
+            {
+                yield return (flagsMember.Offset, flagsMember.Size, flagValue & flagMask, flagMask);
+            }
+        }
+
+        if (shape.HasStaticConstructor == false && Scalar("cctor_finished_or_no_cctor") is { } cctorScalar)
+        {
+            yield return (cctorScalar.Offset, cctorScalar.Size, 1UL, cctorScalar.UnitMask);
+        }
+
+        // Il2CppClass 自身的静态类型位域：
+        // - Unity 2020.1–2020.3 将 valuetype 放在 Il2CppClass 上而非 Il2CppType 上；
+        // - enumtype / nullabletype / is_byref_like / is_generic / has_inline_array；
+        // - has_cctor / cctor_finished_or_no_cctor（仅当 HasStaticConstructor 明确已知时）。
         var isEnum = shape.IsValueType ? shape.IsEnum : false;
         var isNullable = shape.IsValueType ? shape.IsNullable : false;
         var isByRefLike = shape.IsValueType ? shape.IsByRefLike : false;
@@ -157,19 +250,23 @@ public sealed class RuntimeClassImage
             {
                 bool? bit = RuntimeStructureModel.Normalize(member.Name) switch
                 {
+                    "valuetype" => shape.IsValueType,
                     "enumtype" => isEnum,
                     "nullabletype" => isNullable,
                     "isbyreflike" => isByRefLike,
                     "isgeneric" => isGeneric,
                     "hasinlinearray" => hasInlineArray,
+                    "hascctor" => shape.HasStaticConstructor,
+                    "cctorfinishedornocctor" when shape.HasStaticConstructor == false => true,
                     _ => null
                 };
                 if (bit is { } knownBit)
                 {
-                    mask |= member.UnitMask;
+                    var uMask = UnitMaskOf(member);
+                    mask |= uMask;
                     if (knownBit)
                     {
-                        value |= member.UnitMask;
+                        value |= uMask;
                     }
                 }
             }
@@ -181,23 +278,33 @@ public sealed class RuntimeClassImage
         }
 
         // byval_arg 是这个类自己的 Il2CppType：不是 byref、不是 pinned、没有修饰符、不带字段属性；valuetype 即是否值类型。
-        // type（Il2CppTypeEnum）形状定不了，不算已知。
         if (_klass.Member("byval_arg") is { } byval && _type is not null)
         {
+            if (shape.TypeEnum is { } scalarTypeCode
+                && _type.Member("type") is { IsBitField: false, Size: > 0 and <= 8 } typeScalar)
+            {
+                yield return (byval.Offset + typeScalar.Offset, typeScalar.Size, (ulong)scalarTypeCode, typeScalar.UnitMask);
+            }
+
             foreach (var group in _type.Members.Where(member => member.IsBitField).GroupBy(member => (member.Offset, member.Size)))
             {
                 ulong value = 0;
                 ulong mask = 0;
                 foreach (var member in group)
                 {
+                    var uMask = UnitMaskOf(member);
                     switch (RuntimeStructureModel.Normalize(member.Name))
                     {
                         case "valuetype":
-                            mask |= member.UnitMask;
-                            value |= shape.IsValueType ? member.UnitMask : 0;
+                            mask |= uMask;
+                            value |= shape.IsValueType ? uMask : 0;
                             break;
                         case "byref" or "pinned" or "nummods" or "attrs":
-                            mask |= member.UnitMask;
+                            mask |= uMask;
+                            break;
+                        case "type" when shape.TypeEnum is { } typeEnum:
+                            mask |= uMask;
+                            value |= ((ulong)typeEnum << BitShiftOf(member)) & uMask;
                             break;
                     }
                 }

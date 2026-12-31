@@ -1,3 +1,5 @@
+using Khymics.Decompiler.Model;
+
 namespace Khymics.Decompiler.Profiles;
 
 /// <summary>
@@ -96,13 +98,19 @@ public sealed class RuntimeStructureModel
 
     public RuntimeStructure? Find(string name) => _structures.GetValueOrDefault(Normalize(name));
 
-    public static RuntimeStructureModel? FromProfile(SourceProfileBundle? profile, long pointerSize = 8)
+    public static RuntimeStructureModel? FromProfile(
+        SourceProfileBundle? profile,
+        long pointerSize = 8,
+        TargetDataModel? dataModel = null)
     {
         if (profile is null || profile.CompiledLayouts.Count == 0)
         {
             return null;
         }
 
+        var effectiveDataModel = dataModel
+            ?? (pointerSize == 4 ? TargetDataModel.ILP32 : profile.DataModel ?? TargetDataModel.LP64);
+        var longSize = effectiveDataModel == TargetDataModel.LP64 ? 8L : 4L;
         var model = new RuntimeStructureModel(pointerSize);
         var declarations = (profile.Layout?.Structs ?? [])
             .Concat(profile.Registration?.Structs ?? [])
@@ -118,7 +126,7 @@ public sealed class RuntimeStructureModel
                 continue;
             }
 
-            model._structures[Normalize(declaration.Name)] = Build(declaration, declarationsByName, compiled, profile, pointerSize);
+            model._structures[Normalize(declaration.Name)] = Build(declaration, declarationsByName, compiled, profile, pointerSize, longSize);
         }
 
         return model._structures.Count == 0 ? null : model;
@@ -129,7 +137,8 @@ public sealed class RuntimeStructureModel
         IReadOnlyDictionary<string, CppStructProfile> declarationsByName,
         ClangTypeLayout compiled,
         SourceProfileBundle profile,
-        long pointerSize)
+        long pointerSize,
+        long longSize)
     {
         var allFields = new List<CppFieldProfile>();
         var visitedBases = new HashSet<string>(StringComparer.Ordinal);
@@ -171,7 +180,7 @@ public sealed class RuntimeStructureModel
             var (field, offset) = located[index];
             if (field.BitWidth is not { } bits)
             {
-                var declared = SizeOf(field, profile, pointerSize);
+                var declared = SizeOf(field, profile, pointerSize, longSize);
                 var gap = Gap(offset);
                 // 联合体成员共用一个位移：各按自己声明的大小；认不出大小的按到下一个成员的距离。
                 var bytes = declared is { } known && known > 0 ? known : gap;
@@ -187,7 +196,7 @@ public sealed class RuntimeStructureModel
             }
 
             var totalBits = run.Sum(item => item.BitWidth!.Value);
-            var unit = run.Select(item => SizeOf(item, profile, pointerSize) ?? 0).DefaultIfEmpty(0).Max();
+            var unit = run.Select(item => SizeOf(item, profile, pointerSize, longSize) ?? 0).DefaultIfEmpty(0).Max();
             unit = Math.Max(unit, (totalBits + 7) / 8);
             unit = Math.Min(Math.Max(1, unit), Math.Max(1, Gap(offset)));
             var bit = 0;
@@ -204,11 +213,11 @@ public sealed class RuntimeStructureModel
             [.. members.OrderBy(member => member.Offset).ThenBy(member => member.BitOffset)]);
     }
 
-    /// <summary>C 类型的字节数（LP64）：指针、定宽整数、画像里量过的结构体；认不出为空（调用方按成员间距推）。</summary>
-    private static long? SizeOf(CppFieldProfile field, SourceProfileBundle profile, long pointerSize)
+    /// <summary>C 类型的字节数（按目标数据模型）：指针、定宽整数、long、画像里量过的结构体；认不出为空（调用方按成员间距推）。</summary>
+    private static long? SizeOf(CppFieldProfile field, SourceProfileBundle profile, long pointerSize, long longSize)
     {
         var type = field.Type.Trim();
-        long? element = ElementSize(type, profile, pointerSize);
+        long? element = ElementSize(type, profile, pointerSize, longSize);
         if (element is null)
         {
             return null;
@@ -225,7 +234,7 @@ public sealed class RuntimeStructureModel
         return element;
     }
 
-    private static long? ElementSize(string type, SourceProfileBundle profile, long pointerSize)
+    private static long? ElementSize(string type, SourceProfileBundle profile, long pointerSize, long longSize)
     {
         if (type.Contains('*', StringComparison.Ordinal))
         {
@@ -242,13 +251,18 @@ public sealed class RuntimeStructureModel
             bare = bare[(close + 1)..].Trim();
         }
 
+        if (bare is "size_t" or "ssize_t" or "ptrdiff_t" or "intptr_t" or "uintptr_t"
+            or "il2cpp_array_size_t" or "Il2CppMethodPointer" or "InvokerMethod" or "Il2CppGCHandle"
+            || bare.EndsWith("Handle", StringComparison.Ordinal))
+        {
+            return pointerSize;
+        }
+
         switch (bare)
         {
-            case "uint64_t" or "int64_t" or "size_t" or "intptr_t" or "uintptr_t" or "long long" or "unsigned long long"
-                or "double" or "il2cpp_array_size_t" or "Il2CppMethodPointer" or "InvokerMethod" or "il2cpp_hresult_t*"
-                or "Il2CppGCHandle"
-                or "Il2CppMetadataTypeHandle" or "Il2CppMetadataGenericContainerHandle" or "Il2CppMetadataGenericParameterHandle"
-                or "Il2CppMetadataMethodDefinitionHandle" or "Il2CppMetadataCustomAttributeHandle":
+            case "long" or "unsigned long" or "signed long" or "long int" or "unsigned long int":
+                return longSize;
+            case "uint64_t" or "int64_t" or "long long" or "unsigned long long" or "double":
                 return 8;
             case "uint32_t" or "int32_t" or "unsigned int" or "int" or "float" or "il2cpp_array_lower_bound_t" or "il2cpp_hresult_t"
                 or "Il2CppTypeEnum" or "TypeIndex" or "TypeDefinitionIndex" or "MethodIndex" or "GenericContainerIndex"

@@ -782,7 +782,9 @@ public sealed class KhymicsDecompileService : IDisposable
                 {
                     using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     linked.CancelAfter(methodBudget);
-                    var result = worker.AnalyzeAddress(addr, linked.Token);
+                    var record = worker.RecordForBody(addr, method)
+                        ?? throw new InvalidDataException($"无法绑定方法定义 {method.Index} (0x{method.Token:X8})");
+                    var result = worker.AnalyzeRecord(record, linked.Token);
 
                     if (result.Unit.Structured is { } structured)
                     {

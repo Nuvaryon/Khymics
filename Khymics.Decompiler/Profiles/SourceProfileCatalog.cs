@@ -1,6 +1,7 @@
 using Khymics.Decompiler.Binary;
 using Khymics.Decompiler.Evidence;
 using Khymics.Decompiler.Metadata;
+using Khymics.Decompiler.Model;
 
 namespace Khymics.Decompiler.Profiles;
 
@@ -108,10 +109,10 @@ public static class SourceProfileCatalog
     }
 
     /// <summary>
-    /// 在画像目录中为目标 ELF + <c>global-metadata.dat</c> 自动挑选并通过 registration 验收的最佳画像。
+    /// 在画像目录中为目标二进制 + <c>global-metadata.dat</c> 自动挑选并通过 registration 验收的最佳画像。
     /// </summary>
     public static Selection? SelectBest(
-        ElfImage image,
+        IBinaryImage image,
         GlobalMetadata metadata,
         int typeCount,
         int imageCount,
@@ -133,6 +134,7 @@ public static class SourceProfileCatalog
             return null;
         }
 
+        var abiSpec = TargetAbiSpec.From(image.Format, image.Architecture, image.IsLittleEndian);
         long? observedCctor = null;
         long? observedIfaceCount = null;
         long? observedDepth = null;
@@ -152,31 +154,40 @@ public static class SourceProfileCatalog
         // 1. metadata 版本精确匹配优先；
         // 2. 正式稳定版（f/p/三段版本）优先于 alpha/beta 预览版；
         // 3. 若已观察到 Il2CppClass 偏移指纹（cctor / interface_offsets_count / typeHierarchyDepth），全部吻合优先；
-        // 4. 否则按 metadata 版本距离由近及远（同距离偏向更新的版本）。
+        // 4. 按 metadata 版本距离由近及远，平局时优先同一编辑器发布线上的最近补丁。
+        var editorVersion = ProfileFingerprint.ObservedEditorVersion(image);
+        var editorFamily = UnityVersionComparer.Family(editorVersion);
         var ranked = candidates
             .OrderByDescending(item => item.Profile.MetadataVersion == metadata.Version)
             .ThenByDescending(item => UnityVersionComparer.IsStableRelease(item.Profile.UnityVersion))
             .ThenByDescending(item => (observedCctor is not null || observedIfaceCount is not null || observedDepth is not null)
                 && ProfileFingerprint.MatchesObservedLayout(
-                    Il2CppRuntimeLayout.FromProfile(PortableRegistrationLayout.Attach(item.Profile)),
+                    Il2CppRuntimeLayout.FromProfile(
+                        PortableRegistrationLayout.Attach(item.Profile, abiSpec),
+                        image.PointerSize,
+                        abiSpec.Abi),
                     observedCctor,
                     observedIfaceCount,
                     observedDepth))
             .ThenBy(item => Math.Abs(item.Profile.MetadataVersion - metadata.Version))
+            .ThenBy(item => editorFamily is not null && UnityVersionComparer.Family(item.Profile.UnityVersion) == editorFamily
+                ? UnityVersionComparer.Distance(editorVersion, item.Profile.UnityVersion)
+                : long.MaxValue)
             .ThenByDescending(item => item.Profile.UnityVersion, UnityVersionComparer.Instance)
             .ToList();
 
         Selection? acceptedLayoutMatch = null;
         Selection? acceptedMismatch = null;
         Selection? fallbackValid = null;
+        var sampledModuleFallback = false;
         foreach (var (rawProfile, path) in ranked)
         {
-            var attached = PortableRegistrationLayout.Attach(rawProfile);
+            var attached = PortableRegistrationLayout.Attach(rawProfile, abiSpec);
             var exact = attached.MetadataVersion == metadata.Version;
             var confidence = exact ? EvidenceConfidence.Fact : EvidenceConfidence.Candidate;
             try
             {
-                var reader = new RegistrationReader(image, attached, confidence);
+                var reader = new RegistrationReader(image, attached, confidence, abiSpec.DataModel);
                 var discovered = RegistrationDiscovery.Discover(image, attached, typeCount, confidence);
                 if (!reader.ValidatePointerGraph(discovered.Code.Value, discovered.Metadata.Value, out _))
                 {
@@ -185,17 +196,19 @@ public static class SourceProfileCatalog
 
                 // 无 script.json 时，首次通过指针图验证即可从 CodeGenModule 采样方法入口与 RGCTX 形态，
                 // 立即量出目标真实的 Il2CppClass 偏移指纹（cctor / interface_offsets_count / typeHierarchyDepth）
-                // 与 RGCTX 形态（2020.3 8B 内联 vs 2021.1+ 16B 指针），避免错选同 metadata 版本的相邻大版本。
+                // 与 RGCTX 形态（2020.3 8B 内联 vs 2021.1+ 指针），避免错选同 metadata 版本的相邻大版本。
                 if (discovered.Code.Value.CodeGenModules is { Count: > 0 } modules)
                 {
-                    if (observedCctor is null && observedIfaceCount is null && observedDepth is null)
+                    if (!sampledModuleFallback
+                        && (observedCctor is null || observedIfaceCount is null || observedDepth is null))
                     {
                         var sampled = SampleMethodPointers(image, reader, modules, 2000);
                         if (sampled.Count > 0)
                         {
-                            observedCctor = ProfileFingerprint.ObservedClassInitOffset(image, sampled);
-                            observedIfaceCount = ProfileFingerprint.ObservedInterfaceOffsetsCount(image, sampled);
-                            observedDepth = ProfileFingerprint.ObservedTypeHierarchyDepth(image, sampled);
+                            sampledModuleFallback = true;
+                            observedCctor ??= ProfileFingerprint.ObservedClassInitOffset(image, sampled);
+                            observedIfaceCount ??= ProfileFingerprint.ObservedInterfaceOffsetsCount(image, sampled);
+                            observedDepth ??= ProfileFingerprint.ObservedTypeHierarchyDepth(image, sampled);
                         }
                     }
 
@@ -210,7 +223,7 @@ public static class SourceProfileCatalog
                     typeCount,
                     imageCount);
                 var layoutMatches = ProfileFingerprint.MatchesObservedLayout(
-                    Il2CppRuntimeLayout.FromProfile(attached),
+                    Il2CppRuntimeLayout.FromProfile(attached, image.PointerSize, abiSpec.Abi),
                     observedCctor,
                     observedIfaceCount,
                     observedDepth,
@@ -221,6 +234,7 @@ public static class SourceProfileCatalog
                         item.RuleId is "registration.discovery.codegen-modules" or "registration.discovery.codegen-modules-recovered");
                 var summary = $"自动选择画像 {attached.UnityVersion}（md{attached.MetadataVersion}，目标 md{metadata.Version}，"
                     + $"acceptance={(acceptance.Accepted ? $"pass({acceptance.Passed}/{acceptance.Checked})" : $"partial({acceptance.Passed}/{acceptance.Checked})")}"
+                    + (editorVersion is not null ? $"，editor={editorVersion}" : string.Empty)
                     + (observedCctor is { } obs ? $"，cctor=0x{obs:X}" : string.Empty)
                     + (observedIfaceCount is { } obsIc ? $"，ifaceCnt={obsIc}" : string.Empty)
                     + (observedDepth is { } obsTd ? $"，depth={obsTd}" : string.Empty)
@@ -277,7 +291,7 @@ public static class SourceProfileCatalog
     }
 
     private static List<ulong> SampleMethodPointers(
-        ElfImage image,
+        IBinaryImage image,
         RegistrationReader reader,
         RegistrationTable modules,
         int limit)

@@ -11,15 +11,26 @@ public static class SemanticExpressionMap
 {
     public static SemanticExpression Map(
         SemanticExpression expression,
-        Func<SemanticExpression, SemanticExpression> map)
+        Func<SemanticExpression, SemanticExpression> map,
+        bool descendIntoLambdas = true)
     {
         ArgumentNullException.ThrowIfNull(expression);
         ArgumentNullException.ThrowIfNull(map);
-        return Core(expression, map, lambdas: true);
+        return Core(expression, map, descendIntoLambdas, readsOnly: false);
+    }
+
+    public static SemanticExpression MapReads(
+        SemanticExpression expression,
+        Func<SemanticExpression, SemanticExpression> map,
+        bool descendIntoLambdas = true)
+    {
+        ArgumentNullException.ThrowIfNull(expression);
+        ArgumentNullException.ThrowIfNull(map);
+        return Core(expression, map, descendIntoLambdas, readsOnly: true);
     }
 
     /// <summary>
-    /// 和 <see cref="Map(SemanticExpression, Func{SemanticExpression, SemanticExpression})"/> 一样，只是不进 lambda 的体：lambda 表达式只是造出一个委托，
+    /// 和 <see cref="Map(SemanticExpression, Func{SemanticExpression, SemanticExpression}, bool)"/> 一样，只是不进 lambda 的体：lambda 表达式只是造出一个委托，
     /// 体里的东西不在这条语句里执行（见 <see cref="SemanticExpressionWalk.Evaluated(SemanticExpression?)"/>）。问的是「这一句自己做了什么」的改写用它——
     /// 把宿主的异常对象、宿主这一点上的值代进去时，lambda 体里同样写法的节点说的是它自己的。lambda 结点本身照常交给 <paramref name="map"/>。
     /// </summary>
@@ -29,7 +40,16 @@ public static class SemanticExpressionMap
     {
         ArgumentNullException.ThrowIfNull(expression);
         ArgumentNullException.ThrowIfNull(map);
-        return Core(expression, map, lambdas: false);
+        return Core(expression, map, lambdas: false, readsOnly: false);
+    }
+
+    public static SemanticExpression MapEvaluatedReads(
+        SemanticExpression expression,
+        Func<SemanticExpression, SemanticExpression> map)
+    {
+        ArgumentNullException.ThrowIfNull(expression);
+        ArgumentNullException.ThrowIfNull(map);
+        return Core(expression, map, lambdas: false, readsOnly: true);
     }
 
     private static SemanticExpression Core(
@@ -109,11 +129,13 @@ public static class SemanticExpressionMap
             }
             case SemanticExpression.Lambda lambda when lambdas:
             {
-                var body = readsOnly ? MapReadStatements(lambda.Body, map) : MapStatements(lambda.Body, map);
-                var graph = lambda.Graph is { } g ? (readsOnly ? MapReadMethod(g, map) : Map(g, map)) : null;
-                var structured = lambda.StructuredBody is { } st
-                    ? (readsOnly ? Structuring.StructuredExpressionMap.MapReads(st, map) : Structuring.StructuredExpressionMap.Map(st, map))
+                var body = MapStatementsCore(lambda.Body, map, readsOnly, descendIntoLambdas: true);
+                var graph = lambda.Graph is { } g
+                    ? MapMethodCore(g, map, readsOnly, descendIntoLambdas: true, preserveIdentityIfUnchanged: true)
                     : null;
+                var structured = lambda.StructuredBody is { } st && StructuredBodyBridge.Adapter is { } adapter
+                    ? (Structuring.StructuredStatement.Block)adapter.Map(st, map, readsOnly, descendIntoLambdas: true)
+                    : lambda.StructuredBody;
                 rebuilt = body == lambda.Body
                     && ReferenceEquals(graph, lambda.Graph)
                     && ReferenceEquals(structured, lambda.StructuredBody)
@@ -179,54 +201,81 @@ public static class SemanticExpressionMap
     private static SemanticExpression MapTargetReads(
         SemanticExpression target,
         Func<SemanticExpression, SemanticExpression> map,
-        bool lambdas) =>
-        target switch
+        bool lambdas)
+    {
+        switch (target)
         {
-            SemanticExpression.Local or SemanticExpression.Parameter => target,
-            SemanticExpression.Field { Receiver: { } receiver } field =>
-                (IsValueStorageChain(receiver)
-                    ? receiver
-                    : Core(receiver, map, lambdas, readsOnly: true)) is var nextReceiver
-                && ReferenceEquals(nextReceiver, receiver)
-                    ? target
-                    : field with { Receiver = nextReceiver },
-            SemanticExpression.ArrayElement element => element with
+            case SemanticExpression.Local or SemanticExpression.Parameter:
+                return target;
+            case SemanticExpression.Field { Receiver: { } receiver } field:
             {
-                Array = Core(element.Array, map, lambdas, readsOnly: true),
-                Index = Core(element.Index, map, lambdas, readsOnly: true),
-                Second = element.Second is { } second ? Core(second, map, lambdas, readsOnly: true) : null,
-                ExtraIndices = MapAll(element.ExtraIndices, map, lambdas, readsOnly: true)
-            },
-            SemanticExpression.Dereference deref => deref with { Pointer = Core(deref.Pointer, map, lambdas, readsOnly: true) },
-            SemanticExpression.RuntimeIntrinsic intrinsic => Core(intrinsic, map, lambdas, readsOnly: true),
-            var other => other
-        };
+                var nextReceiver = IsValueStorageChain(receiver)
+                    ? receiver
+                    : Core(receiver, map, lambdas, readsOnly: true);
+                return ReferenceEquals(nextReceiver, receiver)
+                    ? target
+                    : field with { Receiver = nextReceiver };
+            }
+            case SemanticExpression.ArrayElement element:
+            {
+                var array = Core(element.Array, map, lambdas, readsOnly: true);
+                var index = Core(element.Index, map, lambdas, readsOnly: true);
+                var second = element.Second is { } s ? Core(s, map, lambdas, readsOnly: true) : null;
+                var extra = MapAll(element.ExtraIndices, map, lambdas, readsOnly: true);
+                return ReferenceEquals(array, element.Array)
+                    && ReferenceEquals(index, element.Index)
+                    && ReferenceEquals(second, element.Second)
+                    && extra == element.ExtraIndices
+                    ? target
+                    : element with { Array = array, Index = index, Second = second, ExtraIndices = extra };
+            }
+            case SemanticExpression.Dereference deref:
+            {
+                var pointer = Core(deref.Pointer, map, lambdas, readsOnly: true);
+                return ReferenceEquals(pointer, deref.Pointer)
+                    ? target
+                    : deref with { Pointer = pointer };
+            }
+            case SemanticExpression.RuntimeIntrinsic intrinsic:
+                return Core(intrinsic, map, lambdas, readsOnly: true);
+            default:
+                return target;
+        }
+    }
 
     /// <summary>
-    /// 和 <see cref="Map(SemanticStatement, Func{SemanticExpression, SemanticExpression})"/> 一样，只是赋值目标本身（含值类型接收者链）不当读改写（引用类型接收者、数组下标、解引用地址仍是读）：换成读的写法的改写用它。
+    /// 和 <see cref="Map(SemanticStatement, Func{SemanticExpression, SemanticExpression}, bool)"/> 一样，只是赋值目标本身（含值类型接收者链）不当读改写（引用类型接收者、数组下标、解引用地址仍是读）：换成读的写法的改写用它。
     /// <paramref name="written"/> 给出目标本身怎么改写（接收者、下标已经改过）；为空时不动。
     /// </summary>
     public static SemanticStatement MapReads(
         SemanticStatement statement,
         Func<SemanticExpression, SemanticExpression> map,
-        Func<SemanticExpression, SemanticExpression>? written = null)
+        Func<SemanticExpression, SemanticExpression>? written = null,
+        bool descendIntoLambdas = true)
     {
+        ArgumentNullException.ThrowIfNull(statement);
+        ArgumentNullException.ThrowIfNull(map);
         if (statement is not SemanticStatement.Assign assign)
         {
-            return Core(statement, map, lambdas: true, readsOnly: true);
+            return Core(statement, map, descendIntoLambdas, readsOnly: true);
         }
 
-        var target = MapTargetReads(assign.Target, map, lambdas: true);
-        return assign with { Target = written?.Invoke(target) ?? target, Value = Core(assign.Value, map, lambdas: true, readsOnly: true) };
+        var target = MapTargetReads(assign.Target, map, descendIntoLambdas);
+        var nextTarget = written?.Invoke(target) ?? target;
+        var nextValue = Core(assign.Value, map, descendIntoLambdas, readsOnly: true);
+        return ReferenceEquals(nextTarget, assign.Target) && ReferenceEquals(nextValue, assign.Value)
+            ? statement
+            : assign with { Target = nextTarget, Value = nextValue };
     }
 
     public static SemanticStatement Map(
         SemanticStatement statement,
-        Func<SemanticExpression, SemanticExpression> map)
+        Func<SemanticExpression, SemanticExpression> map,
+        bool descendIntoLambdas = true)
     {
         ArgumentNullException.ThrowIfNull(statement);
         ArgumentNullException.ThrowIfNull(map);
-        return Core(statement, map, lambdas: true);
+        return Core(statement, map, descendIntoLambdas, readsOnly: false);
     }
 
     /// <inheritdoc cref="MapEvaluated(SemanticExpression, Func{SemanticExpression, SemanticExpression})"/>
@@ -236,7 +285,16 @@ public static class SemanticExpressionMap
     {
         ArgumentNullException.ThrowIfNull(statement);
         ArgumentNullException.ThrowIfNull(map);
-        return Core(statement, map, lambdas: false);
+        return Core(statement, map, lambdas: false, readsOnly: false);
+    }
+
+    public static SemanticStatement MapEvaluatedReads(
+        SemanticStatement statement,
+        Func<SemanticExpression, SemanticExpression> map)
+    {
+        ArgumentNullException.ThrowIfNull(statement);
+        ArgumentNullException.ThrowIfNull(map);
+        return Core(statement, map, lambdas: false, readsOnly: true);
     }
 
     private static SemanticStatement Core(
@@ -307,34 +365,51 @@ public static class SemanticExpressionMap
     /// <summary>逐块改写整个方法；块 id、入口、异常后继、局部符号表都保持不变。</summary>
     public static SemanticMethod Map(
         SemanticMethod method,
-        Func<SemanticExpression, SemanticExpression> map) =>
-        MapMethodCore(method, map, readsOnly: false);
+        Func<SemanticExpression, SemanticExpression> map,
+        bool descendIntoLambdas = true) =>
+        MapMethodCore(method, map, readsOnly: false, descendIntoLambdas, preserveIdentityIfUnchanged: false);
 
     /// <summary>逐块改写整个方法中被读取的表达式位置（保护全部赋值左值及值类型接收者存储链）。</summary>
     public static SemanticMethod MapReads(
         SemanticMethod method,
-        Func<SemanticExpression, SemanticExpression> map) =>
-        MapMethodCore(method, map, readsOnly: true);
-
-    private static SemanticMethod MapReadMethod(
-        SemanticMethod method,
-        Func<SemanticExpression, SemanticExpression> map) =>
-        MapMethodCore(method, map, readsOnly: true);
+        Func<SemanticExpression, SemanticExpression> map,
+        bool descendIntoLambdas = true) =>
+        MapMethodCore(method, map, readsOnly: true, descendIntoLambdas, preserveIdentityIfUnchanged: false);
 
     private static SemanticMethod MapMethodCore(
         SemanticMethod method,
         Func<SemanticExpression, SemanticExpression> map,
-        bool readsOnly)
+        bool readsOnly,
+        bool descendIntoLambdas,
+        bool preserveIdentityIfUnchanged)
     {
         ArgumentNullException.ThrowIfNull(method);
-        var rebuilt = new SemanticMethod(method.Method, method.IsStatic, method.ReturnType, method.Parameters);
-        rebuilt.CopyMetadataFrom(method);
+        var changed = false;
+        var mappedBlocks = new List<SemanticBlock>(method.Blocks.Count);
         foreach (var block in method.Blocks)
         {
-            rebuilt.AddBlock(new SemanticBlock(
-                block.Id,
-                [.. block.Statements.Select(statement => readsOnly ? MapReads(statement, map) : Map(statement, map))],
-                block.ExceptionSuccessors));
+            var nextStatements = MapStatementsCore(block.Statements, map, readsOnly, descendIntoLambdas);
+            if (nextStatements != block.Statements)
+            {
+                changed = true;
+                mappedBlocks.Add(block with { Statements = nextStatements });
+            }
+            else
+            {
+                mappedBlocks.Add(block);
+            }
+        }
+
+        if (preserveIdentityIfUnchanged && !changed)
+        {
+            return method;
+        }
+
+        var rebuilt = new SemanticMethod(method.Method, method.IsStatic, method.ReturnType, method.Parameters);
+        rebuilt.CopyMetadataFrom(method);
+        foreach (var block in mappedBlocks)
+        {
+            rebuilt.AddBlock(block);
         }
 
         rebuilt.EntryBlockId = method.EntryBlockId;
@@ -375,20 +450,11 @@ public static class SemanticExpressionMap
         return builder is null ? items : builder.MoveToImmutable();
     }
 
-    private static ImmutableArray<SemanticStatement> MapStatements(
-        ImmutableArray<SemanticStatement> items,
-        Func<SemanticExpression, SemanticExpression> map) =>
-        MapStatementsCore(items, map, readsOnly: false);
-
-    private static ImmutableArray<SemanticStatement> MapReadStatements(
-        ImmutableArray<SemanticStatement> items,
-        Func<SemanticExpression, SemanticExpression> map) =>
-        MapStatementsCore(items, map, readsOnly: true);
-
     private static ImmutableArray<SemanticStatement> MapStatementsCore(
         ImmutableArray<SemanticStatement> items,
         Func<SemanticExpression, SemanticExpression> map,
-        bool readsOnly)
+        bool readsOnly,
+        bool descendIntoLambdas)
     {
         if (items.IsDefaultOrEmpty)
         {
@@ -398,7 +464,9 @@ public static class SemanticExpressionMap
         ImmutableArray<SemanticStatement>.Builder? builder = null;
         for (var i = 0; i < items.Length; i++)
         {
-            var next = readsOnly ? MapReads(items[i], map) : Map(items[i], map);
+            var next = readsOnly
+                ? MapReads(items[i], map, written: null, descendIntoLambdas)
+                : Map(items[i], map, descendIntoLambdas);
             if (!ReferenceEquals(next, items[i]) && builder is null)
             {
                 builder = items.ToBuilder();
@@ -420,13 +488,18 @@ public static class SemanticExpressionMap
 /// </summary>
 public static class SemanticLocalRenumbering
 {
-    private const int MaxWrapBuckets = 20_000;
     private static int s_serial;
 
     /// <summary>外层方法自己的局部都在这个数以下；每个并进来的 lambda 块图各占一段 <see cref="RangeSize"/> 宽的区间。</summary>
     public const int NestedBase = 1_000_000;
 
     public const int RangeSize = 100_000;
+
+    public const int MinBucket = NestedBase / RangeSize;
+
+    public const int MaxBucket = (int.MaxValue / RangeSize) - 1;
+
+    public const int UsableBuckets = MaxBucket - MinBucket + 1;
 
     /// <summary>在给定宿主方法内确定性分配下一段互不重叠的区间起点，彻底消除全局计数溢出与并行非确定性。</summary>
     public static int NextDisjointBase(SemanticMethod host)
@@ -435,12 +508,13 @@ public static class SemanticLocalRenumbering
         return host.AllocateLambdaBucketBase();
     }
 
-    /// <summary>无宿主引用时的安全分配：在 [1, MaxWrapBuckets] 范围内取模回绕，永不发生 int 负溢出。</summary>
+    /// <summary>无宿主引用时的安全分配：在 [MinBucket + 1, MaxBucket] 范围内取模回绕，永不发生 int 负溢出。</summary>
     public static int NextDisjointBase()
     {
         var raw = (uint)Interlocked.Increment(ref s_serial);
-        var bucket = (int)(raw % MaxWrapBuckets) + 1;
-        return NestedBase + bucket * RangeSize;
+        var hostlessSpan = MaxBucket - MinBucket;
+        var bucket = MinBucket + 1 + (int)(raw % (uint)hostlessSpan);
+        return bucket * RangeSize;
     }
 
     /// <summary>
@@ -467,6 +541,38 @@ public static class SemanticLocalRenumbering
         }
 
         return own;
+    }
+
+    internal static int InferOwnBucket(SemanticMethod graph, IReadOnlySet<int> enclosingBuckets)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
+        ArgumentNullException.ThrowIfNull(enclosingBuckets);
+        var own = OwnBucket(graph);
+        if (own >= MinBucket && !enclosingBuckets.Contains(own))
+        {
+            return own;
+        }
+
+        var candidate = -1;
+        foreach (var block in graph.Blocks)
+        {
+            foreach (var statement in block.Statements)
+            {
+                foreach (var expr in SemanticExpressionWalk.Evaluated(statement))
+                {
+                    if (expr is SemanticExpression.Local { Id: >= NestedBase } local)
+                    {
+                        var bucket = Bucket(local.Id);
+                        if (!enclosingBuckets.Contains(bucket) && bucket > candidate)
+                        {
+                            candidate = bucket;
+                        }
+                    }
+                }
+            }
+        }
+
+        return candidate;
     }
 
     public static SemanticMethod Shift(SemanticMethod method, int offset)
@@ -499,9 +605,10 @@ public static class SemanticLocalRenumbering
         }
 
         var slot = Math.Abs(id % RangeSize);
-        var idBucket = id >= NestedBase ? (long)(id - NestedBase) / RangeSize : 0L;
-        var offsetBucket = offset >= NestedBase ? (long)(offset - NestedBase) / RangeSize : (long)offset / RangeSize;
-        var wrappedBucket = (int)((ulong)(idBucket + offsetBucket + 1) % MaxWrapBuckets) + 1;
-        return NestedBase + wrappedBucket * RangeSize + slot;
+        var idBucket = id >= NestedBase ? (long)id / RangeSize : 0L;
+        var offsetBucket = (long)offset / RangeSize;
+        var hostlessSpan = MaxBucket - MinBucket;
+        var wrappedBucket = MinBucket + 1 + (int)((ulong)(idBucket + offsetBucket) % (uint)hostlessSpan);
+        return wrappedBucket * RangeSize + slot;
     }
 }

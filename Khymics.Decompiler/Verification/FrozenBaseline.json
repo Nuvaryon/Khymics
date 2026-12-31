@@ -1,0 +1,48 @@
+{
+  "coverage": {
+    "game_1": { "game": "game_1", "recoveredMethods": 1176, "totalMethods": 3545 },
+    "game_2": { "game": "game_2", "recoveredMethods": 906, "totalMethods": 3200 }
+  },
+  "recall": {
+    "game_1": {
+      "game": "game_1",
+      "pairedMethods": 188,
+      "sourceCalls": 496,
+      "missingCalls": 210,
+      "callRecall": 0.5766129032258065,
+      "stringRecall": 0.92,
+      "controlFlowGaps": {
+        "if": 7,
+        "for": 18,
+        "foreach": 11,
+        "switch": 1,
+        "return": 23
+      },
+      "sourceStrings": 0,
+      "missingStrings": 0
+    },
+    "game_2": {
+      "game": "game_2",
+      "pairedMethods": 264,
+      "sourceCalls": 644,
+      "missingCalls": 234,
+      "callRecall": 0.6366459627329193,
+      "stringRecall": 0.93,
+      "controlFlowGaps": {
+        "if": 27,
+        "for": 50,
+        "foreach": 8,
+        "while": 3,
+        "switch": 1,
+        "return": 58
+      },
+      "sourceStrings": 0,
+      "missingStrings": 0
+    }
+  },
+  "corpusDigest": "9fdd5c43678f6ed322fd1a8688358e47e9ecfaffec571de4756680292066713c",
+  "gameMethodSetDigests": {
+    "game_1": "a5ea67a76b472808647ccc418d871a677d35df4d86edaf69b9956c27d4cc47fa",
+    "game_2": "181c451784bc361ef5bb689dd1737dd2cca6b40b642dee55da24d701a090c3f2"
+  }
+}

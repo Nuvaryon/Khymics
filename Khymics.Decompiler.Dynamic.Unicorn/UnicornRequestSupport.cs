@@ -14,7 +14,10 @@ internal static class UnicornRequestSupport
             TargetArchitecture.Arm32 => (
                 UcArchitecture.Arm,
                 request.Arm32Thumb ? UcMode.Thumb : UcMode.Arm),
-            _ => throw new ArgumentException("Unicorn 后端仅支持 ARM64/ARM32。")
+            TargetArchitecture.X64 => (
+                UcArchitecture.X86,
+                UcMode.Mode64 | UcMode.LittleEndian),
+            _ => throw new ArgumentException($"Unicorn 后端暂不支持架构 {request.Abi.Architecture}。")
         };
 
     public static bool TryGetRegister(
@@ -22,70 +25,239 @@ internal static class UnicornRequestSupport
         string name,
         out int register)
     {
-        var normalized = name.Trim().ToLowerInvariant();
-        if (request.Abi.Architecture == TargetArchitecture.Arm64)
+        if (TryGetRegisterDescriptor(request, name, out var descriptor))
         {
-            if (normalized == "sp")
-            {
-                register = UcRegister.Arm64Sp;
-                return true;
-            }
-
-            if (normalized is "fp" or "x29")
-            {
-                register = UcRegister.Arm64X29;
-                return true;
-            }
-
-            if (normalized is "lr" or "x30")
-            {
-                register = UcRegister.Arm64X30;
-                return true;
-            }
-
-            if (TryRegisterNumber(normalized, 'x', 28, out var number))
-            {
-                register = UcRegister.Arm64X0 + number;
-                return true;
-            }
-
-            if (TryRegisterNumber(normalized, 'w', 30, out number))
-            {
-                register = UcRegister.Arm64W0 + number;
-                return true;
-            }
-        }
-        else
-        {
-            if (normalized is "sp" or "r13")
-            {
-                register = UcRegister.ArmSp;
-                return true;
-            }
-
-            if (normalized is "lr" or "r14")
-            {
-                register = UcRegister.ArmLr;
-                return true;
-            }
-
-            if (TryRegisterNumber(normalized, 'r', 12, out var number))
-            {
-                register = UcRegister.ArmR0 + number;
-                return true;
-            }
+            register = descriptor.RegisterId;
+            return true;
         }
 
         register = 0;
         return false;
     }
 
+    public static bool TryGetRegisterDescriptor(
+        ProbeRequest request,
+        string name,
+        out (int RegisterId, int BitWidth) descriptor)
+    {
+        var normalized = name.Trim().ToLowerInvariant();
+        switch (request.Abi.Architecture)
+        {
+            case TargetArchitecture.Arm64:
+                if (normalized == "sp")
+                {
+                    descriptor = (UcRegister.Arm64Sp, 64);
+                    return true;
+                }
+
+                if (normalized == "wsp")
+                {
+                    descriptor = (UcRegister.Arm64Wsp, 32);
+                    return true;
+                }
+
+                if (normalized is "fp" or "x29")
+                {
+                    descriptor = (UcRegister.Arm64X29, 64);
+                    return true;
+                }
+
+                if (normalized is "lr" or "x30")
+                {
+                    descriptor = (UcRegister.Arm64X30, 64);
+                    return true;
+                }
+
+                if (normalized == "xzr")
+                {
+                    descriptor = (UcRegister.Arm64Xzr, 64);
+                    return true;
+                }
+
+                if (normalized == "wzr")
+                {
+                    descriptor = (UcRegister.Arm64Wzr, 32);
+                    return true;
+                }
+
+                if (normalized == "nzcv")
+                {
+                    descriptor = (UcRegister.Arm64Nzcv, 32);
+                    return true;
+                }
+
+                if (TryRegisterNumber(normalized, 'x', 28, out var number))
+                {
+                    descriptor = (UcRegister.Arm64X0 + number, 64);
+                    return true;
+                }
+
+                if (TryRegisterNumber(normalized, 'w', 30, out number))
+                {
+                    descriptor = (UcRegister.Arm64W0 + number, 32);
+                    return true;
+                }
+
+                if (TryRegisterNumber(normalized, 'v', 31, out number))
+                {
+                    descriptor = (UcRegister.Arm64V0 + number, 128);
+                    return true;
+                }
+
+                if (TryRegisterNumber(normalized, 'q', 31, out number))
+                {
+                    descriptor = (UcRegister.Arm64Q0 + number, 128);
+                    return true;
+                }
+
+                if (TryRegisterNumber(normalized, 'd', 31, out number))
+                {
+                    descriptor = (UcRegister.Arm64D0 + number, 64);
+                    return true;
+                }
+
+                if (TryRegisterNumber(normalized, 's', 31, out number))
+                {
+                    descriptor = (UcRegister.Arm64S0 + number, 32);
+                    return true;
+                }
+
+                break;
+
+            case TargetArchitecture.Arm32:
+                if (normalized is "sp" or "r13")
+                {
+                    descriptor = (UcRegister.ArmSp, 32);
+                    return true;
+                }
+
+                if (normalized is "lr" or "r14")
+                {
+                    descriptor = (UcRegister.ArmLr, 32);
+                    return true;
+                }
+
+                if (normalized is "pc" or "r15")
+                {
+                    descriptor = (UcRegister.ArmPc, 32);
+                    return true;
+                }
+
+                if (normalized == "fp")
+                {
+                    descriptor = (UcRegister.ArmR0 + 11, 32);
+                    return true;
+                }
+
+                if (normalized == "ip")
+                {
+                    descriptor = (UcRegister.ArmR0 + 12, 32);
+                    return true;
+                }
+
+                if (normalized is "cpsr" or "apsr")
+                {
+                    descriptor = (UcRegister.ArmCpsr, 32);
+                    return true;
+                }
+
+                if (TryRegisterNumber(normalized, 'r', 12, out var armNumber))
+                {
+                    descriptor = (UcRegister.ArmR0 + armNumber, 32);
+                    return true;
+                }
+
+                if (TryRegisterNumber(normalized, 'd', 31, out armNumber))
+                {
+                    descriptor = (UcRegister.ArmD0 + armNumber, 64);
+                    return true;
+                }
+
+                if (TryRegisterNumber(normalized, 's', 31, out armNumber))
+                {
+                    descriptor = (UcRegister.ArmS0 + armNumber, 32);
+                    return true;
+                }
+
+                break;
+
+            case TargetArchitecture.X64:
+                if (TryGetX64Register(normalized, out descriptor))
+                {
+                    return true;
+                }
+
+                break;
+        }
+
+        descriptor = default;
+        return false;
+    }
+
+    private static bool TryGetX64Register(
+        string normalized,
+        out (int RegisterId, int BitWidth) descriptor)
+    {
+        descriptor = normalized switch
+        {
+            "rax" => (UcRegister.X86Rax, 64),
+            "rbx" => (UcRegister.X86Rbx, 64),
+            "rcx" => (UcRegister.X86Rcx, 64),
+            "rdx" => (UcRegister.X86Rdx, 64),
+            "rsi" => (UcRegister.X86Rsi, 64),
+            "rdi" => (UcRegister.X86Rdi, 64),
+            "rbp" => (UcRegister.X86Rbp, 64),
+            "rsp" => (UcRegister.X86Rsp, 64),
+            "rip" => (UcRegister.X86Rip, 64),
+            "rflags" or "eflags" => (UcRegister.X86Eflags, 64),
+            "eax" => (UcRegister.X86Eax, 32),
+            "ebx" => (UcRegister.X86Ebx, 32),
+            "ecx" => (UcRegister.X86Ecx, 32),
+            "edx" => (UcRegister.X86Edx, 32),
+            "esi" => (UcRegister.X86Esi, 32),
+            "edi" => (UcRegister.X86Edi, 32),
+            "ebp" => (UcRegister.X86Ebp, 32),
+            "esp" => (UcRegister.X86Esp, 32),
+            "eip" => (UcRegister.X86Eip, 32),
+            _ => default
+        };
+        if (descriptor.RegisterId != 0)
+        {
+            return true;
+        }
+
+        if (normalized.Length >= 2 && normalized[0] == 'r')
+        {
+            var is32 = normalized[^1] == 'd';
+            var numSpan = is32 ? normalized.AsSpan(1, normalized.Length - 2) : normalized.AsSpan(1);
+            if (int.TryParse(numSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var rNum)
+                && rNum is >= 8 and <= 15)
+            {
+                descriptor = (UcRegister.X86R8 + (rNum - 8), is32 ? 32 : 64);
+                return true;
+            }
+        }
+
+        if (normalized.StartsWith("xmm", StringComparison.Ordinal)
+            && int.TryParse(normalized.AsSpan(3), NumberStyles.None, CultureInfo.InvariantCulture, out var xmmNum)
+            && xmmNum is >= 0 and <= 15)
+        {
+            descriptor = (UcRegister.X86Xmm0 + xmmNum, 128);
+            return true;
+        }
+
+        return false;
+    }
+
     public static byte[] ReturnMarkerBytes(ProbeRequest request) =>
-        request.Abi.Architecture == TargetArchitecture.Arm64
-            ? [0xc0, 0x03, 0x5f, 0xd6]
-            : request.Arm32Thumb
-                ? [0x70, 0x47]
-                : [0x1e, 0xff, 0x2f, 0xe1];
+        request.Abi.Architecture switch
+        {
+            TargetArchitecture.Arm64 => [0xc0, 0x03, 0x5f, 0xd6],
+            TargetArchitecture.Arm32 when request.Arm32Thumb => [0x70, 0x47],
+            TargetArchitecture.Arm32 => [0x1e, 0xff, 0x2f, 0xe1],
+            TargetArchitecture.X64 => [0xc3],
+            _ => throw new ArgumentException($"Unicorn 后端暂不支持架构 {request.Abi.Architecture}。")
+        };
 
     public static void Validate(ProbeRequest request)
     {
@@ -93,7 +265,8 @@ internal static class UnicornRequestSupport
         {
             TargetArchitecture.Arm64 => 8,
             TargetArchitecture.Arm32 => 4,
-            _ => throw new ArgumentException("Unicorn 后端仅支持 ARM64/ARM32。")
+            TargetArchitecture.X64 => 8,
+            _ => throw new ArgumentException($"Unicorn 后端暂不支持架构 {request.Abi.Architecture}。")
         };
         if (request.Abi.PointerSize != expectedPointerSize
             || request.Abi.Endianness != TargetEndianness.Little
@@ -126,12 +299,17 @@ internal static class UnicornRequestSupport
         var entry = request.Arm32Thumb
             ? request.EntryAddress & ~1UL
             : request.EntryAddress;
-        var alignment = request.Abi.Architecture == TargetArchitecture.Arm64
-            || !request.Arm32Thumb
-            ? 4UL
-            : 2UL;
-        if ((request.Abi.Architecture == TargetArchitecture.Arm32
-                && !FitsArm32(request, entry))
+        var alignment = request.Abi.Architecture switch
+        {
+            TargetArchitecture.Arm64 => 4UL,
+            TargetArchitecture.Arm32 => request.Arm32Thumb ? 2UL : 4UL,
+            TargetArchitecture.X64 => 1UL,
+            _ => 4UL
+        };
+        var fitsAddressSpace = request.Abi.PointerSize == 4
+            ? FitsArm32(request, entry)
+            : Fits64(request);
+        if (!fitsAddressSpace
             || entry % alignment != 0
             || request.Segments.IsDefaultOrEmpty
             || !request.Segments.Any(segment =>
@@ -149,6 +327,13 @@ internal static class UnicornRequestSupport
             throw new ArgumentException("寄存器或映射定义存在重复、重叠或占用保留寄存器。");
         }
     }
+
+    private static bool Fits64(ProbeRequest request) =>
+        request.Segments.All(segment =>
+            segment.EffectiveSize <= ulong.MaxValue - segment.Address)
+        && request.Sentinels.All(slot =>
+            slot.Size > 0
+            && (ulong)slot.Size <= ulong.MaxValue - slot.Address);
 
     private static bool FitsArm32(ProbeRequest request, ulong entry)
     {
@@ -209,6 +394,8 @@ internal static class UnicornRequestSupport
         return false;
     }
 
-    private static bool IsReservedRegister(string name) =>
-        name.Trim().ToLowerInvariant() is "sp" or "r13" or "lr" or "r14" or "x30";
+    internal static bool IsReservedRegister(string name) =>
+        name.Trim().ToLowerInvariant() is
+            "sp" or "wsp" or "r13" or "lr" or "r14" or "x30" or "pc" or "r15"
+            or "rsp" or "esp" or "rip" or "eip";
 }

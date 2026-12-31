@@ -80,6 +80,54 @@ public static class SemanticExpressionWalk
         }
     }
 
+    /// <summary>
+    /// 按求值的后序访问可能执行的表达式。接收者、实参先于调用，lambda 体不执行。
+    /// 短路和条件表达式包含所有可能分支，适用于收集可能的写入，不能据此认定某个分支必执行。
+    /// </summary>
+    public static IEnumerable<SemanticExpression> EvaluatedPostOrder(SemanticStatement statement)
+    {
+        var stack = new Stack<(SemanticExpression Expression, bool Expanded)>();
+        var children = new List<SemanticExpression>(4);
+        foreach (var root in Roots(statement))
+        {
+            stack.Push((root, false));
+            while (stack.TryPop(out var next))
+            {
+                var current = next.Expression;
+                if (next.Expanded || current is SemanticExpression.Lambda)
+                {
+                    yield return current;
+                    continue;
+                }
+
+                if (current is SemanticExpression.NewObject { Members: { IsDefaultOrEmpty: false } members } initObj)
+                {
+                    var ctorArgCount = Math.Max(0, initObj.Arguments.Length - members.Length);
+                    for (var i = initObj.Arguments.Length - 1; i >= ctorArgCount; i--)
+                    {
+                        stack.Push((initObj.Arguments[i], false));
+                    }
+
+                    stack.Push((current, true));
+                    for (var i = ctorArgCount - 1; i >= 0; i--)
+                    {
+                        stack.Push((initObj.Arguments[i], false));
+                    }
+
+                    continue;
+                }
+
+                children.Clear();
+                children.AddRange(Children(current));
+                stack.Push((current, true));
+                for (var i = children.Count - 1; i >= 0; i--)
+                {
+                    stack.Push((children[i], false));
+                }
+            }
+        }
+    }
+
     /// <summary>直接子表达式（lambda 体里的语句按其表达式展开）。</summary>
     public static IEnumerable<SemanticExpression> Children(SemanticExpression expression) =>
         expression switch
@@ -96,8 +144,9 @@ public static class SemanticExpressionWalk
             SemanticExpression.NewObject allocation => allocation.Arguments,
             SemanticExpression.NewArray allocation => allocation.Lengths.Concat(allocation.Elements.IsDefault ? [] : allocation.Elements),
             SemanticExpression.Lambda lambda => lambda.StructuredBody is { } structured
-                ? Structuring.StructuredExpressionWalk.DirectRoots(structured)
-                : lambda.BodyStatements.SelectMany(Roots),
+                && StructuredBodyBridge.Adapter is { } adapter
+                    ? adapter.DirectRoots(structured)
+                    : lambda.BodyStatements.SelectMany(Roots),
             SemanticExpression.Await awaitExpression => Wrap(awaitExpression.Expression),
             SemanticExpression.ArrayElement element => element.ExtraIndices.IsDefaultOrEmpty
                 ? Wrap(element.Array, element.Index, element.Second)

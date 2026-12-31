@@ -212,7 +212,7 @@ internal sealed partial class LegacyStatementReader
             return null;
         }
 
-        var owner = ManagedTypeParser.ParseTypeKey(name[..separator]);
+        var owner = ManagedTypeParser.ParseTypeKey(name[..separator], assembly: null);
         return new MethodKey(owner, name[(separator + 2)..]);
     }
 

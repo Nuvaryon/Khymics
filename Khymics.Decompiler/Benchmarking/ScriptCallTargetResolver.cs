@@ -19,9 +19,10 @@ public sealed class ScriptCallTargetResolver(
     ScriptSignatureTypeModel signatures,
     ICallTargetResolver fallback,
     IReadOnlyDictionary<ulong, ScriptMethodRecord>? branchThunks = null,
-    ScriptMethodClones? methodClones = null,
+    IMethodCloneRecognizer? methodClones = null,
     Func<string, ScriptMethodRecord, bool>? isAccessibleClone = null,
-    ElfImage? image = null) : ICallTargetResolver
+    IBinaryImage? image = null,
+    TargetAbiSpec? abiSpec = null) : ICallTargetResolver
 {
     private readonly IReadOnlyDictionary<ulong, ScriptMethodRecord[]> _records =
         (records ?? throw new ArgumentNullException(nameof(records)))
@@ -34,35 +35,57 @@ public sealed class ScriptCallTargetResolver(
         fallback ?? throw new ArgumentNullException(nameof(fallback));
     private readonly IReadOnlyDictionary<ulong, ScriptMethodRecord> _branchThunks =
         branchThunks ?? new Dictionary<ulong, ScriptMethodRecord>();
-    private readonly ScriptMethodClones? _methodClones = methodClones;
+    private readonly IMethodCloneRecognizer? _methodClones = methodClones;
     private readonly Func<string, ScriptMethodRecord, bool>? _isAccessibleClone = isAccessibleClone;
-    private readonly ElfImage? _image = image;
+    private readonly IBinaryImage? _image = image;
+    private readonly TargetAbiSpec _abiSpec = abiSpec
+        ?? (image is not null ? TargetAbiSpec.From(image.Format, image.Architecture, image.IsLittleEndian) : signatures.AbiSpec);
+    private readonly ICallAbiMapper _abiMapper = BinaryTargetFactory.CallAbiMapper(
+        abiSpec ?? (image is not null ? TargetAbiSpec.From(image.Format, image.Architecture, image.IsLittleEndian) : signatures.AbiSpec));
 
     public ProvenFact<CallTargetBinding>? ResolveCall(
         SsaMethod method,
         SsaOperation operation)
     {
         if (operation.Attributes?.TryGetValue("target", out var text) != true
+            || text is null
             || !TryAddress(text, out var address))
         {
             return _fallback.ResolveCall(method, operation);
         }
 
-        // 解析优先级：精确 script.json 入口 / 多记录共享泛型或 ICF 按 MethodInfo* 消歧 / 4 字节分支 thunk > _fallback（PLT 数学函数 / metadata 事实）> 跨编译单元副本匹配。
+        if (_image is not null && !VeneerResolver.IsValidExecutableTarget(_image, address))
+        {
+            return null;
+        }
+
+        // 解析优先级：精确 script.json 入口 / 多记录共享泛型或 ICF 按 MethodInfo* 消歧 / 1..4 跳分支与远跳 veneer > _fallback（PLT 数学函数 / metadata 事实）> 跨编译单元副本匹配。
         // 避免副本匹配抢在已识别的 PLT / 元数据目标之前误绑。
         ScriptMethodRecord? record;
         if (!TryDirectRecord(method, operation, address, out record))
         {
-            if (_fallback.ResolveCall(method, operation) is { } directFallback)
+            var peeled = _image is not null ? VeneerResolver.ResolveTarget(_image, address) : address;
+            if (peeled != address && TryDirectRecord(method, operation, peeled, out record))
             {
-                return directFallback;
+                address = peeled;
             }
-
-            if (_methodClones is null
-                || !_methodClones.TryResolve(address, out record)
-                || _isAccessibleClone is not null && !_isAccessibleClone(method.Method.DeclaringType.Assembly, record))
+            else
             {
-                return null;
+                var fallbackOp = peeled != address && operation.Attributes is not null
+                    ? operation with { Attributes = operation.Attributes.SetItem("target", $"0x{peeled:X}") }
+                    : operation;
+                if (_fallback.ResolveCall(method, fallbackOp) is { } directFallback)
+                {
+                    return directFallback;
+                }
+
+                var cloneTarget = peeled != address ? peeled : address;
+                if (_methodClones is null
+                    || !_methodClones.TryResolve(cloneTarget, out record)
+                    || _isAccessibleClone is not null && !_isAccessibleClone(method.Method.DeclaringType.Assembly, record))
+                {
+                    return null;
+                }
             }
         }
 
@@ -130,11 +153,11 @@ public sealed class ScriptCallTargetResolver(
         var boundParameterTypes = boundParameters.MoveToImmutable();
         var isFullySharedCallee = FullySharedGenericAbi.IsFullySharedGenericMethod(record.Method)
             || (metadata?.Value.IsFullySharedCallee ?? false);
-        ulong sharedGenericPointerParamMask = metadata?.Value.SharedGenericPointerParamMask ?? 0;
+        System.Numerics.BigInteger sharedGenericPointerParamMask = metadata?.Value.SharedGenericPointerParamBits ?? 0;
         if (isFullySharedCallee && metadata is null && sharedGenericPointerParamMask == 0)
         {
             var fieldLookup = _signatures.Abi as IInstanceFieldLookup;
-            var maskCount = Math.Min(boundParameterTypes.Length, 64);
+            var maskCount = boundParameterTypes.Length;
             for (var pIdx = 0; pIdx < maskCount; pIdx++)
             {
                 var pType = boundParameterTypes[pIdx];
@@ -146,7 +169,7 @@ public sealed class ScriptCallTargetResolver(
                         || pType is TypeConstraint.ManagedValue { Type: var vKey }
                             && FullySharedGenericAbi.LayoutVariesWithShared(vKey, fieldLookup, record.Method.DeclaringType)))
                 {
-                    sharedGenericPointerParamMask |= 1UL << pIdx;
+                    sharedGenericPointerParamMask |= System.Numerics.BigInteger.One << pIdx;
                 }
             }
         }
@@ -169,7 +192,7 @@ public sealed class ScriptCallTargetResolver(
                 SharedGenericReturnInputIndex = sharedGenericReturnInput,
                 SharedGenericReturnStackOffset = sharedGenericReturnStack,
                 IsFullySharedCallee = isFullySharedCallee,
-                SharedGenericPointerParamMask = sharedGenericPointerParamMask
+                SharedGenericPointerParamBits = sharedGenericPointerParamMask
             },
             EvidenceConfidence.Fact,
             operation.Evidence.Union(proof));
@@ -447,56 +470,46 @@ public sealed class ScriptCallTargetResolver(
                 abi,
                 AbiShape(parameter, index < declared.Length ? declared[index] : null)))
             .ToArray();
-        // 寄存器用完的形参在栈上（HFA 放不进剩下的 v 寄存器时整颗上栈，之后的 HFA / 浮点也不再用 v）：按 NSAA 偏移给负下标，
-        // 降层放出参区占位。以前只认全在寄存器里的签名，否则退回下面「浮点走 v、其余走 x」的猜测，sanandreas 的
-        // DamageApplication(Vector3, Vector3, float, Vector3, ContactPoint, bool) 整个错位成 new Vector3(x1, …)。
-        if (Aapcs64CallArgumentMap.TryMapUserArguments(
+        var returnsThroughShared = _signatures.ReturnsThroughSharedBuffer(record);
+        if (_abiMapper.TryMapArguments(
                 signature.IsStatic,
                 types,
-                out arguments)
-            || Aapcs64CallArgumentMap.TryMapUserArgumentsWithStack(
-                signature.IsStatic,
-                types,
-                out arguments))
+                returnsThroughShared,
+                out receiver,
+                out arguments,
+                out runtimeMethodStack,
+                out sharedGenericReturnInput,
+                out sharedGenericReturnStack))
         {
-            // 隐藏的 MethodInfo* 排在这些形参（和完全共享返回时的 il2cppRetVal）之后：寄存器用完时落在出参区，位移按同一份签名算。
-            var returnsThroughShared = _signatures.ReturnsThroughSharedBuffer(record);
-            runtimeMethodStack = Aapcs64CallArgumentMap.RuntimeMethodStackOffset(
-                signature.IsStatic,
-                types,
-                returnsThroughShared);
-            if (returnsThroughShared)
-            {
-                sharedGenericReturnInput = Aapcs64CallArgumentMap.SharedGenericReturnInputIndex(signature.IsStatic, types);
-                sharedGenericReturnStack = Aapcs64CallArgumentMap.SharedGenericReturnStackOffset(signature.IsStatic, types);
-            }
             return true;
         }
 
         var general = signature.IsStatic ? 0 : 1;
         var vector = 0;
+        var intLimit = _abiSpec.IntArgumentRegisters.Count;
+        var floatLimit = _abiSpec.FloatArgumentRegisters.Count;
         var result = ImmutableArray.CreateBuilder<int>();
         foreach (var parameter in signature.Parameters)
         {
             if (parameter.Type is TypeConstraint.Float)
             {
-                if (vector >= 8)
+                if (vector >= floatLimit)
                 {
                     arguments = [];
                     return false;
                 }
 
-                result.Add(8 + vector++);
+                result.Add(_abiSpec.FloatArgBaseIndex + vector++);
             }
             else
             {
-                if (general >= 8)
+                if (general >= intLimit)
                 {
                     arguments = [];
                     return false;
                 }
 
-                result.Add(general++);
+                result.Add(_abiSpec.IntArgBaseIndex + general++);
             }
         }
 

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -43,12 +44,21 @@ internal static class UnicornNative
         long value,
         IntPtr userData);
 
+    internal static bool IsSupportedVersion(uint major, uint minor) =>
+        major == 2;
+
     internal static bool TryGetVersion(out string version, out string? reason)
     {
         try
         {
-            _ = Version(out var major, out var minor);
+            var packed = Version(out var major, out var minor);
             version = $"{major}.{minor}";
+            if (!IsSupportedVersion(major, minor))
+            {
+                reason = $"需要 Unicorn v2.x C API（当前检测到 {version} / 0x{packed:x}）。";
+                return false;
+            }
+
             reason = null;
             return true;
         }
@@ -119,6 +129,13 @@ internal static class UnicornNative
         [Out] byte[] bytes,
         nuint size);
 
+    [DllImport(Library, EntryPoint = "uc_mem_read", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern UcError MemoryReadRef(
+        SafeUnicornHandle engine,
+        ulong address,
+        ref byte bytes,
+        nuint size);
+
     [DllImport(Library, EntryPoint = "uc_reg_write", CallingConvention = CallingConvention.Cdecl)]
     internal static extern UcError RegisterWrite(
         SafeUnicornHandle engine,
@@ -130,6 +147,41 @@ internal static class UnicornNative
         SafeUnicornHandle engine,
         int register,
         out ulong value);
+
+    [DllImport(Library, EntryPoint = "uc_reg_write", CallingConvention = CallingConvention.Cdecl)]
+    private static extern UcError RegisterWriteRef(
+        SafeUnicornHandle engine,
+        int register,
+        ref byte value);
+
+    [DllImport(Library, EntryPoint = "uc_reg_read", CallingConvention = CallingConvention.Cdecl)]
+    private static extern UcError RegisterReadRef(
+        SafeUnicornHandle engine,
+        int register,
+        ref byte value);
+
+    internal static UcError RegisterWrite128(
+        SafeUnicornHandle engine,
+        int register,
+        UInt128 value)
+    {
+        Span<byte> buffer = stackalloc byte[16];
+        BinaryPrimitives.WriteUInt128LittleEndian(buffer, value);
+        return RegisterWriteRef(engine, register, ref MemoryMarshal.GetReference(buffer));
+    }
+
+    internal static UcError RegisterRead128(
+        SafeUnicornHandle engine,
+        int register,
+        out UInt128 value)
+    {
+        Span<byte> buffer = stackalloc byte[16];
+        var error = RegisterReadRef(engine, register, ref MemoryMarshal.GetReference(buffer));
+        value = error == UcError.Ok
+            ? BinaryPrimitives.ReadUInt128LittleEndian(buffer)
+            : default;
+        return error;
+    }
 
     [DllImport(Library, EntryPoint = "uc_emu_start", CallingConvention = CallingConvention.Cdecl)]
     internal static extern UcError Emulate(
@@ -198,7 +250,11 @@ internal static class UnicornNative
                 return _libraryHandle;
             }
 
-            foreach (var candidate in Candidates())
+            foreach (var candidate in GetCandidatePaths(
+                         Environment.GetEnvironmentVariable("IL2CPP_UNICORN_PATH"),
+                         AppContext.BaseDirectory,
+                         Path.GetDirectoryName(assembly.Location),
+                         RuntimeInformation.RuntimeIdentifier))
             {
                 if (NativeLibrary.TryLoad(candidate, assembly, searchPath, out _libraryHandle))
                 {
@@ -210,7 +266,73 @@ internal static class UnicornNative
         return IntPtr.Zero;
     }
 
-    private static IEnumerable<string> Candidates()
+    internal static IReadOnlyList<string> GetCandidatePaths(
+        string? envOverride = null,
+        string? baseDirectory = null,
+        string? assemblyDirectory = null,
+        string? runtimeIdentifier = null)
+    {
+        var results = new List<string>();
+        var platformCandidates = PlatformLibraryNames();
+        if (!string.IsNullOrWhiteSpace(envOverride))
+        {
+            var trimmed = envOverride.Trim();
+            results.Add(trimmed);
+            if (Directory.Exists(trimmed) || (!Path.HasExtension(trimmed) && !File.Exists(trimmed)))
+            {
+                foreach (var name in platformCandidates)
+                {
+                    results.Add(Path.Combine(trimmed, name));
+                }
+            }
+        }
+
+        var searchRoots = new List<string>();
+        if (!string.IsNullOrWhiteSpace(baseDirectory))
+        {
+            searchRoots.Add(baseDirectory);
+        }
+
+        if (!string.IsNullOrWhiteSpace(assemblyDirectory)
+            && !string.Equals(assemblyDirectory, baseDirectory, StringComparison.OrdinalIgnoreCase))
+        {
+            searchRoots.Add(assemblyDirectory);
+        }
+
+        foreach (var root in searchRoots)
+        {
+            if (!string.IsNullOrWhiteSpace(runtimeIdentifier))
+            {
+                foreach (var name in platformCandidates)
+                {
+                    results.Add(Path.Combine(root, "Native", runtimeIdentifier, name));
+                }
+            }
+
+            foreach (var name in platformCandidates)
+            {
+                results.Add(Path.Combine(root, "Native", name));
+            }
+        }
+
+        results.AddRange(platformCandidates);
+        if (OperatingSystem.IsMacOS())
+        {
+            results.Add("/opt/homebrew/lib/libunicorn.2.dylib");
+            results.Add("/opt/homebrew/lib/libunicorn.dylib");
+            results.Add("/usr/local/lib/libunicorn.2.dylib");
+            results.Add("/usr/local/lib/libunicorn.dylib");
+        }
+        else if (OperatingSystem.IsLinux())
+        {
+            results.Add("/usr/local/lib/libunicorn.so.2");
+            results.Add("/usr/local/lib/libunicorn.so");
+        }
+
+        return results.Distinct(StringComparer.Ordinal).ToArray();
+    }
+
+    private static string[] PlatformLibraryNames()
     {
         if (OperatingSystem.IsWindows())
         {

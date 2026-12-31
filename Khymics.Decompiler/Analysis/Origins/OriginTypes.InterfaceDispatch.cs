@@ -19,7 +19,8 @@ namespace Khymics.Decompiler.Analysis.Origins;
 public sealed partial class OriginTypes
 {
     private SsaDominance? _dominance;
-    private List<(SsaValueId Left, SsaValueId Right, BlockId Entered)>? _equalities;
+    private List<(SsaValueId Left, SsaValueId Right, BlockId Source, BlockId Entered, BlockId Other)>? _equalities;
+    private Dictionary<(BlockId Source, BlockId Other), HashSet<BlockId>>? _reachWithout;
 
     /// <summary>接口位移表与虚表的布局：表头在类里的位移、一对 / 一格的字节数、用到的成员在一对 / 一格里的位移。</summary>
     private readonly record struct DispatchTables(
@@ -74,7 +75,7 @@ public sealed partial class OriginTypes
     /// </summary>
     private (OriginRoot Klass, long Inner)? InterfacePairAt(LinearForm address)
     {
-        if (address.Width != 64 || address.IsConstant || DispatchLayout() is not { } layout)
+        if (address.Width != PointerBits || address.IsConstant || DispatchLayout() is not { } layout)
         {
             return null;
         }
@@ -143,9 +144,13 @@ public sealed partial class OriginTypes
     /// </list>
     /// 给出方法和地址落在格里的位移。
     /// </summary>
+    /// <summary>该 SSA 值若指向某个已确定的接口/虚表派发槽（快路径算出的 vtable 项或慢路径 helper 返回的 InvokeData），返回其对应的规范方法键。</summary>
+    internal MethodKey? InvokeDataMethodOf(SsaValueId value) =>
+        InvokeDataAt(Through(facts.FormOf(value))) is (var method, 0) ? method : null;
+
     private (MethodKey Method, long Inner)? InvokeDataAt(LinearForm address)
     {
-        if (address.Width != 64 || address.IsConstant || DispatchLayout() is not { } layout)
+        if (address.Width != PointerBits || address.IsConstant || DispatchLayout() is not { } layout)
         {
             return null;
         }
@@ -247,9 +252,9 @@ public sealed partial class OriginTypes
 
         _dominance ??= new SsaDominance(facts.Method);
         TypeKey? found = null;
-        foreach (var (left, right, entered) in _equalities)
+        foreach (var (left, right, source, entered, other) in _equalities)
         {
-            if (!_dominance.Dominates(entered, read.Block)
+            if (!EdgeDominates(source, entered, other, read.Block)
                 || (ComparedPairType(left, right, pair) ?? ComparedPairType(right, left, pair)) is not { } itf)
             {
                 continue;
@@ -266,11 +271,59 @@ public sealed partial class OriginTypes
         return found;
     }
 
+    private bool EdgeDominates(BlockId source, BlockId entered, BlockId other, BlockId readBlock)
+    {
+        if (facts.Method.Blocks.TryGetValue(entered, out var target) && target.Predecessors.Length == 1)
+        {
+            return _dominance!.Dominates(entered, readBlock);
+        }
+
+        return readBlock != source
+            && _dominance!.Dominates(source, readBlock)
+            && !CanReachWithout(other, readBlock, source);
+    }
+
+    private bool CanReachWithout(BlockId start, BlockId target, BlockId barrier)
+    {
+        if (start == barrier)
+        {
+            return false;
+        }
+
+        _reachWithout ??= [];
+        if (!_reachWithout.TryGetValue((barrier, start), out var reachable))
+        {
+            reachable = [];
+            var pending = new Stack<BlockId>();
+            pending.Push(start);
+            while (pending.TryPop(out var current))
+            {
+                if (current == barrier || !reachable.Add(current))
+                {
+                    continue;
+                }
+
+                if (facts.Method.Blocks.TryGetValue(current, out var block))
+                {
+                    foreach (var successor in block.Successors)
+                    {
+                        pending.Push(successor);
+                    }
+                }
+            }
+
+            _reachWithout[(barrier, start)] = reachable;
+        }
+
+        return reachable.Contains(target);
+    }
+
     private TypeKey? ComparedPairType(SsaValueId loaded, SsaValueId klass, LinearForm pair) =>
         facts.FormOf(loaded).TrySingleRoot(out var cell, out var moved)
         && moved == 0
         && cell.Kind == OriginRootKind.Memory
-        && facts.LoadOf(cell.Value) is { Values.Length: 1, Size: 8 } site
+        && facts.LoadOf(cell.Value) is { Values.Length: 1 } site
+        && site.Size == PointerSize
         && Through(site.Address).Equals(pair)
         && facts.Classify(Through(facts.FormOf(klass))) is { Kind: AddressKind.Rooted, Offset: 0 } compared
         && TypeOf(compared.Base) is { Runtime: RuntimeKind.Klass, Subject: { } itf }
@@ -278,23 +331,18 @@ public sealed partial class OriginTypes
             : null;
 
     /// <summary>
-    /// 方法里所有「两颗 64 位值相等时进某个块」的边：块以 <c>b.eq</c> / <c>b.ne</c> 结尾、标志来自一次 <c>cmp</c>，相等时去的那个块只有这一条入边
-    /// （进了那个块就是判断成立）。
+    /// 方法里所有「两颗指针宽度值相等时走某条边」的条件分支：支持 <c>cmp</c>+<c>b.eq/b.ne/je/jne</c>、
+    /// <c>sub</c>+<c>cmp(diff,0)/tst(diff,diff)</c> 以及 <c>sub/eor</c>+<c>cbz/cbnz</c>；通过边支配分析支持共享汇合目标块。
     /// </summary>
-    private List<(SsaValueId Left, SsaValueId Right, BlockId Entered)> Equalities()
+    private List<(SsaValueId Left, SsaValueId Right, BlockId Source, BlockId Entered, BlockId Other)> Equalities()
     {
-        var found = new List<(SsaValueId Left, SsaValueId Right, BlockId Entered)>();
+        var found = new List<(SsaValueId Left, SsaValueId Right, BlockId Source, BlockId Entered, BlockId Other)>();
+        var pointerBits = PointerBits;
         foreach (var block in facts.Method.Blocks.Values)
         {
             var branch = block.Operations.LastOrDefault(operation => operation.Opcode is not (MachineOpcode.Nop or MachineOpcode.Phi));
-            var mnemonic = branch?.Attributes?.GetValueOrDefault("mnemonic");
             if (branch is not { Opcode: MachineOpcode.ConditionalBranch, Inputs.Length: >= 1 }
-                || block.Edges.IsDefaultOrEmpty
-                || mnemonic is not ("b.eq" or "b.ne")
-                || facts.DefinitionOf(branch.Inputs[0]) is not ({ Opcode: MachineOpcode.Compare, Inputs.Length: 2 } compare, _)
-                || compare.Attributes?.GetValueOrDefault("mnemonic") != "cmp"
-                || compare.Attributes?.GetValueOrDefault("comparison-operation") is not null
-                || compare.Inputs.Any(input => !facts.Method.Values.TryGetValue(input, out var value) || value.Width != 64))
+                || block.Edges.IsDefaultOrEmpty)
             {
                 continue;
             }
@@ -306,14 +354,93 @@ public sealed partial class OriginTypes
                 continue;
             }
 
-            var entered = mnemonic == "b.eq" ? whenTrue : whenFalse;
-            if (facts.Method.Blocks.TryGetValue(entered, out var target) && target.Predecessors.Length == 1)
+            var condAttr = branch.Attributes?.GetValueOrDefault("condition")?.ToLowerInvariant();
+            var compareZero = branch.Attributes?.GetValueOrDefault("compare-zero")?.ToLowerInvariant();
+            var mnemonic = branch.Attributes?.GetValueOrDefault("mnemonic")?.ToLowerInvariant();
+
+            bool? eqOnTaken = condAttr switch
             {
-                found.Add((compare.Inputs[0], compare.Inputs[1], entered));
+                "eq" or "e" or "z" or "equal" => true,
+                "ne" or "nz" or "notequal" => false,
+                _ => mnemonic switch
+                {
+                    "b.eq" or "beq" or "je" or "jz" => true,
+                    "b.ne" or "bne" or "jne" or "jnz" => false,
+                    _ => null
+                }
+            };
+
+            if (eqOnTaken is { } isEq
+                && compareZero is null
+                && mnemonic is not ("cbz" or "cbnz")
+                && facts.DefinitionOf(branch.Inputs[0]) is ({ Opcode: MachineOpcode.Compare, Inputs.Length: 2 } compare, _))
+            {
+                var cmpKind = compare.Attributes?.GetValueOrDefault("compare-kind")?.ToLowerInvariant()
+                    ?? compare.Attributes?.GetValueOrDefault("mnemonic")?.ToLowerInvariant();
+                var cmpOp = compare.Attributes?.GetValueOrDefault("comparison-operation")?.ToLowerInvariant();
+                if ((cmpKind is null or "cmp" or "subs" or "sub") && cmpOp is null or "sub")
+                {
+                    var diff = TryZeroComparedDiff(compare.Inputs[0], compare.Inputs[1])
+                        ?? TryZeroComparedDiff(compare.Inputs[1], compare.Inputs[0]);
+                    if (diff is var (l, r))
+                    {
+                        found.Add((l, r, block.Id, isEq ? whenTrue : whenFalse, isEq ? whenFalse : whenTrue));
+                    }
+                    else if (HasPointerWidth(compare.Inputs[0]) && HasPointerWidth(compare.Inputs[1]))
+                    {
+                        found.Add((compare.Inputs[0], compare.Inputs[1], block.Id, isEq ? whenTrue : whenFalse, isEq ? whenFalse : whenTrue));
+                    }
+                }
+                else if ((cmpKind is "tst" or "test" || cmpOp == "and")
+                    && compare.Inputs[0] == compare.Inputs[1]
+                    && TrySubOperands(compare.Inputs[0]) is var (sl, sr))
+                {
+                    found.Add((sl, sr, block.Id, isEq ? whenTrue : whenFalse, isEq ? whenFalse : whenTrue));
+                }
+
+                continue;
+            }
+
+            bool? cbzEq = compareZero switch
+            {
+                "eq" => true,
+                "ne" => false,
+                _ => mnemonic switch
+                {
+                    "cbz" => true,
+                    "cbnz" => false,
+                    _ => null
+                }
+            };
+
+            if (cbzEq is { } isZeroEq
+                && facts.DefinitionOf(branch.Inputs[0]) is ({ Opcode: MachineOpcode.Subtract or MachineOpcode.Xor, Inputs.Length: 2 } diffOp, _)
+                && !RegisterOperandModifier.Has(diffOp, facts.Method.Abi)
+                && HasPointerWidth(diffOp.Inputs[0])
+                && HasPointerWidth(diffOp.Inputs[1]))
+            {
+                found.Add((diffOp.Inputs[0], diffOp.Inputs[1], block.Id, isZeroEq ? whenTrue : whenFalse, isZeroEq ? whenFalse : whenTrue));
             }
         }
 
         return found;
+
+        bool HasPointerWidth(SsaValueId value) =>
+            facts.Method.Values.TryGetValue(value, out var described) && described.Width == pointerBits;
+
+        (SsaValueId Left, SsaValueId Right)? TrySubOperands(SsaValueId diff) =>
+            facts.DefinitionOf(diff) is ({ Opcode: MachineOpcode.Subtract, Inputs.Length: 2 } subOp, _)
+            && !RegisterOperandModifier.Has(subOp, facts.Method.Abi)
+            && HasPointerWidth(subOp.Inputs[0])
+            && HasPointerWidth(subOp.Inputs[1])
+                ? (subOp.Inputs[0], subOp.Inputs[1])
+                : null;
+
+        (SsaValueId Left, SsaValueId Right)? TryZeroComparedDiff(SsaValueId candidate, SsaValueId other) =>
+            facts.FormOf(other) is { IsConstant: true, Constant: 0 }
+            && TrySubOperands(candidate) is { } sub
+                ? sub
+                : null;
     }
 
     /// <summary>
@@ -340,12 +467,25 @@ public sealed partial class OriginTypes
             ? interfaceMethodAt(itf, (int)number.Constant)
             : null;
 
-        SsaValueId? Argument(int register) =>
-            register is >= 0 and <= 7
-            && Array.IndexOf(slots, "x" + register) is >= 0 and var index
-            && index < call.Inputs.Length
-                ? call.Inputs[index]
-                : null;
+        SsaValueId? Argument(int register)
+        {
+            if (register < 0 || register >= _abiSpec.IntArgumentRegisters.Count)
+            {
+                return null;
+            }
+
+            var expectedReg = _abiSpec.IntArgumentRegisters[register];
+            for (var i = 0; i < slots.Length && i < call.Inputs.Length; i++)
+            {
+                if (string.Equals(slots[i], expectedReg, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(_abiDesc.CanonicalArgumentRegister(slots[i]), expectedReg, StringComparison.OrdinalIgnoreCase))
+                {
+                    return call.Inputs[i];
+                }
+            }
+
+            return null;
+        }
     }
 
     /// <summary>这次调用是接口派发的查询 helper（交回虚表里的一格）。</summary>
@@ -372,7 +512,7 @@ public sealed partial class OriginTypes
     public bool ReadsRuntimeStructure(MemorySite site)
     {
         var address = Through(site.Address);
-        if (site.IsStore || address.Width != 64)
+        if (site.IsStore || address.Width != PointerBits)
         {
             return false;
         }

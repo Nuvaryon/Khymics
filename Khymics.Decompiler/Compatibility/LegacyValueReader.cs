@@ -22,7 +22,13 @@ internal sealed class LegacyValueReader(
         return kind switch
         {
             "const" => new SemanticExpression.Constant(
-                value.TryGetProperty("const", out var number) ? number.GetInt64() : 0L,
+                value.TryGetProperty("const", out var number)
+                    ? number.TryGetInt64(out var i64)
+                        ? (object)i64
+                        : number.TryGetUInt64(out var u64)
+                            ? (object)u64
+                            : (object)number.GetDouble()
+                    : 0L,
                 type,
                 evidence),
             "fconst" => new SemanticExpression.Constant(
@@ -91,13 +97,33 @@ internal sealed class LegacyValueReader(
         JsonElement value,
         TypeConstraint type,
         EvidenceSet evidence,
-        ulong address) =>
-        new SemanticExpression.Binary(
-            Operator(OptionalString(value, "op") ?? "?"),
-            ReadChild(value, "lhs", address),
-            ReadChild(value, "rhs", address),
+        ulong address)
+    {
+        var rawOp = OptionalString(value, "op") ?? "?";
+        var lhs = ReadChild(value, "lhs", address);
+        var rhs = ReadChild(value, "rhs", address);
+        if (rawOp is "ult" or "ule" or "ugt" or "uge" or "udiv" or "urem")
+        {
+            lhs = EnsureUnsignedOperand(lhs, evidence);
+            rhs = EnsureUnsignedOperand(rhs, evidence);
+        }
+
+        return new SemanticExpression.Binary(
+            Operator(rawOp),
+            lhs,
+            rhs,
             type,
             evidence);
+    }
+
+    private static SemanticExpression EnsureUnsignedOperand(SemanticExpression operand, EvidenceSet evidence) =>
+        operand.Type is TypeConstraint.Integer { Signedness: not Signedness.Unsigned } integer
+            ? new SemanticExpression.Unary(
+                "cast",
+                operand,
+                integer with { Signedness = Signedness.Unsigned },
+                evidence)
+            : operand;
 
     private SemanticExpression ReadUnary(
         JsonElement value,
@@ -140,14 +166,14 @@ internal sealed class LegacyValueReader(
         var separator = rawSymbol.LastIndexOf("::", StringComparison.Ordinal);
         if (separator > 0)
         {
-            qualifiedOwner = ManagedTypeParser.ParseTypeKey(rawSymbol[..separator]);
+            qualifiedOwner = ManagedTypeParser.ParseTypeKey(rawSymbol[..separator], assembly: null);
             name = rawSymbol[(separator + 2)..];
         }
 
         var explicitOwner = OptionalString(node, "owner_type") ?? OptionalString(node, "declaring_type");
         if (!string.IsNullOrWhiteSpace(explicitOwner))
         {
-            return (ManagedTypeParser.ParseTypeKey(explicitOwner), name);
+            return (ManagedTypeParser.ParseTypeKey(explicitOwner, assembly: null), name);
         }
 
         if (qualifiedOwner is { } parsedQualified)
@@ -210,7 +236,7 @@ internal sealed class LegacyValueReader(
     {
         var typeName = OptionalString(value, "type_name") ?? "System.Object";
         return new SemanticExpression.NewObject(
-            ManagedTypeParser.ParseTypeKey(typeName),
+            ManagedTypeParser.ParseTypeKey(typeName, assembly: null),
             ReadArray(value, "arguments", address),
             type,
             evidence);
@@ -222,7 +248,7 @@ internal sealed class LegacyValueReader(
         EvidenceSet evidence,
         ulong address) =>
         new SemanticExpression.NewArray(
-            ManagedTypeParser.ParseTypeKey(OptionalString(value, "type_name") ?? "System.Object"),
+            ManagedTypeParser.ParseTypeKey(OptionalString(value, "type_name") ?? "System.Object", assembly: null),
             ReadChild(value, "index_value", address),
             type,
             evidence);

@@ -1,4 +1,6 @@
+using System.Runtime.InteropServices;
 using Khymics.Decompiler.Dynamic;
+using Khymics.Decompiler.Model;
 
 namespace Khymics.Decompiler.Dynamic.Unicorn;
 
@@ -24,19 +26,31 @@ internal sealed partial class UnicornSession
                 return;
             }
 
+            if (IsPltAddress(address))
+            {
+                _hitPlt = true;
+                StopFromCallback(engine, StopReason.PltReturnStub);
+                return;
+            }
+
             _currentAddress = address;
             _addresses.Add(address);
             var flow = ArmCallDecoder.Decode(_engine, _request, address, size);
             if (flow.IsReturn)
             {
-                if (IsPltAddress(address))
+                _budget.LeaveCall();
+                return;
+            }
+
+            if (flow.IsTailBranch)
+            {
+                if (IsPltAddress(flow.Target))
                 {
                     _hitPlt = true;
                     StopFromCallback(engine, StopReason.PltReturnStub);
-                    return;
                 }
 
-                _budget.LeaveCall();
+                return;
             }
 
             if (!flow.IsCall)
@@ -55,6 +69,12 @@ internal sealed partial class UnicornSession
                 flow.Target,
                 flow.Kind,
                 _budget.CallDepth));
+
+            if (IsPltAddress(flow.Target))
+            {
+                _hitPlt = true;
+                StopFromCallback(engine, StopReason.PltReturnStub);
+            }
         }
         catch (Exception exception)
         {
@@ -83,21 +103,81 @@ internal sealed partial class UnicornSession
                 return;
             }
 
-            if (size <= 0 || !_budget.ConsumeTraceEntries(1))
+            if (size <= 0)
             {
-                StopFromCallback(
-                    engine,
-                    _budget.FailureReason ?? StopReason.Fault);
+                StopFromCallback(engine, StopReason.Fault);
                 return;
             }
 
-            ulong? bits = size <= sizeof(ulong) ? unchecked((ulong)value) : null;
-            _accesses.Add(new(
-                _currentAddress,
-                address,
-                size,
-                kind.Value,
-                bits));
+            if (!_map.IsFullyMapped(address, (ulong)size))
+            {
+                StopFromCallback(engine, StopReason.UnmappedMemory);
+                return;
+            }
+
+            if (kind == MemoryAccessKind.Write && _map.HitsReadOnlyRange(address, (ulong)size))
+            {
+                StopFromCallback(engine, StopReason.ProtectedMemory);
+                return;
+            }
+
+            if (size <= sizeof(ulong))
+            {
+                if (!_budget.ConsumeTraceEntries(1))
+                {
+                    StopFromCallback(engine, _budget.FailureReason ?? StopReason.Fault);
+                    return;
+                }
+
+                var mask = size == sizeof(ulong) ? ulong.MaxValue : (1UL << (size * 8)) - 1;
+                var bits = unchecked((ulong)value) & mask;
+                _accesses.Add(new(
+                    _currentAddress,
+                    address,
+                    size,
+                    kind.Value,
+                    bits));
+                return;
+            }
+
+            var chunkCount = (size + 7) / 8;
+            if (!_budget.ConsumeTraceEntries(chunkCount))
+            {
+                StopFromCallback(engine, _budget.FailureReason ?? StopReason.Fault);
+                return;
+            }
+
+            Span<byte> raw = size <= 32 ? stackalloc byte[32] : new byte[size];
+            var slice = raw[..size];
+            if (UnicornNative.MemoryReadRef(
+                    _engine,
+                    address,
+                    ref MemoryMarshal.GetReference(slice),
+                    (nuint)size) != UcError.Ok)
+            {
+                _accesses.Add(new(_currentAddress, address, size, kind.Value, null));
+                return;
+            }
+
+            for (var offset = 0; offset < size; offset += 8)
+            {
+                var chunkLen = Math.Min(8, size - offset);
+                ulong chunkBits = 0;
+                for (var b = 0; b < chunkLen; b++)
+                {
+                    var shift = _request.Abi.Endianness == TargetEndianness.Little
+                        ? b * 8
+                        : (chunkLen - b - 1) * 8;
+                    chunkBits |= (ulong)slice[offset + b] << shift;
+                }
+
+                _accesses.Add(new(
+                    _currentAddress,
+                    checked(address + (ulong)offset),
+                    chunkLen,
+                    kind.Value,
+                    chunkBits));
+            }
         }
         catch (Exception exception)
         {
@@ -150,6 +230,7 @@ internal sealed partial class UnicornSession
                 return false;
             }
 
+            _map.AddSyntheticZeroPage(page, checked(page + UnicornMemoryMap.PageSize));
             _usedZeroPage = true;
             return true;
         }

@@ -1,8 +1,19 @@
 using System.Collections.Immutable;
+using System.Numerics;
 using Khymics.Decompiler.Evidence;
 using Khymics.Decompiler.Model;
 
 namespace Khymics.Decompiler.Ir;
+
+public enum UnknownKind
+{
+    Unspecified = 0,
+    CallerSavedClobber,
+    UnboundLiveIn,
+    UndefinedLocal,
+    UnsupportedOperation,
+    Other
+}
 
 public abstract record SemanticExpression(TypeConstraint Type, EvidenceSet Evidence)
 {
@@ -35,13 +46,30 @@ public abstract record SemanticExpression(TypeConstraint Type, EvidenceSet Evide
         /// </summary>
         public long SsaIdentity { get; init; }
 
+        // 状态机内联后同一存储可能还会从共享泛型访存恢复。和 SSA 来源一样不参与局部身份比较。
+        internal Field? IteratorStorage { get; init; }
+
+        // 分支事实只约束这一次读取。声明、拷贝等价类和重算均从未收窄的类型出发。
+        internal sealed record ReadRefinement(int LocalId, long Identity, TypeConstraint Storage, TypeConstraint Tested);
+        internal ReadRefinement? Refinement { get; init; }
+        internal TypeConstraint StorageType => Refinement is { } proof && proof.LocalId == Id
+            && proof.Identity == SsaIdentity && ReferenceEquals(Type, proof.Tested) ? proof.Storage : Type;
+
+        internal Local WithoutRefinement() =>
+            Refinement is null ? this : this with { Type = StorageType, Refinement = null };
+
+        internal Local AtRead(TypeConstraint tested) =>
+            this with { Type = tested, Refinement = new(Id, SsaIdentity, StorageType, tested) };
+
         public bool Equals(Local? other) =>
             other is not null
+            && EqualityContract == other.EqualityContract
             && Id == other.Id
             && string.Equals(PreferredName, other.PreferredName, StringComparison.Ordinal)
-            && base.Equals(other);
+            && TypeConstraintShape.Same(Type, other.Type);
 
-        public override int GetHashCode() => HashCode.Combine(base.GetHashCode(), Id, PreferredName);
+        public override int GetHashCode() =>
+            HashCode.Combine(EqualityContract, Id, PreferredName, TypeConstraintShape.Hash(Type));
 
         /// <summary>文本形式也不带身份记号（有的趟拿记录的文本当键 / 排序依据，记号按方法分析的先后编号，带上它次序就跟着变）。</summary>
         protected override bool PrintMembers(System.Text.StringBuilder builder)
@@ -114,6 +142,9 @@ public abstract record SemanticExpression(TypeConstraint Type, EvidenceSet Evide
         /// </summary>
         public long? RuntimeMethodStackOffset { get; init; }
 
+        /// <summary>The ABI's stack arguments, including a stack-passed method token, have explicit operands.</summary>
+        public bool StackArgumentsBound { get; init; }
+
         /// <summary>
         /// <see cref="MethodKey.GenericArguments"/> 是证明出来的方法实例（形参类型、缓存类的类型实参、MethodSpec 的 method_inst），
         /// 不是按共享实现地址反查出来的擦除形态：实参是 <c>object</c> 时它就是 <c>object</c>（<c>params object[]</c> 的空实参
@@ -136,6 +167,9 @@ public abstract record SemanticExpression(TypeConstraint Type, EvidenceSet Evide
         /// 值模型处理完之后 <see cref="Semantics.GenericReceiverSignatureTyping"/> 按这把键把形参和返回值换成实例的。
         /// </summary>
         public MethodKey? UsageInstance { get; init; }
+
+        /// <summary>约束虚调用协议给出的接收者类型。方法所属接口及接收者表达式的表面类型都不能替代它。</summary>
+        public TypeKey? ConstrainedType { get; init; }
 
         /// <summary>
         /// 这次调用的声明类型，按调用点的实例：usage（MethodSpec）写明了声明类型的实参、又和方法键是同一个定义时，是那个闭合类型
@@ -172,8 +206,37 @@ public abstract record SemanticExpression(TypeConstraint Type, EvidenceSet Evide
 
         /// <summary>
         /// 位 <c>i</c> 置 1 表示该 FGS 被调方的第 <c>i</c> 个实参在原生 ABI 中按 <c>void*</c> 数据指针传值（需对值类型实例解包临时栈槽）。
+        /// 使用 <see cref="BigInteger"/> 支撑超过 64 个形参的共享泛型方法，同时保留低 64 位 <see cref="SharedGenericPointerParamMask"/> 兼容属性。
         /// </summary>
-        public ulong SharedGenericPointerParamMask { get; init; }
+        private readonly BigInteger _sharedGenericPointerParamBits;
+
+        public BigInteger SharedGenericPointerParamBits
+        {
+            get => _sharedGenericPointerParamBits;
+            init => _sharedGenericPointerParamBits = value;
+        }
+
+        public ulong SharedGenericPointerParamMask
+        {
+            get => (ulong)(_sharedGenericPointerParamBits & ulong.MaxValue);
+            init => _sharedGenericPointerParamBits =
+                (_sharedGenericPointerParamBits & ~new BigInteger(ulong.MaxValue)) | value;
+        }
+
+        public bool HasSharedGenericPointerParams => !_sharedGenericPointerParamBits.IsZero;
+
+        public bool IsSharedGenericPointerParam(int index) =>
+            index >= 0 && (_sharedGenericPointerParamBits & (BigInteger.One << index)) != 0;
+
+        public Call WithSharedGenericPointerParam(int index, bool isPointer = true)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(index);
+            var bit = BigInteger.One << index;
+            var next = isPointer
+                ? (_sharedGenericPointerParamBits | bit)
+                : (_sharedGenericPointerParamBits & ~bit);
+            return this with { SharedGenericPointerParamBits = next };
+        }
     }
 
     public sealed record Field(
@@ -228,6 +291,9 @@ public abstract record SemanticExpression(TypeConstraint Type, EvidenceSet Evide
         EvidenceSet Evidence,
         ImmutableArray<TypeConstraint> ParameterTypes = default) : SemanticExpression(Type, Evidence)
     {
+        /// <inheritdoc cref="Call.StackArgumentsBound"/>
+        public bool StackArgumentsBound { get; init; }
+
         /// <summary>
         /// 非空时是对象初始化器 <c>new T { Members[i] = Arguments[i] }</c>：值类型不调构造器，从零开始按顺序写这些字段；
         /// 引用类型（<see cref="Structuring.StructuredObjectInitializerPass"/>）先调无参构造器，再按顺序写。
@@ -388,6 +454,12 @@ public abstract record SemanticExpression(TypeConstraint Type, EvidenceSet Evide
         /// <summary>强类型内建原语分类，避免各趟反复做散落字符串比对。</summary>
         public SemanticIntrinsicKind Kind => SemanticIntrinsicClassifier.Classify(Name);
 
+        // An evidence union can contain nested calls and multiple native addresses.
+        public (ulong Target, string Caller)? DirectCallSite { get; init; }
+
+        /// <summary>该原子操作还对同一地址执行 GC 写屏障，只有托管引用槽能保留这一效果。</summary>
+        public bool MarksReference { get; init; }
+
         /// <summary>
         /// metadata usage 的<b>槽地址</b>（<c>adrp + add</c> 算出 <c>&amp;TypeInfo_var</c>），不是槽里的值。
         /// 名字与值形（<c>ldr</c> 读出的 klass / MethodInfo*）相同，只有降层知道是哪一个；
@@ -406,6 +478,9 @@ public abstract record SemanticExpression(TypeConstraint Type, EvidenceSet Evide
 
         /// <summary>接口派发的 helper 自己查完槽接着调了方法（<c>InterfaceFuncInvoker</c>），结果就是方法的返回值；不是把 invoke data 交回来的查询。</summary>
         public bool CallsResolvedMethod { get; init; }
+
+        /// <summary>该间接调用由尾调用指令（如 ARM64 <c>br</c>）降级而来，其栈传实参位于本方法入口栈帧（入参区）。</summary>
+        public bool IsTailCall { get; init; }
 
         /// <summary>
         /// 还没解析出目标的间接调用发生时 v0、v1… 里装着的、上一次调用留下的值（下标就是寄存器号，没有的是 <see cref="Unknown.FloatRegisterHole"/>）。
@@ -430,6 +505,9 @@ public abstract record SemanticExpression(TypeConstraint Type, EvidenceSet Evide
         /// </summary>
         public MethodKey? UsageMethod { get; init; }
 
+        /// <summary>类型令牌指代的类型。表达式定型为 System.Type 后，名称中没有各级泛型实参的程序集。</summary>
+        public TypeKey? UsageType { get; init; }
+
         /// <summary>
         /// 字段 RVA 数据 usage（Unity 2021.2–6000 <c>kIl2CppMetadataUsageFieldRva</c> / <c>fieldData[n]</c>）对应的静态字段键。
         /// 运行时 GOT 槽直接装入指向该静态字段映射 RVA 字节的 <c>void*</c>。
@@ -443,6 +521,15 @@ public abstract record SemanticExpression(TypeConstraint Type, EvidenceSet Evide
         TypeConstraint Type,
         EvidenceSet Evidence) : SemanticExpression(Type, Evidence)
     {
+        public UnknownKind Kind { get; init; }
+
+        public string? Register { get; init; }
+
+        public int? LiveInVersion { get; init; }
+
+        /// <summary>次返回寄存器被读时尚未解出的调用结果局部。仍须按 SSA 来源、ABI 和到达定义核对。</summary>
+        public int? PendingReturnWordOf { get; init; }
+
         /// <summary><see cref="RuntimeIntrinsic.FloatRegisters"/> 里的空位：这个寄存器的值在实参表里，或者没有记下来。</summary>
         public static readonly Unknown FloatRegisterHole = new("浮点寄存器空位", null, new TypeConstraint.Unknown(EvidenceSet.Empty), EvidenceSet.Empty);
 
@@ -486,7 +573,19 @@ public abstract record SemanticStatement(EvidenceSet Evidence)
     public sealed record Assign(
         SemanticExpression Target,
         SemanticExpression Value,
-        EvidenceSet Evidence) : SemanticStatement(Evidence);
+        EvidenceSet Evidence) : SemanticStatement(Evidence)
+    {
+        /// <summary>SSA 边搬运局部所存的地址，本身不写穿指针。</summary>
+        public bool IsPhiTransfer { get; init; }
+
+        internal bool WritesThroughLocal => Target is SemanticExpression.Local { Type: TypeConstraint.ManagedByRef }
+            && !IsPhiTransfer
+            && !(Value is SemanticExpression.Call
+            {
+                StructureReturn: null,
+                Type: TypeConstraint.ManagedValue { Type: { Namespace: "System", Name: "Void" } result }
+            } && TypeKey.IsCoreLibAssembly(result.Assembly));
+    }
 
     public sealed record Expression(
         SemanticExpression Value,
@@ -510,6 +609,11 @@ public abstract record SemanticStatement(EvidenceSet Evidence)
         /// 为 true 时表示 C# 裸重抛 <c>throw;</c>（保留原始异常堆栈，而非重置堆栈的 <c>throw ex;</c>）。
         /// </summary>
         public bool IsRethrow { get; init; }
+
+        /// <summary>
+        /// 为 true 时表示降层为已证不返回调用补出的合成终结符（不依赖中文消息文本识别）。
+        /// </summary>
+        public bool IsSyntheticNoreturn { get; init; }
 
         public static Throw BareRethrow(EvidenceSet evidence) =>
             new(new SemanticExpression.Constant(null, new TypeConstraint.Unknown(evidence), evidence), evidence)
@@ -593,6 +697,7 @@ public sealed class SemanticMethod(
     IEnumerable<SemanticExpression.Parameter> parameters)
 {
     private readonly List<SemanticBlock> _blocks = [];
+    private readonly HashSet<int> _allocatedLambdaBuckets = [];
     private int _nextLambdaBucket;
 
     public MethodKey Method { get; } = method;
@@ -608,6 +713,14 @@ public sealed class SemanticMethod(
 
     public int EntryBlockId { get; set; }
 
+    public TargetAbi Abi { get; set; } = TargetAbi.Aapcs64;
+
+    /// <summary>该入口在二进制中是否为 Unity 2021.2+ 完全共享泛型（FGS）实例化体（含导出为开放泛型定义 T 的情形）。</summary>
+    public bool IsFullySharedGeneric { get; set; }
+
+    /// <summary>单测 `includeDeadCode: false` 模式下抑制子趟内部独立调用 `PruneDeadPureLocalsIncremental` 删除未返回的合成赋值语句。</summary>
+    internal bool SuppressDeadCodePruning { get; set; }
+
     /// <summary>方法级局部符号表：集中记录每个局部变量的权威声明类型、命名偏好与作用域段号。</summary>
     public SemanticLocalTable Locals { get; } = new();
 
@@ -621,8 +734,18 @@ public sealed class SemanticMethod(
     /// <summary>在本方法内确定性分配下一段互不重叠的嵌套 lambda 局部编号基址（不受全局静态计数器溢出或并行顺序影响）。</summary>
     public int AllocateLambdaBucketBase()
     {
-        var minBucket = SemanticLocalRenumbering.NestedBase / SemanticLocalRenumbering.RangeSize;
+        const int minBucket = SemanticLocalRenumbering.MinBucket;
+        const int maxBucket = SemanticLocalRenumbering.MaxBucket;
+        var usedBuckets = new HashSet<int>(_allocatedLambdaBuckets);
         var maxExisting = Math.Max(_nextLambdaBucket, minBucket - 1);
+        foreach (var allocated in _allocatedLambdaBuckets)
+        {
+            if (allocated > maxExisting)
+            {
+                maxExisting = allocated;
+            }
+        }
+
         foreach (var block in _blocks)
         {
             foreach (var statement in block.Statements)
@@ -632,6 +755,7 @@ public sealed class SemanticMethod(
                     if (expr is SemanticExpression.Local { Id: >= SemanticLocalRenumbering.NestedBase } local)
                     {
                         var bucket = SemanticLocalRenumbering.Bucket(local.Id);
+                        usedBuckets.Add(bucket);
                         if (bucket > maxExisting)
                         {
                             maxExisting = bucket;
@@ -641,19 +765,59 @@ public sealed class SemanticMethod(
             }
         }
 
-        const int maxBucket = (int.MaxValue / SemanticLocalRenumbering.RangeSize) - 1;
-        _nextLambdaBucket = maxExisting >= maxBucket ? minBucket : maxExisting + 1;
-        return _nextLambdaBucket * SemanticLocalRenumbering.RangeSize;
+        foreach (var id in Locals.Symbols.Keys)
+        {
+            if (id >= SemanticLocalRenumbering.NestedBase)
+            {
+                var bucket = SemanticLocalRenumbering.Bucket(id);
+                usedBuckets.Add(bucket);
+                if (bucket > maxExisting)
+                {
+                    maxExisting = bucket;
+                }
+            }
+        }
+
+        if (maxExisting < maxBucket)
+        {
+            _nextLambdaBucket = maxExisting + 1;
+            _allocatedLambdaBuckets.Add(_nextLambdaBucket);
+            return _nextLambdaBucket * SemanticLocalRenumbering.RangeSize;
+        }
+
+        var start = _nextLambdaBucket >= minBucket && _nextLambdaBucket < maxBucket
+            ? _nextLambdaBucket + 1
+            : minBucket;
+        for (var offset = 0; offset < SemanticLocalRenumbering.UsableBuckets; offset++)
+        {
+            var candidate = minBucket + ((start - minBucket + offset) % SemanticLocalRenumbering.UsableBuckets);
+            if (!usedBuckets.Contains(candidate))
+            {
+                _nextLambdaBucket = candidate;
+                _allocatedLambdaBuckets.Add(candidate);
+                return candidate * SemanticLocalRenumbering.RangeSize;
+            }
+        }
+
+        throw new InvalidOperationException("嵌套 lambda 局部段号空间已耗尽。");
     }
 
     /// <summary>从旧方法拷贝局部符号表、诊断与嵌套 lambda 段号状态。</summary>
     public void CopyMetadataFrom(SemanticMethod source, bool copyDiagnostics = false)
     {
         ArgumentNullException.ThrowIfNull(source);
+        Abi = source.Abi;
+        IsFullySharedGeneric |= source.IsFullySharedGeneric;
+        SuppressDeadCodePruning |= source.SuppressDeadCodePruning;
         Locals.CopyFrom(source.Locals);
         foreach (var (padId, metadata) in source.LandingPads)
         {
             LandingPads.TryAdd(padId, metadata);
+        }
+
+        foreach (var bucket in source._allocatedLambdaBuckets)
+        {
+            _allocatedLambdaBuckets.Add(bucket);
         }
 
         if (source._nextLambdaBucket > _nextLambdaBucket)

@@ -31,7 +31,12 @@ public abstract record TypeConstraint(EvidenceSet Evidence)
         Signedness Signedness,
         EvidenceSet Evidence,
         bool IsCharacter = false,
-        bool IsZeroLiteral = false) : TypeConstraint(Evidence);
+        bool IsZeroLiteral = false) : TypeConstraint(Evidence)
+    {
+        // Native integers share a register width with long/int, but are distinct in
+        // managed signatures, including ref, array and generic argument positions.
+        public bool IsNativeInteger { get; init; }
+    }
 
     public sealed record Float(int Width, EvidenceSet Evidence) : TypeConstraint(Evidence);
 
@@ -80,21 +85,23 @@ public abstract record TypeConstraint(EvidenceSet Evidence)
         public bool Equals(FunctionPointer? other) =>
             other is not null
             && EqualityContract == other.EqualityContract
-            && ReturnType.Equals(other.ReturnType)
+            && TypeConstraintShape.Same(ReturnType, other.ReturnType)
             && string.Equals(CallingConvention, other.CallingConvention, StringComparison.Ordinal)
             && IsUnmanaged == other.IsUnmanaged
-            && Evidence.Equals(other.Evidence)
-            && Parameters.AsSpan().SequenceEqual(other.Parameters.AsSpan());
+            && TypeConstraintShape.SameList(Parameters, other.Parameters);
 
         public override int GetHashCode()
         {
             var hash = new HashCode();
             hash.Add(EqualityContract);
-            hash.Add(ReturnType);
+            hash.Add(TypeConstraintShape.Hash(ReturnType));
             hash.Add(CallingConvention, StringComparer.Ordinal);
             hash.Add(IsUnmanaged);
-            hash.Add(Evidence);
-            hash.Add(Parameters.Length);
+            foreach (var parameter in Parameters)
+            {
+                hash.Add(TypeConstraintShape.Hash(parameter));
+            }
+
             return hash.ToHashCode();
         }
     }
@@ -127,6 +134,7 @@ public static class TypeConstraintShape
                 a.Width == b.Width
                 && a.Signedness == b.Signedness
                 && a.IsCharacter == b.IsCharacter
+                && a.IsNativeInteger == b.IsNativeInteger
                 && a.IsZeroLiteral == b.IsZeroLiteral,
             (TypeConstraint.Float a, TypeConstraint.Float b) => a.Width == b.Width,
             (TypeConstraint.NativePointer a, TypeConstraint.NativePointer b) =>
@@ -150,7 +158,7 @@ public static class TypeConstraintShape
         };
     }
 
-    private static bool SameList(ImmutableArray<TypeConstraint> left, ImmutableArray<TypeConstraint> right)
+    public static bool SameList(ImmutableArray<TypeConstraint> left, ImmutableArray<TypeConstraint> right)
     {
         if (left.Length != right.Length)
         {
@@ -167,6 +175,77 @@ public static class TypeConstraintShape
 
         return true;
     }
+
+    public static int Hash(TypeConstraint? type)
+    {
+        if (type is null)
+        {
+            return 0;
+        }
+
+        System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
+        var hash = new HashCode();
+        hash.Add(type.GetType());
+        switch (type)
+        {
+            case TypeConstraint.Unknown:
+                break;
+            case TypeConstraint.Integer a:
+                hash.Add(a.Width);
+                hash.Add(a.Signedness);
+                hash.Add(a.IsCharacter);
+                hash.Add(a.IsNativeInteger);
+                hash.Add(a.IsZeroLiteral);
+                break;
+            case TypeConstraint.Float a:
+                hash.Add(a.Width);
+                break;
+            case TypeConstraint.NativePointer a:
+                hash.Add(a.AddressSpace);
+                hash.Add(Hash(a.Pointee));
+                break;
+            case TypeConstraint.ManagedReference a:
+                hash.Add(a.Type);
+                break;
+            case TypeConstraint.ManagedByRef a:
+                hash.Add(a.Type);
+                hash.Add(a.Direction);
+                hash.Add(a.ErasedReference);
+                break;
+            case TypeConstraint.ManagedValue a:
+                hash.Add(a.Type);
+                break;
+            case TypeConstraint.Enum a:
+                hash.Add(a.Type);
+                hash.Add(Hash(a.Underlying));
+                break;
+            case TypeConstraint.FunctionPointer a:
+                hash.Add(a.IsUnmanaged);
+                hash.Add(a.CallingConvention, StringComparer.Ordinal);
+                hash.Add(Hash(a.ReturnType));
+                foreach (var parameter in a.Parameters)
+                {
+                    hash.Add(Hash(parameter));
+                }
+
+                break;
+            case TypeConstraint.Conflict a:
+                hash.Add(Hash(a.Left));
+                hash.Add(Hash(a.Right));
+                break;
+        }
+
+        return hash.ToHashCode();
+    }
+}
+
+public sealed class TypeConstraintShapeComparer : IEqualityComparer<TypeConstraint>
+{
+    public static TypeConstraintShapeComparer Instance { get; } = new();
+
+    public bool Equals(TypeConstraint? x, TypeConstraint? y) => TypeConstraintShape.Same(x, y);
+
+    public int GetHashCode(TypeConstraint obj) => TypeConstraintShape.Hash(obj);
 }
 
 public static class TypeConstraintMerger
@@ -238,7 +317,12 @@ public static class TypeConstraintMerger
                 signedness,
                 a.Evidence.Union(b.Evidence),
                 isCharacter,
-                a.IsZeroLiteral && b.IsZeroLiteral);
+                a.IsZeroLiteral && b.IsZeroLiteral)
+            {
+                IsNativeInteger = signedness != Signedness.Unknown
+                    && (a.IsNativeInteger && a.Width == width && (b.IsNativeInteger || b.Signedness == Signedness.Unknown)
+                        || b.IsNativeInteger && b.Width == width && a.Signedness == Signedness.Unknown)
+            };
         }
 
         if (left is TypeConstraint.Float fa && right is TypeConstraint.Float fb)

@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using Khymics.Decompiler.Dynamic;
+using Khymics.Decompiler.Ir;
 using Khymics.Decompiler.Model;
 
 namespace Khymics.Decompiler.Dynamic.Unicorn;
@@ -65,7 +67,7 @@ public sealed class UnicornProbeExecutor : IProbeExecutor
             }
 
             InitializeRegisters(engine, request, layout);
-            var session = new UnicornSession(engine, request, config, budget, layout);
+            var session = new UnicornSession(engine, request, config, budget, layout, map);
             engine = null;
             using (session)
             {
@@ -99,7 +101,7 @@ public sealed class UnicornProbeExecutor : IProbeExecutor
         }
     }
 
-    private static UnicornMemoryMap BuildMap(
+    internal static UnicornMemoryMap BuildMap(
         ProbeRequest request,
         UnicornRuntimeLayout layout)
     {
@@ -125,7 +127,8 @@ public sealed class UnicornProbeExecutor : IProbeExecutor
                 slot.Address,
                 checked((ulong)slot.Size),
                 permissions,
-                slot.InitialData);
+                slot.InitialData,
+                isSentinel: true);
         }
 
         map.Add(
@@ -147,26 +150,51 @@ public sealed class UnicornProbeExecutor : IProbeExecutor
     {
         foreach (var register in request.Registers)
         {
-            if (!UnicornRequestSupport.TryGetRegister(request, register.Name, out var id))
+            if (!UnicornRequestSupport.TryGetRegisterDescriptor(request, register.Name, out var descriptor))
             {
                 throw new ArgumentException($"不支持探针寄存器 {register.Name}。");
             }
 
-            var value = request.Abi.PointerSize == 4
+            if (descriptor.BitWidth == 128)
+            {
+                UnicornNative.ThrowIfError(
+                    UnicornNative.RegisterWrite128(engine, descriptor.RegisterId, register.Value),
+                    $"uc_reg_write({register.Name})");
+                continue;
+            }
+
+            var value = descriptor.BitWidth == 32
                 ? register.Value & uint.MaxValue
                 : register.Value;
             UnicornNative.ThrowIfError(
-                UnicornNative.RegisterWrite(engine, id, ref value),
+                UnicornNative.RegisterWrite(engine, descriptor.RegisterId, ref value),
                 $"uc_reg_write({register.Name})");
+        }
+
+        var abiDescriptor = TargetAbiDescriptor.For(request.Abi);
+        if (!UnicornRequestSupport.TryGetRegister(request, abiDescriptor.StackPointerRegister, out var stackRegister))
+        {
+            throw new ArgumentException($"不支持目标 ABI 栈寄存器 {abiDescriptor.StackPointerRegister}。");
+        }
+
+        if (request.Abi.Architecture == TargetArchitecture.X64)
+        {
+            var returnSlot = layout.X64ReturnSlot ?? checked(layout.StackTop - 8);
+            var returnBytes = new byte[8];
+            BinaryPrimitives.WriteUInt64LittleEndian(returnBytes, layout.ReturnMarker);
+            UnicornNative.ThrowIfError(
+                UnicornNative.MemoryWrite(engine, returnSlot, returnBytes, 8),
+                "uc_mem_write(x64-ret-slot)");
+            UnicornNative.ThrowIfError(
+                UnicornNative.RegisterWrite(engine, stackRegister, ref returnSlot),
+                "uc_reg_write(rsp)");
+            return;
         }
 
         var stack = layout.StackTop;
         var link = request.Arm32Thumb
             ? layout.ReturnMarker | 1UL
             : layout.ReturnMarker;
-        var stackRegister = request.Abi.Architecture == TargetArchitecture.Arm64
-            ? UcRegister.Arm64Sp
-            : UcRegister.ArmSp;
         var linkRegister = request.Abi.Architecture == TargetArchitecture.Arm64
             ? UcRegister.Arm64X30
             : UcRegister.ArmLr;

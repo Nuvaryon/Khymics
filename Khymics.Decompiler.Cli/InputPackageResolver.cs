@@ -1,41 +1,82 @@
+using System.Collections.Concurrent;
 using System.IO.Compression;
+using Khymics.Decompiler.Binary;
 
 namespace Khymics.Decompiler.Cli;
 
 /// <summary>
-/// 一键输入解析器：将 <c>.apk</c>、<c>.xapk</c> / <c>.apks</c> / <c>.zip</c>、游戏目录（含拆包目录或 APK 集合目录）
-/// 或直接给出的 <c>libil2cpp.so</c> + <c>global-metadata.dat</c> 统一解析为可立即反编译的二进制与元数据路径。
+/// 一键输入解析器：将 <c>.apk</c>、<c>.aab</c>、<c>.xapk</c> / <c>.apks</c> / <c>.zip</c> / <c>.ipa</c>、游戏目录（含拆包目录或包集合目录）
+/// 或直接给出的 <c>libil2cpp.so</c> / <c>GameAssembly.dll</c> / <c>GameAssembly.dylib</c> / <c>UnityFramework</c> + <c>global-metadata.dat</c>
+/// 统一解析为可处理的二进制与元数据路径。
 /// </summary>
 internal sealed class ResolvedGameInput : IDisposable
 {
+    private static readonly ConcurrentDictionary<string, byte> ActiveTempDirectories = new(StringComparer.Ordinal);
+    private static readonly string[] BinaryFileNames =
+    [
+        "libil2cpp.so",
+        "GameAssembly.dll",
+        "GameAssembly.dylib",
+        "UnityFramework"
+    ];
+
+    static ResolvedGameInput()
+    {
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => CleanupActiveTempDirectories();
+        Console.CancelKeyPress += (_, _) => CleanupActiveTempDirectories();
+    }
+
     private readonly string? _tempDirectory;
 
     public ResolvedGameInput(
-        string elfPath,
+        string binaryPath,
         string metadataPath,
         string? scriptJsonPath,
         string displayName,
-        string? tempDirectory = null)
+        string? tempDirectory = null,
+        BinaryFormat? format = null,
+        BinaryArchitecture? architecture = null)
     {
-        ElfPath = elfPath;
+        BinaryPath = binaryPath;
         MetadataPath = metadataPath;
         ScriptJsonPath = scriptJsonPath;
         DisplayName = displayName;
         _tempDirectory = tempDirectory;
+        Format = format;
+        Architecture = architecture;
     }
 
-    public string ElfPath { get; }
+    public string BinaryPath { get; }
+    public string ElfPath => BinaryPath;
     public string MetadataPath { get; }
     public string? ScriptJsonPath { get; }
     public string DisplayName { get; }
+    public BinaryFormat? Format { get; }
+    public BinaryArchitecture? Architecture { get; }
 
-    public void Dispose()
+    internal static int ActiveTempDirectoryCount => ActiveTempDirectories.Count;
+
+    internal static void RegisterTempDirectory(string path)
     {
-        if (!string.IsNullOrEmpty(_tempDirectory) && Directory.Exists(_tempDirectory))
+        if (!string.IsNullOrEmpty(path))
+        {
+            ActiveTempDirectories.TryAdd(path, 0);
+        }
+    }
+
+    internal static void CleanupTempDirectory(string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return;
+        }
+
+        ActiveTempDirectories.TryRemove(path, out _);
+        if (Directory.Exists(path))
         {
             try
             {
-                Directory.Delete(_tempDirectory, recursive: true);
+                Directory.Delete(path, recursive: true);
             }
             catch
             {
@@ -44,18 +85,60 @@ internal sealed class ResolvedGameInput : IDisposable
         }
     }
 
+    internal static void CleanupActiveTempDirectories()
+    {
+        foreach (var path in ActiveTempDirectories.Keys.ToArray())
+        {
+            CleanupTempDirectory(path);
+        }
+    }
+
+    public void Dispose()
+    {
+        CleanupTempDirectory(_tempDirectory);
+    }
+
     public static bool IsArchivePath(string path) =>
         File.Exists(path)
         && (path.EndsWith(".apk", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".aab", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".xapk", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".apks", StringComparison.OrdinalIgnoreCase)
-            || path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase));
+            || path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".ipa", StringComparison.OrdinalIgnoreCase));
 
     public static bool IsSingleContainerInput(string path) =>
         Directory.Exists(path) || IsArchivePath(path);
 
-    /// <summary>从单个 <c>.apk</c>、<c>.aab</c>、<c>.xapk</c>、<c>.apks</c>、<c>.zip</c> 或目录自动提取/定位 ARM64 <c>libil2cpp.so</c> 与 <c>global-metadata.dat</c>。</summary>
+    public static bool TrySniffBinary(string path, out BinaryFormat format, out BinaryArchitecture architecture)
+    {
+        if (BinaryImageLoader.TrySniffFile(path, out var result))
+        {
+            format = result.Format;
+            architecture = result.Architecture;
+            return true;
+        }
+
+        format = default;
+        architecture = BinaryArchitecture.Unknown;
+        return false;
+    }
+
+    public static bool TrySniffBinary(ReadOnlySpan<byte> header, out BinaryFormat format, out BinaryArchitecture architecture)
+    {
+        if (BinaryImageLoader.TrySniff(header, out var result))
+        {
+            format = result.Format;
+            architecture = result.Architecture;
+            return true;
+        }
+
+        format = default;
+        architecture = BinaryArchitecture.Unknown;
+        return false;
+    }
+
+    /// <summary>从单个 <c>.apk</c>、<c>.aab</c>、<c>.xapk</c>、<c>.apks</c>、<c>.zip</c>、<c>.ipa</c> 或目录自动提取/定位 IL2CPP 二进制（ELF/PE/Mach-O）与 <c>global-metadata.dat</c>。</summary>
     public static ResolvedGameInput ResolveContainer(string inputPath)
     {
         var full = Path.GetFullPath(inputPath);
@@ -69,39 +152,51 @@ internal sealed class ResolvedGameInput : IDisposable
             return ResolveArchive(full);
         }
 
-        throw new FileNotFoundException($"无法识别的输入路径（需要 .apk/.aab/.xapk/.apks/.zip 或游戏目录）：{full}", full);
+        throw new FileNotFoundException($"无法识别的输入路径（需要 .apk/.aab/.xapk/.apks/.zip/.ipa 或游戏目录）：{full}", full);
     }
 
     private static ResolvedGameInput ResolveDirectory(string directory)
     {
-        // 1. 优先直接寻找已解包的 ARM64 libil2cpp.so 与 global-metadata.dat（深度放宽到 8 以覆盖 base/assets/bin/Data/Managed/Metadata/ 等拆包路径）。
-        var allElfCandidates = SafeEnumerateFiles(directory, "libil2cpp.so", maxDepth: 8).ToList();
-        var elfCandidates = allElfCandidates
-            .Where(IsArm64ElfFile)
-            .OrderByDescending(p => p.Contains("arm64-v8a", StringComparison.OrdinalIgnoreCase))
-            .ThenByDescending(p => p.Contains($"{Path.DirectorySeparatorChar}input{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
-            .ThenBy(p => p.Length)
+        var discoveredBinaries = new List<(string Path, BinaryFormat Format, BinaryArchitecture Arch)>();
+        foreach (var fileName in BinaryFileNames)
+        {
+            foreach (var candidate in SafeEnumerateFiles(directory, fileName, maxDepth: 8))
+            {
+                if (TrySniffBinary(candidate, out var fmt, out var arch))
+                {
+                    discoveredBinaries.Add((candidate, fmt, arch));
+                }
+            }
+        }
+
+        var rankedBinaries = discoveredBinaries
+            .OrderByDescending(item => ArchitectureRank(item.Arch))
+            .ThenByDescending(item => item.Path.Contains("arm64-v8a", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(item => item.Path.Contains($"{Path.DirectorySeparatorChar}input{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
+            .ThenBy(item => item.Path.Length)
             .ToList();
+
         var metaCandidates = SafeEnumerateFiles(directory, "global-metadata.dat", maxDepth: 8)
             .OrderByDescending(p => p.Contains($"{Path.DirectorySeparatorChar}input{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
             .ThenBy(p => p.Length)
             .ToList();
 
-        if (elfCandidates.Count > 0 && metaCandidates.Count > 0)
+        if (rankedBinaries.Count > 0 && metaCandidates.Count > 0)
         {
-            // 优先按最长公共目录前缀配对 ELF 与 metadata，防止目录下含多个版本/游戏时张冠李戴。
-            var (bestElf, bestMeta) = PairClosest(elfCandidates, metaCandidates);
-            var commonRoot = CommonDirectory(bestElf, bestMeta) ?? directory;
+            var (bestBinary, bestMeta) = PairClosest(rankedBinaries, metaCandidates);
+            var commonRoot = CommonDirectory(bestBinary.Path, bestMeta) ?? directory;
             var script = SafeEnumerateFiles(commonRoot, "script.json", maxDepth: 3).FirstOrDefault()
                 ?? SafeEnumerateFiles(directory, "script.json", maxDepth: 4).FirstOrDefault();
             return new ResolvedGameInput(
-                bestElf,
+                bestBinary.Path,
                 bestMeta,
                 script,
-                Path.GetFileName(directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)));
+                Path.GetFileName(directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)),
+                format: bestBinary.Format,
+                architecture: bestBinary.Arch);
         }
 
-        // 2. 目录内含单个或多个 .apk / .aab / .xapk（例如 base.apk + split_config.arm64_v8a.apk）：联合提取！
+        // 目录内含单个或多个 .apk / .aab / .xapk / .ipa：联合提取
         var archives = Directory.EnumerateFiles(directory, "*.*", SearchOption.TopDirectoryOnly)
             .Where(IsArchivePath)
             .OrderByDescending(p => p.Contains("arm64", StringComparison.OrdinalIgnoreCase))
@@ -110,7 +205,6 @@ internal sealed class ResolvedGameInput : IDisposable
             .ToList();
         if (archives.Count == 0)
         {
-            // 兼容一层子目录如 game_10/apks/*.apk
             archives = Directory.EnumerateDirectories(directory, "*", SearchOption.TopDirectoryOnly)
                 .SelectMany(sub => Directory.EnumerateFiles(sub, "*.*", SearchOption.TopDirectoryOnly))
                 .Where(IsArchivePath)
@@ -122,17 +216,14 @@ internal sealed class ResolvedGameInput : IDisposable
 
         if (archives.Count > 0)
         {
-            return ExtractFromArchives(archives, Path.GetFileName(directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)), ignoreBadArchives: true);
-        }
-
-        if (allElfCandidates.Count > 0 && elfCandidates.Count == 0)
-        {
-            throw new InvalidDataException(
-                $"目录 {directory} 中仅找到非 ARM64 架构的 libil2cpp.so（当前仅支持 ARM64 ELF64）。");
+            return ExtractFromArchives(
+                archives,
+                Path.GetFileName(directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)),
+                ignoreBadArchives: true);
         }
 
         throw new FileNotFoundException(
-            $"目录 {directory} 中未找到 ARM64 libil2cpp.so + global-metadata.dat，也未找到 .apk/.aab/.xapk/.apks/.zip 包。");
+            $"目录 {directory} 中未找到受支持的 IL2CPP 二进制（libil2cpp.so / GameAssembly.dll / GameAssembly.dylib / UnityFramework）+ global-metadata.dat，也未找到 .apk/.aab/.xapk/.apks/.zip/.ipa 包。");
     }
 
     private static ResolvedGameInput ResolveArchive(string archivePath) =>
@@ -142,7 +233,8 @@ internal sealed class ResolvedGameInput : IDisposable
     {
         var tempDir = Path.Combine(Path.GetTempPath(), "il2cpp-decompiler-" + Guid.NewGuid().ToString("N")[..12]);
         Directory.CreateDirectory(tempDir);
-        string? elfOut = null;
+        RegisterTempDirectory(tempDir);
+        BinaryCandidate? bestBinary = null;
         string? metaOut = null;
         string? scriptOut = null;
         try
@@ -152,41 +244,41 @@ internal sealed class ResolvedGameInput : IDisposable
                 try
                 {
                     using var zip = ZipFile.OpenRead(archivePath);
-                    ScanZip(zip, tempDir, ref elfOut, ref metaOut, ref scriptOut, depth: 0);
+                    ScanZip(zip, tempDir, ref bestBinary, ref metaOut, ref scriptOut, depth: 0);
                 }
                 catch (Exception ex) when (ignoreBadArchives && ex is InvalidDataException or IOException)
                 {
                     continue;
                 }
 
-                if (elfOut is not null && metaOut is not null)
+                if (bestBinary is { Rank: 4 } && metaOut is not null)
                 {
                     break;
                 }
             }
 
-            if (elfOut is null || metaOut is null)
+            if (bestBinary is null || metaOut is null)
             {
-                var missing = elfOut is null && metaOut is null
-                    ? "lib/arm64-v8a/libil2cpp.so 与 global-metadata.dat"
-                    : elfOut is null
-                        ? "lib/arm64-v8a/libil2cpp.so（仅支持 ARM64 ELF）"
-                        : "assets/bin/Data/Managed/Metadata/global-metadata.dat";
+                var missing = bestBinary is null && metaOut is null
+                    ? "IL2CPP 二进制（libil2cpp.so / GameAssembly.dll / GameAssembly.dylib / UnityFramework）与 global-metadata.dat"
+                    : bestBinary is null
+                        ? "受支持的 IL2CPP 二进制（libil2cpp.so / GameAssembly.dll / GameAssembly.dylib / UnityFramework）"
+                        : "global-metadata.dat";
                 throw new FileNotFoundException($"未能从输入包中提取 {missing}。");
             }
 
-            return new ResolvedGameInput(elfOut, metaOut, scriptJsonPath: scriptOut, displayName, tempDir);
+            return new ResolvedGameInput(
+                bestBinary.Value.Path,
+                metaOut,
+                scriptJsonPath: scriptOut,
+                displayName,
+                tempDir,
+                bestBinary.Value.Format,
+                bestBinary.Value.Architecture);
         }
         catch
         {
-            try
-            {
-                Directory.Delete(tempDir, recursive: true);
-            }
-            catch
-            {
-            }
-
+            CleanupTempDirectory(tempDir);
             throw;
         }
     }
@@ -194,84 +286,77 @@ internal sealed class ResolvedGameInput : IDisposable
     private static void ScanZip(
         ZipArchive archive,
         string tempDir,
-        ref string? elfOut,
+        ref BinaryCandidate? bestBinary,
         ref string? metaOut,
         ref string? scriptOut,
         int depth)
     {
-        // 第一轮：精确匹配本层中的 ARM64 libil2cpp.so、global-metadata.dat 与可选 script.json。
-        var fallbackElfs = new List<ZipArchiveEntry>();
+        var binaryEntries = new List<(ZipArchiveEntry Entry, string FileName)>();
         foreach (var entry in archive.Entries)
         {
             var normalized = entry.FullName.Replace('\\', '/');
-            var isIl2CppSo = normalized.Equals("libil2cpp.so", StringComparison.OrdinalIgnoreCase)
-                || normalized.EndsWith("/libil2cpp.so", StringComparison.OrdinalIgnoreCase);
-            var isMetadata = normalized.Equals("global-metadata.dat", StringComparison.OrdinalIgnoreCase)
-                || normalized.EndsWith("/global-metadata.dat", StringComparison.OrdinalIgnoreCase);
-            var isScript = normalized.Equals("script.json", StringComparison.OrdinalIgnoreCase)
-                || normalized.EndsWith("/script.json", StringComparison.OrdinalIgnoreCase);
-
-            if (elfOut is null && isIl2CppSo)
+            if (TryMatchBinaryFileName(normalized, out var matchedName))
             {
-                if (normalized.Contains("arm64-v8a", StringComparison.OrdinalIgnoreCase))
-                {
-                    var probePath = Path.Combine(tempDir, "libil2cpp.arm64.probe.so");
-                    entry.ExtractToFile(probePath, overwrite: true);
-                    if (IsArm64ElfFile(probePath))
-                    {
-                        elfOut = Path.Combine(tempDir, "libil2cpp.so");
-                        File.Move(probePath, elfOut, overwrite: true);
-                    }
-                    else
-                    {
-                        try { File.Delete(probePath); } catch { }
-                    }
-                }
-                else
-                {
-                    fallbackElfs.Add(entry);
-                }
+                binaryEntries.Add((entry, matchedName));
             }
-            else if (metaOut is null && isMetadata)
+            else if (metaOut is null && IsFileNamed(normalized, "global-metadata.dat"))
             {
                 metaOut = Path.Combine(tempDir, "global-metadata.dat");
                 entry.ExtractToFile(metaOut, overwrite: true);
             }
-            else if (scriptOut is null && isScript)
+            else if (scriptOut is null && IsFileNamed(normalized, "script.json"))
             {
                 scriptOut = Path.Combine(tempDir, "script.json");
                 entry.ExtractToFile(scriptOut, overwrite: true);
             }
+            else if (IsFileNamed(normalized, "unity-version.txt"))
+            {
+                // 一些裁剪过的 libil2cpp 不再保留 Unity 构建路径；把随包版本提示带到解包目录，
+                // 让后续 profile 选择仍能区分同 metadata 版本的 Unity 2022.3 / 6000。
+                entry.ExtractToFile(Path.Combine(tempDir, "unity-version.txt"), overwrite: true);
+            }
+            else if (IsFileNamed(normalized, "globalgamemanagers"))
+            {
+                // APK 里的 globalgamemanagers 顶部保存真实引擎版本，profile 识别会优先读取它。
+                entry.ExtractToFile(Path.Combine(tempDir, "globalgamemanagers"), overwrite: true);
+            }
         }
 
-        // 若未命中标准 arm64-v8a 路径，按优先级依次探测所有候选 libil2cpp.so，避免被首个 armeabi-v7a 条目截胡。
-        if (elfOut is null && fallbackElfs.Count > 0)
+        if (binaryEntries.Count > 0)
         {
-            var orderedFallbacks = fallbackElfs
-                .OrderByDescending(e => e.FullName.Contains("arm64", StringComparison.OrdinalIgnoreCase) || e.FullName.Contains("aarch64", StringComparison.OrdinalIgnoreCase))
-                .ThenBy(e => e.FullName.Contains("armeabi", StringComparison.OrdinalIgnoreCase) || e.FullName.Contains("x86", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
-                .ThenBy(e => e.FullName.Length);
-            foreach (var candidate in orderedFallbacks)
+            var ordered = binaryEntries
+                .OrderByDescending(item => EntrySlicePreference(item.Entry.FullName))
+                .ThenBy(item => item.Entry.FullName.Length);
+            foreach (var (candidate, fileName) in ordered)
             {
-                var probePath = Path.Combine(tempDir, "libil2cpp.probe.so");
+                var probePath = Path.Combine(tempDir, $"{fileName}.{Guid.NewGuid():N}.probe");
                 candidate.ExtractToFile(probePath, overwrite: true);
-                if (IsArm64ElfFile(probePath))
+                if (TrySniffBinary(probePath, out var format, out var arch))
                 {
-                    elfOut = Path.Combine(tempDir, "libil2cpp.so");
-                    File.Move(probePath, elfOut, overwrite: true);
-                    break;
+                    var rank = ArchitectureRank(arch);
+                    if (bestBinary is null || rank > bestBinary.Value.Rank)
+                    {
+                        var finalPath = Path.Combine(tempDir, fileName);
+                        File.Move(probePath, finalPath, overwrite: true);
+                        bestBinary = new BinaryCandidate(finalPath, format, arch, rank);
+                        if (rank == 4)
+                        {
+                            break;
+                        }
+
+                        continue;
+                    }
                 }
 
                 try { File.Delete(probePath); } catch { }
             }
         }
 
-        if (elfOut is not null && metaOut is not null)
+        if (bestBinary is { Rank: 4 } && metaOut is not null)
         {
             return;
         }
 
-        // 第二轮：支持 .xapk / .apks 内嵌的拆分 APK（优先探测 arm64 与 base APK，避免把数 GB 资源/语言分包白白解压到磁盘）。
         if (depth >= 2)
         {
             return;
@@ -284,12 +369,11 @@ internal sealed class ResolvedGameInput : IDisposable
 
         foreach (var entry in nestedApks)
         {
-            if (elfOut is not null && metaOut is not null)
+            if (bestBinary is { Rank: 4 } && metaOut is not null)
             {
                 return;
             }
 
-            // 流式落盘到临时文件（DeleteOnClose）而非整包读进 MemoryStream，避免 1–2GB base.apk 造成数 GB 峰值内存/OOM。
             var nestedTempPath = Path.Combine(tempDir, $"nested-{Guid.NewGuid():N}.apk");
             using var diskStream = new FileStream(
                 nestedTempPath,
@@ -298,21 +382,81 @@ internal sealed class ResolvedGameInput : IDisposable
                 FileShare.None,
                 bufferSize: 128 * 1024,
                 FileOptions.DeleteOnClose);
-            using (var entryStream = entry.Open())
-            {
-                entryStream.CopyTo(diskStream, 128 * 1024);
-            }
-
-            diskStream.Position = 0;
             try
             {
+                using (var entryStream = entry.Open())
+                {
+                    entryStream.CopyTo(diskStream, 128 * 1024);
+                }
+
+                diskStream.Position = 0;
                 using var nested = new ZipArchive(diskStream, ZipArchiveMode.Read, leaveOpen: true);
-                ScanZip(nested, tempDir, ref elfOut, ref metaOut, ref scriptOut, depth + 1);
+                ScanZip(nested, tempDir, ref bestBinary, ref metaOut, ref scriptOut, depth + 1);
             }
-            catch (InvalidDataException)
+            catch (Exception ex) when (ex is InvalidDataException or IOException)
             {
             }
         }
+    }
+
+    private static bool TryMatchBinaryFileName(string normalizedEntryPath, out string matchedFileName)
+    {
+        foreach (var fileName in BinaryFileNames)
+        {
+            if (IsFileNamed(normalizedEntryPath, fileName))
+            {
+                matchedFileName = fileName;
+                return true;
+            }
+        }
+
+        matchedFileName = string.Empty;
+        return false;
+    }
+
+    private static bool IsFileNamed(string normalizedPath, string fileName) =>
+        normalizedPath.Equals(fileName, StringComparison.OrdinalIgnoreCase)
+        || normalizedPath.EndsWith("/" + fileName, StringComparison.OrdinalIgnoreCase);
+
+    private static int ArchitectureRank(BinaryArchitecture architecture) => architecture switch
+    {
+        BinaryArchitecture.AArch64 => 4,
+        BinaryArchitecture.X64 => 3,
+        BinaryArchitecture.Arm32 => 2,
+        BinaryArchitecture.X86 or BinaryArchitecture.RiscV64 or BinaryArchitecture.RiscV32 => 1,
+        _ => 0
+    };
+
+    private static int EntrySlicePreference(string entryName)
+    {
+        if (entryName.Contains("arm64-v8a", StringComparison.OrdinalIgnoreCase)
+            || entryName.Contains("arm64", StringComparison.OrdinalIgnoreCase)
+            || entryName.Contains("aarch64", StringComparison.OrdinalIgnoreCase)
+            || entryName.EndsWith("/UnityFramework", StringComparison.OrdinalIgnoreCase)
+            || entryName.Equals("UnityFramework", StringComparison.OrdinalIgnoreCase))
+        {
+            return 4;
+        }
+
+        if (entryName.Contains("x86_64", StringComparison.OrdinalIgnoreCase)
+            || entryName.Contains("x64", StringComparison.OrdinalIgnoreCase)
+            || entryName.EndsWith("GameAssembly.dll", StringComparison.OrdinalIgnoreCase)
+            || entryName.EndsWith("GameAssembly.dylib", StringComparison.OrdinalIgnoreCase))
+        {
+            return 3;
+        }
+
+        if (entryName.Contains("armeabi", StringComparison.OrdinalIgnoreCase))
+        {
+            return 2;
+        }
+
+        if (entryName.Contains("x86", StringComparison.OrdinalIgnoreCase))
+        {
+            return 1;
+        }
+
+        return 0;
     }
 
     private static int NestedApkPriority(ZipArchiveEntry entry)
@@ -342,44 +486,29 @@ internal sealed class ResolvedGameInput : IDisposable
         return 2;
     }
 
-    private static bool IsArm64ElfFile(string path)
+    private static ((string Path, BinaryFormat Format, BinaryArchitecture Arch) Binary, string Meta) PairClosest(
+        IReadOnlyList<(string Path, BinaryFormat Format, BinaryArchitecture Arch)> binaries,
+        IReadOnlyList<string> metas)
     {
-        try
-        {
-            Span<byte> header = stackalloc byte[20];
-            using var fs = File.OpenRead(path);
-            return fs.Read(header) >= 20
-                && header[0] == 0x7F && header[1] == (byte)'E' && header[2] == (byte)'L' && header[3] == (byte)'F'
-                && header[4] == 2 // ELF64
-                && System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(header[18..20]) == 183; // EM_AARCH64
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static (string Elf, string Meta) PairClosest(IReadOnlyList<string> elfs, IReadOnlyList<string> metas)
-    {
-        var bestElf = elfs[0];
+        var bestBinary = binaries[0];
         var bestMeta = metas[0];
         var bestScore = -1;
-        foreach (var elf in elfs)
+        foreach (var bin in binaries)
         {
             foreach (var meta in metas)
             {
-                var score = CommonPrefixLength(elf, meta)
-                    + (elf.Contains("arm64-v8a", StringComparison.OrdinalIgnoreCase) ? 1024 : 0);
+                var score = CommonPrefixLength(bin.Path, meta)
+                    + ArchitectureRank(bin.Arch) * 1024;
                 if (score > bestScore)
                 {
                     bestScore = score;
-                    bestElf = elf;
+                    bestBinary = bin;
                     bestMeta = meta;
                 }
             }
         }
 
-        return (bestElf, bestMeta);
+        return (bestBinary, bestMeta);
     }
 
     private static int CommonPrefixLength(string a, string b)
@@ -451,4 +580,10 @@ internal sealed class ResolvedGameInput : IDisposable
             }
         }
     }
+
+    private readonly record struct BinaryCandidate(
+        string Path,
+        BinaryFormat Format,
+        BinaryArchitecture Architecture,
+        int Rank);
 }

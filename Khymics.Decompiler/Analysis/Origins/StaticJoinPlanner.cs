@@ -174,8 +174,10 @@ public static class StaticJoinPlanner
             var subtree = Subtree(join, dominance);
             var subtreeSet = subtree.ToHashSet();
             // 汇合块支配的前驱（回边）每颗 φ 都得是它自己绕回来——回边上换了一颗的话，拆开之后那份拷贝里还是几颗的汇合，拆不干净。
-            // 其余前驱分组：按各颗常量；有说不出是哪一颗的再按臂。
-            var groups = new List<(StaticIdentity[] Constants, BlockId Arm, List<BlockId> Members)>();
+            // 其余前驱分组：按各颗常量；有说不出是哪一颗的再按臂——
+            // 但当汇合块接的是线性顺序链（如 200 处冷分支连到同一汇合块），idom 的所有已知静态来历都落在同一条臂上，
+            // 按臂每轮只会剥下 1 个未知前驱导致 64+ 轮全图重提崩溃；此时直接按触发 φ 的来历元组一次性分组完成拆分。
+            var nonBackPredecessors = new List<BlockId>();
             var valid = true;
             foreach (var predecessor in predecessors)
             {
@@ -191,18 +193,67 @@ public static class StaticJoinPlanner
                     break;
                 }
 
+                nonBackPredecessors.Add(predecessor);
+            }
+
+            if (!valid || nonBackPredecessors.Count < 2)
+            {
+                continue;
+            }
+
+            Origin?[] TriggerOriginsOf(BlockId predecessor)
+            {
+                var tuple = new Origin?[triggers.Count];
+                for (var t = 0; t < triggers.Count; t++)
+                {
+                    var phi = triggers[t];
+                    foreach (var input in phi.PhiInputs)
+                    {
+                        if (input.Predecessor == predecessor && input.Value != phi.Outputs[0])
+                        {
+                            tuple[t] = origins.GetValueOrDefault(input.Value);
+                            break;
+                        }
+                    }
+                }
+
+                return tuple;
+            }
+
+            var groupByOriginTuple = false;
+            if (byArm)
+            {
+                var knownArms = new HashSet<BlockId>();
+                foreach (var predecessor in nonBackPredecessors)
+                {
+                    if (TriggerOriginsOf(predecessor).Any(o => o is not null))
+                    {
+                        knownArms.Add(ArmOf(predecessor, join, dominance));
+                    }
+                }
+
+                groupByOriginTuple = knownArms.Count < 2;
+            }
+
+            var groups = new List<(StaticIdentity[] Constants, BlockId Arm, Origin?[]? TriggerOrigins, List<BlockId> Members)>();
+            foreach (var predecessor in nonBackPredecessors)
+            {
                 var key = constants.Select(arms => arms[predecessor]).ToArray();
-                var arm = byArm ? ArmOf(predecessor, join, dominance) : default;
-                var group = groups.Find(item => item.Arm == arm && item.Constants.AsSpan().SequenceEqual(key));
+                var arm = byArm && !groupByOriginTuple ? ArmOf(predecessor, join, dominance) : default;
+                var trig = groupByOriginTuple ? TriggerOriginsOf(predecessor) : null;
+                var group = groups.Find(item =>
+                    item.Arm == arm
+                    && item.Constants.AsSpan().SequenceEqual(key)
+                    && (trig is null || (item.TriggerOrigins is not null && item.TriggerOrigins.AsSpan().SequenceEqual(trig))));
                 if (group.Members is null)
                 {
-                    groups.Add(group = (key, arm, []));
+                    groups.Add(group = (key, arm, trig, []));
                 }
 
                 group.Members.Add(predecessor);
             }
 
-            if (!valid || groups.Count < 2)
+            if (groups.Count < 2)
             {
                 continue;
             }
@@ -405,6 +456,14 @@ public static class StaticJoinPlanner
             return address != 0 && IsStatic(types.CellAt(address)) ? new StaticIdentity(default, address, true) : null;
         }
 
+        // 单次接口/虚派发的快路径（klass + (offset + slot) * 16 + vtable）与慢路径（GetInterfaceInvokeDataFromVTableSlowPath）
+        // 共同解析到同一个接口/虚方法槽（RuntimeKind.InvokeData(MethodKey)）：二者身份相同，绝不能被拆尾拆散；
+        // 仅当 Clang 将不同方法的派发合并到同一汇合块时，才按各自不同的 MethodKey 身份拆分。
+        if (types.InvokeDataMethodOf(value) is { } invokeMethod)
+        {
+            return new StaticIdentity(RootType.OfRuntime(RuntimeKind.InvokeData, method: invokeMethod), 0UL, false);
+        }
+
         if (!form.TrySingleRoot(out var root, out var offset) || offset != 0)
         {
             return null;
@@ -431,10 +490,11 @@ public static class StaticJoinPlanner
     }
 
     private static bool IsStatic(RootType type) =>
-        type.Runtime is RuntimeKind.Klass or RuntimeKind.Method or RuntimeKind.Field;
+        type.Runtime is RuntimeKind.Klass or RuntimeKind.Method or RuntimeKind.Field or RuntimeKind.InvokeData;
 
     private static bool HasSubject(RootType type) =>
-        type is { Runtime: RuntimeKind.Klass, Subject: not null } or { Runtime: RuntimeKind.Method, Method: not null };
+        type is { Runtime: RuntimeKind.Klass, Subject: not null }
+            or { Runtime: RuntimeKind.Method or RuntimeKind.InvokeData, Method: not null };
 
     /// <summary>
     /// 一颗静态常量的身份。槽的地址（<see cref="IsSlotAddress"/>）按那一格认；常量本身认得出所指（哪个类 / 哪个方法）的按所指认
@@ -652,7 +712,77 @@ public static class StaticJoinPlanner
                         // 存进帧格：读得到这次写的指令之前都算活着，读出来的还是它。
                         if (_types.Frame.ReadersOf(operation) is not { } readers)
                         {
-                            return level != Structure;
+                            if (level == Structure || site.Size <= 0)
+                            {
+                                return false;
+                            }
+
+                            var storeStart = address.Offset;
+                            var storeEnd = storeStart + site.Size;
+                            if (_types.Frame.IsUsable && _types.Frame.IndirectReadersOf(operation) is { } indirectReaders)
+                            {
+                                foreach (var reader in indirectReaders)
+                                {
+                                    if (!_facts.BlockOf(reader, out var rb))
+                                    {
+                                        return false;
+                                    }
+
+                                    if (!subtree.Contains(rb))
+                                    {
+                                        continue;
+                                    }
+
+                                    if (!Reach(at, rb, subtree, region))
+                                    {
+                                        return false;
+                                    }
+
+                                    if (reader.Opcode == MachineOpcode.Load)
+                                    {
+                                        Taint(reader.Outputs, level);
+                                    }
+                                }
+                            }
+
+                            foreach (var readSite in _facts.Sites)
+                            {
+                                if (readSite.IsStore
+                                    || !_facts.BlockOf(readSite.Operation, out var readBlock)
+                                    || !subtree.Contains(readBlock))
+                                {
+                                    continue;
+                                }
+
+                                var readAddr = _facts.Classify(_types.Through(readSite.Address));
+                                var mayRead = false;
+                                if (readAddr.Kind == AddressKind.Frame)
+                                {
+                                    mayRead = readSite.Size <= 0
+                                        || (readAddr.Offset < storeEnd && storeStart < readAddr.Offset + readSite.Size);
+                                }
+                                else if (!_types.Frame.IsUsable
+                                    && readAddr.Kind is not (AddressKind.Image or AddressKind.StackRegion)
+                                    && !(readAddr.Kind == AddressKind.Rooted
+                                        && _types.TypeOf(readAddr.Base).Runtime is not (null or RuntimeKind.ValuePointer)))
+                                {
+                                    mayRead = true;
+                                }
+
+                                if (!mayRead)
+                                {
+                                    continue;
+                                }
+
+                                if (!Reach(at, readBlock, subtree, region))
+                                {
+                                    return false;
+                                }
+
+                                Taint(readSite.Operation.Outputs, level);
+                            }
+
+                            return true;
                         }
 
                         foreach (var reader in readers)
@@ -715,9 +845,10 @@ public static class StaticJoinPlanner
 
                     // 结果随实参而定：按这个类造出来 / 转换出来的对象、查出来的表项；被调方原样交回的那颗还是它自己。
                     var returned = _types.ReturnedArgument(operation) == value;
+                    var returnRegister = _facts.Abi.IntReturnRegister;
                     foreach (var output in operation.Outputs)
                     {
-                        Taint([output], returned && _facts.Method.Values.TryGetValue(output, out var described) && described.Variable == "x0" ? level : Product);
+                        Taint([output], returned && _facts.Method.Values.TryGetValue(output, out var described) && string.Equals(described.Variable, returnRegister, StringComparison.OrdinalIgnoreCase) ? level : Product);
                     }
 
                     // 一起交出去的新对象：正在构造，之后带着它。

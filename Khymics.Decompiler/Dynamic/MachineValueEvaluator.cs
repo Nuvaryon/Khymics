@@ -46,27 +46,29 @@ internal static class MachineValueEvaluator
         var normalized = condition.ToLowerInvariant();
         taken = normalized switch
         {
-            "eq" => zero,
-            "ne" => !zero,
-            "cs" or "hs" => carry,
-            "cc" or "lo" => !carry,
-            "mi" => negative,
-            "pl" => !negative,
-            "vs" => overflow,
-            "vc" => !overflow,
-            "hi" => carry && !zero,
-            "ls" => !carry || zero,
+            "eq" or "e" or "z" => zero,
+            "ne" or "nz" => !zero,
+            "cs" or "hs" or "ae" => carry,
+            "cc" or "lo" or "b" => !carry,
+            "mi" or "s" => negative,
+            "pl" or "ns" => !negative,
+            "vs" or "o" => overflow,
+            "vc" or "no" => !overflow,
+            "hi" or "a" => carry && !zero,
+            "ls" or "be" => !carry || zero,
             "ge" => negative == overflow,
-            "lt" => negative != overflow,
-            "gt" => !zero && negative == overflow,
+            "lt" or "l" => negative != overflow,
+            "gt" or "g" => !zero && negative == overflow,
             "le" => zero || negative != overflow,
             "al" => true,
             "nv" => false,
             _ => false
         };
-        return normalized is "eq" or "ne" or "cs" or "hs"
-            or "cc" or "lo" or "mi" or "pl" or "vs" or "vc" or "hi" or "ls"
-            or "ge" or "lt" or "gt" or "le" or "al" or "nv";
+        return normalized is "eq" or "e" or "z" or "ne" or "nz"
+            or "cs" or "hs" or "ae" or "cc" or "lo" or "b"
+            or "mi" or "s" or "pl" or "ns" or "vs" or "o" or "vc" or "no"
+            or "hi" or "a" or "ls" or "be" or "ge" or "lt" or "l" or "gt" or "g" or "le"
+            or "al" or "nv";
     }
 
     public static bool TryEvaluate(
@@ -88,7 +90,7 @@ internal static class MachineValueEvaluator
         }
 
         inputs = effectiveInputs;
-        var mnemonic = operation.Attributes.GetValueOrDefault("mnemonic", string.Empty);
+        var mnemonic = ResolveMnemonic(operation);
 
         if (operation.Opcode == MachineOpcode.Copy && inputs.Count >= 1)
         {
@@ -96,14 +98,26 @@ internal static class MachineValueEvaluator
             return true;
         }
 
-        if (operation.Opcode is MachineOpcode.Add or MachineOpcode.Address)
+        if (operation.Opcode == MachineOpcode.Address)
+        {
+            if (inputs.Count == 1)
+            {
+                result = EvaluatedValue.Create(inputs[0].Bits, outputWidth, inputs[0].Expression);
+                return true;
+            }
+
+            return Binary(inputs, outputWidth, "+", (left, right) => left + right, out result);
+        }
+
+        if (operation.Opcode == MachineOpcode.Add)
         {
             return Binary(inputs, outputWidth, "+", (left, right) => left + right, out result);
         }
 
-        if (operation.Opcode == MachineOpcode.Subtract)
+        if (operation.Opcode is MachineOpcode.Subtract or MachineOpcode.MultiplySubtract)
         {
-            if (mnemonic is "msub" or "smsubl" or "umsubl")
+            if (mnemonic is "msub" or "smsubl" or "umsubl"
+                || (operation.Opcode == MachineOpcode.MultiplySubtract && inputs.Count >= 3 && mnemonic is not ("mneg" or "smnegl" or "umnegl")))
             {
                 if (inputs.Count < 3)
                 {
@@ -112,7 +126,7 @@ internal static class MachineValueEvaluator
 
                 var product = mnemonic switch
                 {
-                    "smsubl" => unchecked((ulong)(inputs[0].SignedValue * inputs[1].SignedValue)),
+                    "smsubl" => unchecked((ulong)((long)(int)(uint)inputs[0].Bits * (long)(int)(uint)inputs[1].Bits)),
                     "umsubl" => (inputs[0].Bits & 0xFFFF_FFFFUL) * (inputs[1].Bits & 0xFFFF_FFFFUL),
                     _ => inputs[0].Bits * inputs[1].Bits
                 };
@@ -132,7 +146,7 @@ internal static class MachineValueEvaluator
 
                 var product = mnemonic switch
                 {
-                    "smnegl" => unchecked((ulong)(inputs[0].SignedValue * inputs[1].SignedValue)),
+                    "smnegl" => unchecked((ulong)((long)(int)(uint)inputs[0].Bits * (long)(int)(uint)inputs[1].Bits)),
                     "umnegl" => (inputs[0].Bits & 0xFFFF_FFFFUL) * (inputs[1].Bits & 0xFFFF_FFFFUL),
                     _ => inputs[0].Bits * inputs[1].Bits
                 };
@@ -157,7 +171,7 @@ internal static class MachineValueEvaluator
 
                 var product = mnemonic switch
                 {
-                    "smaddl" => unchecked((ulong)(inputs[0].SignedValue * inputs[1].SignedValue)),
+                    "smaddl" => unchecked((ulong)((long)(int)(uint)inputs[0].Bits * (long)(int)(uint)inputs[1].Bits)),
                     "umaddl" => (inputs[0].Bits & 0xFFFF_FFFFUL) * (inputs[1].Bits & 0xFFFF_FFFFUL),
                     _ => inputs[0].Bits * inputs[1].Bits
                 };
@@ -176,7 +190,7 @@ internal static class MachineValueEvaluator
                 }
 
                 var product = mnemonic == "smull"
-                    ? unchecked((ulong)(inputs[0].SignedValue * inputs[1].SignedValue))
+                    ? unchecked((ulong)((long)(int)(uint)inputs[0].Bits * (long)(int)(uint)inputs[1].Bits))
                     : (inputs[0].Bits & 0xFFFF_FFFFUL) * (inputs[1].Bits & 0xFFFF_FFFFUL);
                 result = EvaluatedValue.Create(
                     product,
@@ -268,6 +282,27 @@ internal static class MachineValueEvaluator
             return Shift(operation.Opcode, inputs, outputWidth, out result);
         }
 
+        if (operation.Opcode == MachineOpcode.RotateRight)
+        {
+            if (inputs.Count < 2 || outputWidth <= 0)
+            {
+                return false;
+            }
+
+            var w = outputWidth <= 32 ? 32 : 64;
+            var mask = w == 64 ? ulong.MaxValue : uint.MaxValue;
+            var valueBits = inputs[0].Bits & mask;
+            var amount = (int)(inputs[1].Bits % (ulong)w);
+            var rotated = amount == 0
+                ? valueBits
+                : ((valueBits >> amount) | (valueBits << (w - amount))) & mask;
+            result = EvaluatedValue.Create(
+                rotated,
+                outputWidth,
+                $"ror({inputs[0].Expression},{inputs[1].Expression})");
+            return true;
+        }
+
         if (operation.Opcode is MachineOpcode.SignExtend
             or MachineOpcode.ZeroExtend
             or MachineOpcode.Truncate
@@ -278,13 +313,21 @@ internal static class MachineValueEvaluator
                 return false;
             }
 
-            var sourceWidth = mnemonic switch
-            {
-                "sxtb" or "uxtb" => 8,
-                "sxth" or "uxth" => 16,
-                "sxtw" or "uxtw" => 32,
-                _ => inputs[0].Width
-            };
+            var sourceWidth = operation.Attributes.TryGetValue("source-width", out var srcWidthText)
+                && int.TryParse(
+                    srcWidthText,
+                    System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out var parsedSrcWidth)
+                && EvaluatedValue.IsSupportedWidth(parsedSrcWidth)
+                ? parsedSrcWidth
+                : mnemonic switch
+                {
+                    "sxtb" or "uxtb" => 8,
+                    "sxth" or "uxth" => 16,
+                    "sxtw" or "uxtw" => 32,
+                    _ => inputs[0].Width
+                };
             ulong bits;
             if (operation.Opcode == MachineOpcode.SignExtend)
             {
@@ -425,7 +468,288 @@ internal static class MachineValueEvaluator
             return true;
         }
 
+        if (operation.Opcode is MachineOpcode.FloatAdd
+            or MachineOpcode.FloatSubtract
+            or MachineOpcode.FloatMultiply
+            or MachineOpcode.FloatDivide)
+        {
+            return TryEvaluateFloatBinary(operation, inputs, outputWidth, out result);
+        }
+
+        if (operation.Opcode == MachineOpcode.FloatCompare)
+        {
+            return TryEvaluateFloatCompare(operation, inputs, out result);
+        }
+
+        if (operation.Opcode == MachineOpcode.FloatConvert)
+        {
+            return TryEvaluateFloatConvert(operation, inputs, outputWidth, out result);
+        }
+
         return false;
+    }
+
+    private static bool TryEvaluateFloatBinary(
+        MachineOperation operation,
+        IReadOnlyList<EvaluatedValue> inputs,
+        int outputWidth,
+        out EvaluatedValue result)
+    {
+        result = default;
+        if (inputs.Count < 2)
+        {
+            return false;
+        }
+
+        var fpWidth = ResolveFloatWidth(operation, outputWidth);
+        if (fpWidth is not (32 or 64))
+        {
+            return false;
+        }
+
+        var negateProduct = operation.Opcode == MachineOpcode.FloatMultiply
+            && (string.Equals(operation.Attributes.GetValueOrDefault("family"), "float-nmul", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(ResolveMnemonic(operation), "fnmul", StringComparison.Ordinal));
+        if (fpWidth == 32)
+        {
+            var left = BitConverter.UInt32BitsToSingle(unchecked((uint)inputs[0].Bits));
+            var right = BitConverter.UInt32BitsToSingle(unchecked((uint)inputs[1].Bits));
+            var computed = operation.Opcode switch
+            {
+                MachineOpcode.FloatAdd => left + right,
+                MachineOpcode.FloatSubtract => left - right,
+                MachineOpcode.FloatMultiply => negateProduct ? -(left * right) : left * right,
+                _ => left / right
+            };
+            var symbol = operation.Opcode switch
+            {
+                MachineOpcode.FloatAdd => "+",
+                MachineOpcode.FloatSubtract => "-",
+                MachineOpcode.FloatMultiply => negateProduct ? "*-" : "*",
+                _ => "/"
+            };
+            result = EvaluatedValue.Create(
+                BitConverter.SingleToUInt32Bits(computed),
+                outputWidth,
+                $"f32({inputs[0].Expression}{symbol}{inputs[1].Expression})");
+            return true;
+        }
+
+        var left64 = BitConverter.UInt64BitsToDouble(inputs[0].Bits);
+        var right64 = BitConverter.UInt64BitsToDouble(inputs[1].Bits);
+        var computed64 = operation.Opcode switch
+        {
+            MachineOpcode.FloatAdd => left64 + right64,
+            MachineOpcode.FloatSubtract => left64 - right64,
+            MachineOpcode.FloatMultiply => negateProduct ? -(left64 * right64) : left64 * right64,
+            _ => left64 / right64
+        };
+        var symbol64 = operation.Opcode switch
+        {
+            MachineOpcode.FloatAdd => "+",
+            MachineOpcode.FloatSubtract => "-",
+            MachineOpcode.FloatMultiply => negateProduct ? "*-" : "*",
+            _ => "/"
+        };
+        result = EvaluatedValue.Create(
+            BitConverter.DoubleToUInt64Bits(computed64),
+            outputWidth,
+            $"f64({inputs[0].Expression}{symbol64}{inputs[1].Expression})");
+        return true;
+    }
+
+    private static bool TryEvaluateFloatCompare(
+        MachineOperation operation,
+        IReadOnlyList<EvaluatedValue> inputs,
+        out EvaluatedValue result)
+    {
+        result = default;
+        if (inputs.Count < 2)
+        {
+            return false;
+        }
+
+        var fpWidth = ResolveFloatWidth(operation, inputs[0].Width);
+        if (fpWidth is not (32 or 64))
+        {
+            return false;
+        }
+
+        var left = fpWidth == 32
+            ? BitConverter.UInt32BitsToSingle(unchecked((uint)inputs[0].Bits))
+            : BitConverter.UInt64BitsToDouble(inputs[0].Bits);
+        var right = fpWidth == 32
+            ? BitConverter.UInt32BitsToSingle(unchecked((uint)inputs[1].Bits))
+            : BitConverter.UInt64BitsToDouble(inputs[1].Bits);
+        ulong nzcv;
+        if (double.IsNaN(left) || double.IsNaN(right))
+        {
+            nzcv = 0b0011UL;
+        }
+        else if (left == right)
+        {
+            nzcv = 0b0110UL;
+        }
+        else if (left < right)
+        {
+            nzcv = 0b1000UL;
+        }
+        else
+        {
+            nzcv = 0b0010UL;
+        }
+
+        result = EvaluatedValue.Create(
+            nzcv,
+            4,
+            $"fcmp({inputs[0].Expression},{inputs[1].Expression})");
+        return true;
+    }
+
+    private static bool TryEvaluateFloatConvert(
+        MachineOperation operation,
+        IReadOnlyList<EvaluatedValue> inputs,
+        int outputWidth,
+        out EvaluatedValue result)
+    {
+        result = default;
+        if (inputs.Count < 1)
+        {
+            return false;
+        }
+
+        var mnemonic = ResolveMnemonic(operation);
+        var direction = operation.Attributes.GetValueOrDefault("float-convert-direction", string.Empty);
+        var signedness = operation.Attributes.GetValueOrDefault("float-convert-signedness", string.Empty);
+
+        var isFloatToInt = direction == "float-to-int"
+            || mnemonic.StartsWith("fcvtz", StringComparison.Ordinal)
+            || mnemonic.StartsWith("fcvta", StringComparison.Ordinal)
+            || mnemonic.StartsWith("fcvtm", StringComparison.Ordinal)
+            || mnemonic.StartsWith("fcvtp", StringComparison.Ordinal)
+            || mnemonic.StartsWith("fcvtn", StringComparison.Ordinal)
+            || mnemonic.Contains("2si", StringComparison.Ordinal)
+            || mnemonic.StartsWith("vcvt.s", StringComparison.Ordinal)
+            || mnemonic.StartsWith("vcvt.u", StringComparison.Ordinal)
+            || mnemonic.StartsWith("vcvtr.s", StringComparison.Ordinal)
+            || mnemonic.StartsWith("vcvtr.u", StringComparison.Ordinal);
+        var isIntToFloat = !isFloatToInt && (direction == "int-to-float"
+            || mnemonic is "scvtf" or "ucvtf"
+            || mnemonic.Contains("si2", StringComparison.Ordinal)
+            || mnemonic.StartsWith("vcvt.f32.s", StringComparison.Ordinal)
+            || mnemonic.StartsWith("vcvt.f32.u", StringComparison.Ordinal)
+            || mnemonic.StartsWith("vcvt.f64.s", StringComparison.Ordinal)
+            || mnemonic.StartsWith("vcvt.f64.u", StringComparison.Ordinal));
+        var isUnsigned = signedness == "unsigned"
+            || mnemonic is "ucvtf" or "fcvtzu" or "fcvtau" or "fcvtmu" or "fcvtpu" or "fcvtnu"
+            || mnemonic.Contains(".u32", StringComparison.Ordinal)
+            || mnemonic.Contains(".u64", StringComparison.Ordinal);
+
+        if (isFloatToInt)
+        {
+            var srcFpWidth = ResolveFloatWidth(operation, inputs[0].Width);
+            if (srcFpWidth is not (32 or 64) || outputWidth is not (32 or 64))
+            {
+                return false;
+            }
+
+            var val = srcFpWidth == 32
+                ? BitConverter.UInt32BitsToSingle(unchecked((uint)inputs[0].Bits))
+                : BitConverter.UInt64BitsToDouble(inputs[0].Bits);
+            if (double.IsNaN(val) || double.IsInfinity(val))
+            {
+                return false;
+            }
+
+            var rounded = mnemonic switch
+            {
+                "fcvtas" or "fcvtau" => Math.Round(val, MidpointRounding.AwayFromZero),
+                "fcvtms" or "fcvtmu" => Math.Floor(val),
+                "fcvtps" or "fcvtpu" => Math.Ceiling(val),
+                "fcvtns" or "fcvtnu" => Math.Round(val, MidpointRounding.ToEven),
+                _ => Math.Truncate(val)
+            };
+
+            ulong intBits;
+            if (isUnsigned)
+            {
+                if (rounded < 0 || (outputWidth == 32 ? rounded > uint.MaxValue : rounded >= 18446744073709551616.0))
+                {
+                    return false;
+                }
+
+                intBits = outputWidth == 32 ? (uint)rounded : (ulong)rounded;
+            }
+            else
+            {
+                if (outputWidth == 32
+                    ? (rounded < int.MinValue || rounded > int.MaxValue)
+                    : (rounded < long.MinValue || rounded >= 9223372036854775808.0))
+                {
+                    return false;
+                }
+
+                intBits = outputWidth == 32
+                    ? unchecked((ulong)(uint)(int)rounded)
+                    : unchecked((ulong)(long)rounded);
+            }
+
+            result = EvaluatedValue.Create(intBits, outputWidth, $"f2i({inputs[0].Expression})");
+            return true;
+        }
+
+        if (isIntToFloat)
+        {
+            var dstFpWidth = outputWidth is 32 or 64 ? outputWidth : ResolveFloatWidth(operation, outputWidth);
+            if (dstFpWidth is not (32 or 64))
+            {
+                return false;
+            }
+
+            double asDouble = isUnsigned
+                ? inputs[0].Bits
+                : inputs[0].SignedValue;
+            var floatBits = dstFpWidth == 32
+                ? BitConverter.SingleToUInt32Bits((float)asDouble)
+                : BitConverter.DoubleToUInt64Bits(asDouble);
+            result = EvaluatedValue.Create(floatBits, outputWidth, $"i2f({inputs[0].Expression})");
+            return true;
+        }
+
+        var fromWidth = ResolveFloatWidth(operation, inputs[0].Width);
+        if (fromWidth is not (32 or 64) || outputWidth is not (32 or 64))
+        {
+            return false;
+        }
+
+        if (fromWidth == outputWidth)
+        {
+            result = EvaluatedValue.Create(inputs[0].Bits, outputWidth, $"fcvt({inputs[0].Expression})");
+            return true;
+        }
+
+        var convertedBits = fromWidth == 32
+            ? BitConverter.DoubleToUInt64Bits(BitConverter.UInt32BitsToSingle(unchecked((uint)inputs[0].Bits)))
+            : BitConverter.SingleToUInt32Bits((float)BitConverter.UInt64BitsToDouble(inputs[0].Bits));
+        result = EvaluatedValue.Create(convertedBits, outputWidth, $"fcvt({inputs[0].Expression})");
+        return true;
+    }
+
+    internal static string ResolveMnemonic(MachineOperation operation) =>
+        operation.Attributes.TryGetValue("mnemonic", out var attr) && !string.IsNullOrWhiteSpace(attr)
+            ? attr.ToLowerInvariant()
+            : (operation.Mnemonic ?? string.Empty).ToLowerInvariant();
+
+    private static int ResolveFloatWidth(MachineOperation operation, int fallbackWidth)
+    {
+        if (operation.Attributes.TryGetValue("fp-source-width", out var widthText)
+            && int.TryParse(widthText, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var parsed)
+            && parsed is 32 or 64)
+        {
+            return parsed;
+        }
+
+        return fallbackWidth;
     }
 
     public static bool TryEvaluateFlags(
@@ -527,12 +851,14 @@ internal static class MachineValueEvaluator
             return false;
         }
 
-        var amount = (int)(inputs[1].Bits % (ulong)inputs[0].Width);
+        var normalizedLeft = EvaluatedValue.Create(inputs[0].Bits, width, inputs[0].Expression);
+        var shiftDomain = width <= 32 ? 32 : 64;
+        var amount = (int)(inputs[1].Bits % (ulong)shiftDomain);
         var value = opcode switch
         {
-            MachineOpcode.ShiftLeft => inputs[0].Bits << amount,
-            MachineOpcode.LogicalShiftRight => inputs[0].Bits >> amount,
-            _ => unchecked((ulong)(inputs[0].SignedValue >> amount))
+            MachineOpcode.ShiftLeft => normalizedLeft.Bits << amount,
+            MachineOpcode.LogicalShiftRight => normalizedLeft.Bits >> amount,
+            _ => unchecked((ulong)(normalizedLeft.SignedValue >> amount))
         };
         var symbol = opcode == MachineOpcode.ShiftLeft ? "<<" : ">>";
         result = EvaluatedValue.Create(
@@ -607,6 +933,12 @@ internal static class MachineValueEvaluator
             carry = false;
             overflow = false;
         }
+        else if (comparison == "xor")
+        {
+            arithmetic = left ^ right;
+            carry = false;
+            overflow = false;
+        }
         else
         {
             arithmetic = (left - right) & mask;
@@ -657,68 +989,14 @@ internal static class MachineValueEvaluator
         out EvaluatedValue output)
     {
         output = input;
-        var amount = modifier.Amount;
-        if (amount < 0 || amount >= 64)
+        if (!modifier.TryEvaluate(input.Bits, input.Width, out var bits, out var targetWidth))
         {
             return false;
         }
-
-        var width = input.Width;
-        ulong bits;
-        switch (modifier.Kind)
+        if (modifier.Kind != OperandShiftKind.None)
         {
-            case OperandShiftKind.None:
-                return true;
-            case OperandShiftKind.Lsl:
-                bits = input.Bits << amount;
-                break;
-            case OperandShiftKind.Lsr:
-                bits = input.Bits >> amount;
-                break;
-            case OperandShiftKind.Asr:
-                bits = unchecked((ulong)(input.SignedValue >> amount));
-                break;
-            case OperandShiftKind.Ror:
-                var rot = amount % width;
-                bits = rot == 0
-                    ? input.Bits
-                    : (input.Bits >> rot) | (input.Bits << (width - rot));
-                break;
-            case OperandShiftKind.Uxtb:
-                bits = (input.Bits & 0xFFUL) << amount;
-                break;
-            case OperandShiftKind.Uxth:
-                bits = (input.Bits & 0xFFFFUL) << amount;
-                break;
-            case OperandShiftKind.Uxtw:
-                bits = (input.Bits & 0xFFFF_FFFFUL) << amount;
-                break;
-            case OperandShiftKind.Uxtx:
-                bits = input.Bits << amount;
-                break;
-            case OperandShiftKind.Sxtb:
-                bits = unchecked((ulong)(long)(sbyte)(byte)input.Bits) << amount;
-                break;
-            case OperandShiftKind.Sxth:
-                bits = unchecked((ulong)(long)(short)(ushort)input.Bits) << amount;
-                break;
-            case OperandShiftKind.Sxtw:
-                bits = unchecked((ulong)(long)(int)(uint)input.Bits) << amount;
-                break;
-            case OperandShiftKind.Sxtx:
-                bits = unchecked((ulong)input.SignedValue) << amount;
-                break;
-            default:
-                return false;
+            output = EvaluatedValue.Create(bits, targetWidth, $"{modifier.Kind.ToString().ToLowerInvariant()}({input.Expression},{modifier.Amount})");
         }
-
-        var targetWidth = modifier.Kind is OperandShiftKind.Uxtb or OperandShiftKind.Uxth
-            or OperandShiftKind.Uxtw or OperandShiftKind.Uxtx
-            or OperandShiftKind.Sxtb or OperandShiftKind.Sxth
-            or OperandShiftKind.Sxtw or OperandShiftKind.Sxtx
-            ? Math.Max(width, 64)
-            : width;
-        output = EvaluatedValue.Create(bits, targetWidth, $"{modifier.Kind.ToString().ToLowerInvariant()}({input.Expression},{amount})");
         return true;
     }
 

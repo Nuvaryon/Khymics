@@ -60,6 +60,8 @@ public static class SafeNumerics
             case ulong ul when ul <= long.MaxValue: value = (long)ul; return true;
             case char c: value = c; return true;
             case bool flag: value = flag ? 1L : 0L; return true;
+            case nint ni: value = ni; return true;
+            case nuint nui when nui <= long.MaxValue: value = (long)nui; return true;
             default:
                 value = 0;
                 return false;

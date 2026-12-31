@@ -24,13 +24,86 @@ public sealed record ScriptMethodRecord(
     /// <summary>合成的泛型实例的方法实参（Il2CppType 下标），代换形参里的 MVAR。</summary>
     public ImmutableArray<int> MethodArguments { get; init; } = [];
 
+    /// <summary><see cref="Name"/> 中类型名与方法名分隔符 <c>$$</c> 的精确起始下标（消除 <c>$</c> 结尾类型或 <c>$</c> 开头方法的 <c>$$$</c> 歧义）。</summary>
+    public int? SeparatorIndex { get; init; }
+
+    public static bool TrySplitTypeAndMethod(
+        string? fullName,
+        out string typeName,
+        out string methodName,
+        int? separatorIndex = null,
+        Func<string, bool>? typeExists = null)
+    {
+        if (string.IsNullOrEmpty(fullName))
+        {
+            typeName = string.Empty;
+            methodName = string.Empty;
+            return false;
+        }
+
+        if (separatorIndex is { } explicitIndex
+            && explicitIndex >= 0
+            && explicitIndex + 2 <= fullName.Length
+            && fullName[explicitIndex] == '$'
+            && fullName[explicitIndex + 1] == '$')
+        {
+            typeName = fullName[..explicitIndex];
+            methodName = fullName[(explicitIndex + 2)..];
+            return true;
+        }
+
+        var last = fullName.LastIndexOf("$$", StringComparison.Ordinal);
+        if (last < 0)
+        {
+            typeName = string.Empty;
+            methodName = fullName;
+            return false;
+        }
+
+        var runStart = last;
+        while (runStart > 0 && fullName[runStart - 1] == '$')
+        {
+            runStart--;
+        }
+
+        var chosen = last;
+        if (last > runStart)
+        {
+            var minSplit = Math.Max(runStart, 1);
+            if (minSplit <= last)
+            {
+                if (typeExists is not null)
+                {
+                    var matched = -1;
+                    for (var pos = minSplit; pos <= last; pos++)
+                    {
+                        if (typeExists(fullName[..pos]))
+                        {
+                            matched = pos;
+                            break;
+                        }
+                    }
+
+                    chosen = matched >= 0 ? matched : minSplit;
+                }
+                else
+                {
+                    chosen = minSplit;
+                }
+            }
+        }
+
+        typeName = fullName[..chosen];
+        methodName = fullName[(chosen + 2)..];
+        return true;
+    }
+
     public MethodKey Method
     {
         get
         {
-            var separator = Name.LastIndexOf("$$", StringComparison.Ordinal);
-            var owner = separator < 0 ? "<global>" : Name[..separator];
-            var method = separator < 0 ? Name : Name[(separator + 2)..];
+            var hasSeparator = TrySplitTypeAndMethod(Name, out var rawOwner, out var method, SeparatorIndex);
+            var owner = !hasSeparator || rawOwner.Length == 0 ? "<global>" : rawOwner;
             // 命名空间与类型名之间是尖括号外的最后一个点：`System.Collections.Generic.List<Outer.Inner>` 的实参里也有点。
             var namespaceSeparator = LastTopLevelDot(owner);
             var @namespace = namespaceSeparator < 0
@@ -94,7 +167,7 @@ public static class ScriptMethodCatalog
         ReadArray(path, "ScriptString", ParseString);
 
     public static ImmutableArray<MethodBoundary> BuildBoundaries(
-        ElfImage image,
+        IBinaryImage image,
         IEnumerable<ScriptMethodRecord> records,
         int maximumMethodBytes = 64 * 1024)
     {
@@ -105,7 +178,8 @@ public static class ScriptMethodCatalog
             throw new ArgumentOutOfRangeException(nameof(maximumMethodBytes));
         }
 
-        var executable = image.LoadSegments.Where(segment => segment.IsExecutable).ToArray();
+        var alignment = (ulong)TargetAbiSpec.InstructionAlignmentFor(image.Architecture);
+        var executable = image.ExecutableMemoryRanges;
         var addresses = records
             .Select(record => record.Address)
             .Where(address => executable.Any(segment =>
@@ -126,8 +200,9 @@ public static class ScriptMethodCatalog
             var capped = Math.Min(
                 next,
                 checked(start + (ulong)maximumMethodBytes));
-            var size = (capped - start) & ~3UL;
-            if (size >= 4)
+            var rawSize = capped - start;
+            var size = alignment <= 1 ? rawSize : (rawSize / alignment) * alignment;
+            if (size >= alignment)
             {
                 result.Add(new MethodBoundary(start, checked(start + size)));
             }

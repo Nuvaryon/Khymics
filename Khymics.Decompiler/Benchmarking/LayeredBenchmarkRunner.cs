@@ -140,12 +140,8 @@ public sealed class LayeredBenchmarkRunner
                 "MaximumMethodBytes 至少为 4。");
         }
 
-        var image = ElfImage.Load(configuration.ElfPath);
-        if (image.Machine != ElfMachine.AArch64)
-        {
-            throw new NotSupportedException(
-                $"{configuration.Game} 不是 AArch64 ELF。");
-        }
+        var image = BinaryImageLoader.Load(configuration.ElfPath);
+        using var target = BinaryTargetFactory.Create(image);
 
         var globalMetadata = GlobalMetadata.Load(configuration.MetadataPath);
         var facts = new FactDb();
@@ -164,10 +160,16 @@ public sealed class LayeredBenchmarkRunner
             profileFacts,
             scriptMethods,
             scriptStrings,
-            codec);
+            codec,
+            target.AbiSpec);
         if (profileEvaluation.SourceProfile is not null)
         {
             facts = profileFacts;
+        }
+        if (target.Decoder is null)
+        {
+            throw new NotSupportedException(
+                target.UnsupportedIsaReason ?? $"{configuration.Game} ({image.Format}/{image.Architecture}) 暂不支持原生反汇编。");
         }
         var helperBindings = LoadRuntimeHelperBindings(
             configuration,
@@ -198,7 +200,11 @@ public sealed class LayeredBenchmarkRunner
         // 后支配关系随之失效；不喂这份事实，含隐式检查的方法一律结构化不了。
         var graphOptions = new ControlFlowGraphOptions
         {
-            NoReturnTargets = NoReturnAnalysis.FromEhFrame(image).Addresses
+            NoReturnTargets = NoReturnAnalysis.FromImage(
+                image,
+                target.Decoder,
+                target.ExceptionRegionProvider,
+                target.UnwindReader).Addresses
         };
         var selected = catalog
             .Where(record => record.Address != 0)
@@ -221,23 +227,26 @@ public sealed class LayeredBenchmarkRunner
             .ToHashSet();
         knownCallTargets.UnionWith(helperBindings.Addresses);
 
-        var runtimeLayout = Il2CppRuntimeLayout.FromProfile(profileEvaluation.SourceProfile);
-        if (runtimeLayout is not null)
-        {
-            runtimeLayout = runtimeLayout with { PointerSize = image.PointerSize };
-        }
+        var runtimeLayout = Il2CppRuntimeLayout.FromProfile(
+            profileEvaluation.SourceProfile,
+            image.PointerSize,
+            target.Abi);
 
         var adapters = new FactDbSemanticAdapters(
             facts,
             stringLiterals: index =>
                 MetadataFactProviders.StringLiteral(globalMetadata, index),
             gotTargets: slot =>
-                image.TryGetRelocationTarget(slot, out var target) ? target : null,
-            runtimeLayout: runtimeLayout);
+                image.TryGetRelocationTarget(slot, out var targetAddr) ? targetAddr : null,
+            runtimeLayout: runtimeLayout,
+            abiDescriptor: TargetAbiDescriptor.For(target.Abi),
+            abiClassifier: target.AbiClassifier,
+            instructionDecoder: target.Decoder);
         var typeModel = new ScriptSignatureTypeModel(
             facts,
             adapters,
-            scriptMethods);
+            scriptMethods,
+            target.AbiSpec);
         var resolvers = adapters.ResolverSet with
         {
             Calls = new ScriptCallTargetResolver(
@@ -246,14 +255,18 @@ public sealed class LayeredBenchmarkRunner
                 new ElfPltMathCallResolver(
                     ElfPltSymbols.FromImage(image),
                     adapters,
-                    LibmMathBindings.UnityMathfFrom(scriptMethods)),
+                    LibmMathBindings.UnityMathfFrom(scriptMethods),
+                    target.AbiSpec),
                 ScriptBranchThunks.FromImage(image, scriptMethods),
-                new ScriptMethodClones(image, scriptMethods, address => helperBindings.TryGetFact(address, out _, out _))),
-            Constants = new ElfConstantMemoryReader(image)
+                target.CreateMethodCloneRecognizer(
+                    scriptMethods,
+                    address => helperBindings.TryGetFact(address, out _, out _)),
+                image: image,
+                abiSpec: target.AbiSpec),
+            Constants = target.ConstantMemoryReader
         };
-        using var decoder = new CapstoneArm64Decoder();
         var pipeline = new DecompilerPipeline(
-            new Arm64MachineAnalysisStage(decoder),
+            new Arm64MachineAnalysisStage(target.Decoder),
             new DefaultSsaAnalysisStage(),
             new DefaultSemanticAnalysisStage(
                 typeModel,
@@ -306,7 +319,7 @@ public sealed class LayeredBenchmarkRunner
                     record.Method,
                     record.Address,
                     bytes,
-                    TargetAbi.Aapcs64,
+                    target.Abi,
                     new Arm64AnalysisContext(
                         boundaryMap,
                         graphOptions,
@@ -432,10 +445,11 @@ public sealed class LayeredBenchmarkRunner
                 globalMetadata.Version,
                 string.Empty);
 
+        var tablesValidated = CountValidatedTables(globalMetadata);
         var metadataMetrics = new MetadataRecoveryMetrics(
             configuration.Game,
             globalMetadata.Tables.Length,
-            globalMetadata.Tables.Length,
+            tablesValidated,
             facts.Types.Count,
             facts.Methods.Count,
             facts.Fields.Count,
@@ -491,12 +505,13 @@ public sealed class LayeredBenchmarkRunner
 
     private static ProfileEvaluation EvaluateProfile(
         BenchmarkGameConfiguration configuration,
-        ElfImage image,
+        IBinaryImage image,
         GlobalMetadata metadata,
         FactDb facts,
         IReadOnlyList<ScriptMethodRecord> scriptMethods,
         IReadOnlyList<ScriptStringRecord> scriptStrings,
-        IMetadataCodec? codec = null)
+        IMetadataCodec? codec = null,
+        TargetAbiSpec? abiSpec = null)
     {
         var hasProfileFile = !string.IsNullOrWhiteSpace(
             configuration.SourceProfilePath);
@@ -574,8 +589,9 @@ public sealed class LayeredBenchmarkRunner
                 null,
                 false);
         }
+        var targetSpec = abiSpec ?? TargetAbiSpec.From(image.Format, image.Architecture, image.IsLittleEndian);
         var exactSource = profile.MetadataVersion == metadata.Version;
-        profile = PortableRegistrationLayout.Attach(profile);
+        profile = PortableRegistrationLayout.Attach(profile, targetSpec);
 
         try
         {
@@ -584,7 +600,8 @@ public sealed class LayeredBenchmarkRunner
                 profile,
                 exactSource
                     ? EvidenceConfidence.Fact
-                    : EvidenceConfidence.Candidate);
+                    : EvidenceConfidence.Candidate,
+                targetSpec.DataModel);
             ProvenFact<CodeRegistration> code;
             ProvenFact<MetadataRegistration> registration;
             if (configuration.CodeRegistrationAddress is { } codeAddress
@@ -680,8 +697,7 @@ public sealed class LayeredBenchmarkRunner
                     registration,
                     facts,
                     codec,
-                    CompiledLayoutLookup.SizeOf(profile.CompiledLayouts, "Il2CppFieldRef")
-                        ?? MetadataUsageSlotScanner.Il2CppFieldRefEntrySize);
+                    MetadataUsageSlotScanner.ResolveFieldRefEntrySize(metadata));
                 // GenericMethod 槽存的是 methodSpec 下标，TypeInfo/Type 槽存的是
                 // Il2CppType 表下标；都要先解表才能落到名字。
                 _ = MethodSpecBinder.Bind(image, registration, facts);
@@ -689,8 +705,7 @@ public sealed class LayeredBenchmarkRunner
                 _ = GenericInstBinder.Bind(image, registration, facts);
                 _ = InstanceFieldLayoutBinder.Bind(
                     facts,
-                    image.PointerSize,
-                    image.PointerSize * 2);
+                    targetSpec);
                 _ = RgctxBinder.Bind(image, facts, profile);
             }
             var acceptedPointers = valid ? checkedPointers : Math.Max(
@@ -767,7 +782,7 @@ public sealed class LayeredBenchmarkRunner
     internal static HelperAddressBindingTable LoadRuntimeHelperBindings(
         BenchmarkGameConfiguration configuration,
         SourceProfileBundle? profile,
-        ElfImage image)
+        IBinaryImage image)
     {
         if (string.IsNullOrWhiteSpace(configuration.RuntimeFactEvidencePath))
         {
@@ -823,9 +838,7 @@ public sealed class LayeredBenchmarkRunner
 
             if (!IsSha256(fact.ConfigHash)
                 || !IsSha256(fact.StabilityFingerprint)
-                || !image.LoadSegments.Any(segment =>
-                    segment.IsExecutable
-                    && segment.ContainsMemoryAddress(fact.EntryAddress)))
+                || !image.IsExecutableVirtualAddress(fact.EntryAddress))
             {
                 throw new InvalidDataException(
                     $"运行时事实 {fact.RuleId} 的配置、摘要或入口地址无效。");
@@ -1063,7 +1076,7 @@ public sealed class LayeredBenchmarkRunner
     private static (int Total, int Resolved) CallMetrics(
         MachineMethod method,
         IReadOnlySet<ulong> knownTargets,
-        ElfImage image)
+        IBinaryImage image)
     {
         _ = image;
         var calls = method.Blocks.Values
@@ -1195,6 +1208,42 @@ public sealed class LayeredBenchmarkRunner
                 yield return nested;
             }
         }
+    }
+
+    internal static int CountValidatedTables(GlobalMetadata metadata)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        var dataLength = (long)metadata.Data.Length;
+        var memberReaderOk = MetadataMemberReader.TryRead(metadata, out _, out _);
+        var validated = 0;
+        foreach (var table in metadata.Tables)
+        {
+            var inBounds = table.Offset >= 0
+                && table.Size >= 0
+                && (long)table.Offset + table.Size <= dataLength;
+            if (!inBounds)
+            {
+                continue;
+            }
+
+            if (!table.ExtraFields.IsDefaultOrEmpty
+                && (table.ExtraFields[0] < 0
+                    || (table.Size == 0 && table.ExtraFields[0] != 0)
+                    || table.ExtraFields[0] > table.Size))
+            {
+                continue;
+            }
+
+            if (!memberReaderOk
+                && table.Name is "typeDefinitions" or "methods" or "fields" or "parameters" or "images" or "assemblies")
+            {
+                continue;
+            }
+
+            validated++;
+        }
+
+        return validated;
     }
 
     private static bool TryHex(string value, out ulong result)

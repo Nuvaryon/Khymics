@@ -88,11 +88,57 @@ public sealed record Il2CppRuntimeLayout(
     /// </summary>
     public RuntimeStructureModel? Structures { get; init; }
 
-    public static Il2CppRuntimeLayout? FromProfile(SourceProfileBundle? profile)
+    internal string? AsyncDelegateProfile { get; init; }
+
+    // 只有两个外联声明与线程池的实参协议都匹配时，才能依据调用方识别无符号的转发入口。
+    internal static string? AsyncDelegateProfileOf(SourceProfileBundle profile)
+    {
+        bool Matches(string name, string signature) => profile.Helper?.Helpers?.Any(helper =>
+            helper.Name == name && !helper.IsInline && !helper.IsNoReturn
+            && helper.ImplementationPaths is { Count: > 0 }
+            && string.Concat(helper.Declaration.Where(c => !char.IsWhiteSpace(c))) == signature) == true;
+        return Matches("il2cpp_codegen_delegate_begin_invoke",
+            "Il2CppAsyncResult*il2cpp_codegen_delegate_begin_invoke(RuntimeDelegate*delegate,void**params,RuntimeDelegate*asyncCallback,RuntimeObject*state);")
+            && Matches("il2cpp_codegen_delegate_end_invoke",
+                "RuntimeObject*il2cpp_codegen_delegate_end_invoke(Il2CppAsyncResult*asyncResult,void**out_args);")
+            ? profile.ContentHash : null;
+    }
+
+    public static Il2CppRuntimeLayout? FromProfile(SourceProfileBundle? profile) =>
+        FromProfile(
+            profile,
+            profile?.DataModel == TargetDataModel.ILP32 ? 4L : 8L,
+            abi: null);
+
+    public static Il2CppRuntimeLayout? FromProfile(
+        SourceProfileBundle? profile,
+        long pointerSize,
+        TargetAbi? abi = null)
     {
         if (profile is null)
         {
             return null;
+        }
+
+        var targetModel = abi?.DataModel
+            ?? (pointerSize == 4 ? TargetDataModel.ILP32 : profile.DataModel ?? TargetDataModel.LP64);
+        var profileModel = profile.DataModel ?? TargetDataModel.LP64;
+        if ((profile.Layout?.Structs.Count ?? 0) > 0 || (profile.Registration?.Structs.Count ?? 0) > 0)
+        {
+            if (abi is not null)
+            {
+                var spec = abi.ToSpec();
+                if (!PortableRegistrationLayout.MatchesAbi(profile, spec))
+                {
+                    profile = PortableRegistrationLayout.Attach(profile, spec);
+                }
+            }
+            else if (profileModel != targetModel)
+            {
+                profile = PortableRegistrationLayout.Attach(
+                    profile,
+                    TargetAbiSpec.ForPointerSize(checked((int)pointerSize)));
+            }
         }
 
         var klass = CompiledLayoutLookup.Find(profile.CompiledLayouts, "Il2CppClass");
@@ -173,7 +219,7 @@ public sealed record Il2CppRuntimeLayout(
             byvalArg = checked((long)byval);
         }
 
-        long? typeValuetype = TypeValuetypeOffset(profile, 8);
+        long? typeValuetype = TypeValuetypeOffset(profile, pointerSize);
 
         long? classFields = null;
         if (CompiledLayoutLookup.TryOffset(klass, "fields", out var fieldsOffset)
@@ -273,9 +319,10 @@ public sealed record Il2CppRuntimeLayout(
 
         return new Il2CppRuntimeLayout(
             checked((long)staticFields),
-            InterfaceDispatchLayout.FromProfile(profile, klass),
+            InterfaceDispatchLayout.FromProfile(profile, klass, pointerSize),
             methodInfoKlass,
             classRgctx,
+            PointerSize: pointerSize,
             DelegateInvoke: DelegateInvokeLayout.FromProfile(profile),
             ObjectHeaderSize: objectHeader,
             CastClass: castClass,
@@ -303,7 +350,8 @@ public sealed record Il2CppRuntimeLayout(
             ClassElementSize: classElementSize,
             FieldInfoParent: fieldInfoParent)
         {
-            Structures = RuntimeStructureModel.FromProfile(profile)
+            Structures = RuntimeStructureModel.FromProfile(profile, pointerSize, targetModel),
+            AsyncDelegateProfile = AsyncDelegateProfileOf(profile)
         };
     }
 
@@ -432,14 +480,27 @@ public sealed record Il2CppRuntimeLayout(
             || string.Equals(assemblyName, "netstandard", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
-    /// <c>Il2CppType</c> 打包字的位移。2020–6000 源码都是
-    /// <c>attrs:16 | type:8 | num_mods:5 | byref | pinned | valuetype</c>
-    /// 叠在 data 指针后面；clang 探针有时只记下 <c>attrs</c>、有时整表是空的
-    /// （6000 的 <c>il2_cpp_type.fields</c>）。valuetype 位仍在这个字的 MSB。
+    /// 2020.x 的 <c>Il2CppType</c> 用 6 位表示 num_mods，最高位为 pinned。
+    /// 2021.1 起 num_mods 缩为 5 位，最高位才是 valuetype。两者可能共用 metadata v27。
     /// </summary>
     private static long? TypeValuetypeOffset(SourceProfileBundle profile, long pointerSize)
     {
         var il2CppType = CompiledLayoutLookup.Find(profile.CompiledLayouts, "Il2CppType");
+        var fields = profile.Layout?.Structs.FirstOrDefault(item => item.Name == "Il2CppType")?.Fields;
+        if (fields?.Any(field => field is { Name: "num_mods", BitWidth: 6 }) == true)
+        {
+            return null;
+        }
+
+        // 精简探针可能只保留 attrs 或结构大小。没有明确的位域声明时，先确认版本支持这一位。
+        if (fields?.Any(field => field.Name == "valuetype") != true
+            && !CompiledLayoutLookup.TryOffset(il2CppType, "valuetype", out _)
+            && (!UnityVersionComparer.IsVersion(profile.UnityVersion)
+                || UnityVersionComparer.Instance.Compare(profile.UnityVersion, "2021.1.0") < 0))
+        {
+            return null;
+        }
+
         foreach (var name in new[] { "valuetype", "pinned", "byref", "attrs", "type", "num_mods" })
         {
             if (CompiledLayoutLookup.TryOffset(il2CppType, name, out var offset)
@@ -583,10 +644,11 @@ public sealed record InterfaceDispatchLayout(
 {
     public static InterfaceDispatchLayout? FromProfile(
         SourceProfileBundle profile,
-        ClangTypeLayout? klass)
+        ClangTypeLayout? klass,
+        long pointerSize = 8)
     {
         // Unity 2020–6000.5 使用 interfaceOffsets (Il2CppRuntimeInterfaceOffsetPair*)；
-        // Unity 6000.6 (v108) 合并为 interfaces (Il2CppRuntimeInterfaceData*)，前 interface_offsets_count 项仍保持完全相同的热派发布局（interfaceType@0, offset@8, stride=16）。
+        // Unity 6000.6 (v108) 合并为 interfaces (Il2CppRuntimeInterfaceData*)，前 interface_offsets_count 项仍保持完全相同的热派发布局（interfaceType@0, offset@pointerSize, stride=pointerSize*2）。
         var hasOffsets = CompiledLayoutLookup.TryOffset(klass, "interfaceOffsets", out var offsets)
             || CompiledLayoutLookup.TryOffset(klass, "interfaces", out offsets);
         if (!CompiledLayoutLookup.TryOffset(klass, "interface_offsets_count", out var count)
@@ -596,7 +658,7 @@ public sealed record InterfaceDispatchLayout(
             return null;
         }
 
-        // 快路径循环按 pair 宽度步进；宽度取 pair/data 类型的实测大小，认不出就按两个指针字段推。
+        // 快路径循环按 pair 宽度步进；宽度取 pair/data 类型的实测大小，认不出就按第二个字段偏移 + pointerSize 推。
         var pair = CompiledLayoutLookup.Find(profile.CompiledLayouts, "Il2CppRuntimeInterfaceOffsetPair")
             ?? CompiledLayoutLookup.Find(profile.CompiledLayouts, "Il2CppRuntimeInterfaceData");
         long pairSize;
@@ -609,7 +671,7 @@ public sealed record InterfaceDispatchLayout(
         {
             // pair = { Il2CppClass* interfaceType; int32_t offset; }，指针 + 4 字节偏移，
             // 对齐后元素宽度按「第二个字段偏移 + 指针域宽」推不出来就放弃。
-            pairSize = checked((long)secondField + 8);
+            pairSize = checked((long)secondField + pointerSize);
         }
         else
         {
@@ -624,5 +686,50 @@ public sealed record InterfaceDispatchLayout(
 
         return new InterfaceDispatchLayout(
             checked((long)count), checked((long)offsets), checked((long)vtable), pairSize);
+    }
+}
+
+/// <summary>
+/// 完全共享泛型（FGS）协议描述符：统一汇总当前 Unity 版本画像（2020–6000.6）与目标 ABI（ARM64/x64/ARM32）的 FGS 协议布局，
+/// 消除各语义 pass 各自零散推算位移或硬编码魔数的耦合。
+/// </summary>
+public sealed record FgsProtocolDescriptor(
+    long PointerSize,
+    long ObjectHeaderSize,
+    long? StackSlotSizeOffset,
+    long? InstanceSizeOffset,
+    long? ValueTypeWordOffset,
+    ulong ValueTypeBitMask,
+    long? ElementSizeOffset,
+    long? MethodInfoKlassOffset,
+    long? ClassRgctxDataOffset,
+    long? MethodInfoRgctxDataOffset,
+    bool HasInvokerReturnPointer,
+    bool UsesTwoStepConstrainedCall,
+    bool HasFieldOffsetRgctx)
+{
+    /// <summary>从已量出的 <see cref="Il2CppRuntimeLayout"/> 构造 FGS 协议描述符。</summary>
+    public static FgsProtocolDescriptor FromLayout(Il2CppRuntimeLayout layout, int metadataVersion = 0)
+    {
+        ArgumentNullException.ThrowIfNull(layout);
+        // Unity 2021.1+（md27+）把 valuetype 放在 Il2CppType bitfield 字的最高位（bit 31，有符号 < 0）；
+        // Unity 6000.5+（md107+）引入两步式 constrained_call_data；6000.6（md108）引入 RGCTX FieldOffset。
+        var usesTwoStepConstrained = metadataVersion >= 107;
+        var hasFieldOffsetRgctx = metadataVersion >= 108;
+        var hasInvokerReturn = layout.MethodInfoInvoke?.HasReturnPointer ?? false;
+        return new FgsProtocolDescriptor(
+            PointerSize: layout.PointerSize,
+            ObjectHeaderSize: layout.ObjectHeaderSize ?? (layout.PointerSize * 2),
+            StackSlotSizeOffset: layout.StackSlotSize,
+            InstanceSizeOffset: layout.InstanceSize,
+            ValueTypeWordOffset: layout.TypeValuetype,
+            ValueTypeBitMask: 0x8000_0000UL,
+            ElementSizeOffset: layout.ClassElementSize,
+            MethodInfoKlassOffset: layout.MethodInfoKlass,
+            ClassRgctxDataOffset: layout.ClassRgctxData,
+            MethodInfoRgctxDataOffset: layout.MethodInfoRgctxData,
+            HasInvokerReturnPointer: hasInvokerReturn,
+            UsesTwoStepConstrainedCall: usesTwoStepConstrained,
+            HasFieldOffsetRgctx: hasFieldOffsetRgctx);
     }
 }

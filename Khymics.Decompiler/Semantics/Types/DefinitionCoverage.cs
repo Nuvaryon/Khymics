@@ -1,4 +1,3 @@
-using System.Collections;
 using Khymics.Decompiler.Ir;
 
 namespace Khymics.Decompiler.Semantics;
@@ -16,6 +15,17 @@ internal static class DefinitionCoverage
 {
     public static HashSet<int> Uncovered(SemanticMethod method)
     {
+        ArgumentNullException.ThrowIfNull(method);
+        var result = new HashSet<int>();
+        UncoveredCore(method, result, out _);
+        return result;
+    }
+
+    private static void UncoveredCore(
+        SemanticMethod method,
+        HashSet<int> result,
+        out HashSet<int> externalExposed)
+    {
         // 定理：某局部 L 只有在「某块中存在位于 L 首次定义之前的读（上暴露读）」时，才可能落入 Uncovered。
         // 全在单块内先定后读的局部（巨型初始化方法里占 99%）不可能未覆盖，不必进入跨块位集数据流。
         var allDefined = new HashSet<int>();
@@ -28,23 +38,7 @@ internal static class DefinitionCoverage
             List<int>? exposedHere = null;
             foreach (var statement in block.Statements)
             {
-                foreach (var root in Uses(statement))
-                {
-                    foreach (var local in SemanticExpressionWalk.All(root).OfType<SemanticExpression.Local>())
-                    {
-                        if (!definedHere.Contains(local.Id))
-                        {
-                            exposedReads.Add(local.Id);
-                            (exposedHere ??= []).Add(local.Id);
-                        }
-                    }
-                }
-
-                if (statement is SemanticStatement.Assign { Target: SemanticExpression.Local target })
-                {
-                    allDefined.Add(target.Id);
-                    definedHere.Add(target.Id);
-                }
+                CollectStatementCoverage(statement, definedHere, allDefined, exposedReads, ref exposedHere, result);
             }
 
             if (definedHere.Count > 0)
@@ -58,6 +52,9 @@ internal static class DefinitionCoverage
             }
         }
 
+        externalExposed = new HashSet<int>(exposedReads);
+        externalExposed.ExceptWith(allDefined);
+
         var defined = new Dictionary<int, int>();
         var indexToLocal = new List<int>();
         foreach (var id in exposedReads)
@@ -69,10 +66,9 @@ internal static class DefinitionCoverage
             }
         }
 
-        var result = new HashSet<int>();
         if (defined.Count == 0 || method.Blocks.Count == 0)
         {
-            return result;
+            return;
         }
 
         var words = (defined.Count + 63) / 64;
@@ -258,8 +254,111 @@ internal static class DefinitionCoverage
                 }
             }
         }
+    }
 
-        return result;
+    private static void CollectStatementCoverage(
+        SemanticStatement statement,
+        HashSet<int> definedHere,
+        HashSet<int> allDefined,
+        HashSet<int> exposedReads,
+        ref List<int>? exposedHere,
+        HashSet<int> result)
+    {
+        foreach (var root in Uses(statement))
+        {
+            foreach (var expr in WalkOutsideLambdas(root))
+            {
+                switch (expr)
+                {
+                    case SemanticExpression.Local local:
+                        if (!definedHere.Contains(local.Id))
+                        {
+                            exposedReads.Add(local.Id);
+                            (exposedHere ??= []).Add(local.Id);
+                        }
+
+                        break;
+                    case SemanticExpression.Lambda lambda:
+                        HashSet<int> nestedExternal;
+                        if (lambda.Graph is { } graph)
+                        {
+                            UncoveredCore(graph, result, out nestedExternal);
+                        }
+                        else
+                        {
+                            nestedExternal = AnalyzeLinearLambdaBody(lambda.Body, result);
+                        }
+
+                        foreach (var id in nestedExternal)
+                        {
+                            if (!definedHere.Contains(id))
+                            {
+                                exposedReads.Add(id);
+                                (exposedHere ??= []).Add(id);
+                            }
+                        }
+
+                        break;
+                }
+            }
+        }
+
+        if (statement is SemanticStatement.Assign { Target: SemanticExpression.Local target })
+        {
+            allDefined.Add(target.Id);
+            definedHere.Add(target.Id);
+        }
+    }
+
+    private static HashSet<int> AnalyzeLinearLambdaBody(
+        System.Collections.Immutable.ImmutableArray<SemanticStatement> body,
+        HashSet<int> result)
+    {
+        var definedHere = new HashSet<int>();
+        var allDefined = new HashSet<int>();
+        var exposedReads = new HashSet<int>();
+        List<int>? unused = null;
+        if (!body.IsDefaultOrEmpty)
+        {
+            foreach (var statement in body)
+            {
+                CollectStatementCoverage(statement, definedHere, allDefined, exposedReads, ref unused, result);
+            }
+        }
+
+        var externalExposed = new HashSet<int>();
+        foreach (var id in exposedReads)
+        {
+            if (allDefined.Contains(id))
+            {
+                result.Add(id);
+            }
+            else
+            {
+                externalExposed.Add(id);
+            }
+        }
+
+        return externalExposed;
+    }
+
+    private static IEnumerable<SemanticExpression> WalkOutsideLambdas(SemanticExpression root)
+    {
+        var pending = new Stack<SemanticExpression>();
+        pending.Push(root);
+        while (pending.TryPop(out var expression))
+        {
+            yield return expression;
+            if (expression is SemanticExpression.Lambda)
+            {
+                continue;
+            }
+
+            foreach (var child in SemanticExpressionWalk.Children(expression).Reverse())
+            {
+                pending.Push(child);
+            }
+        }
     }
 
     /// <summary>语句里读到的表达式：赋值的目标是局部时只看右边。</summary>
@@ -268,36 +367,4 @@ internal static class DefinitionCoverage
         SemanticStatement.Assign { Target: SemanticExpression.Local, Value: var value } => [value],
         _ => SemanticExpressionWalk.Roots(statement)
     };
-
-    private static IEnumerable<(int Target, bool Exceptional)> Successors(SemanticBlock block)
-    {
-        switch (block.Statements.LastOrDefault())
-        {
-            case SemanticStatement.Branch branch:
-                yield return (branch.TargetBlock, false);
-                break;
-            case SemanticStatement.ConditionalBranch conditional:
-                yield return (conditional.TrueBlock, false);
-                yield return (conditional.FalseBlock, false);
-                break;
-        }
-
-        foreach (var target in block.ExceptionSuccessors)
-        {
-            yield return (target, true);
-        }
-    }
-
-    private static bool SameBits(BitArray left, BitArray right)
-    {
-        for (var index = 0; index < left.Length; index++)
-        {
-            if (left[index] != right[index])
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
 }

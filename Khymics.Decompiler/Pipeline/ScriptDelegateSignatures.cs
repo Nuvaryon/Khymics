@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using Khymics.Decompiler.Benchmarking;
 using Khymics.Decompiler.Evidence;
@@ -33,10 +34,10 @@ namespace Khymics.Decompiler.Pipeline;
 /// </summary>
 internal sealed class ScriptDelegateSignatures : IDelegateSignatureLookup
 {
-    private readonly Dictionary<string, ImmutableArray<TypeConstraint>?> _cache =
-        new(StringComparer.Ordinal);
-    private readonly Dictionary<TypeKey, (ImmutableArray<TypeConstraint> Parameters, TypeConstraint? Return)?> _metadataCache = [];
+    private readonly ConcurrentDictionary<TypeKey, ImmutableArray<TypeConstraint>?> _cache = new();
+    private readonly ConcurrentDictionary<TypeKey, (ImmutableArray<TypeConstraint> Parameters, TypeConstraint? Return)?> _metadataCache = new();
     private readonly ILookup<string, ScriptMethodRecord> _invokes;
+    private readonly ILookup<string, ScriptMethodRecord> _qualifiedInvokes;
     private readonly Func<TypeKey, (ImmutableArray<TypeConstraint> Parameters, TypeConstraint? Return)?>? _metadata;
 
     public ScriptDelegateSignatures(
@@ -44,9 +45,12 @@ internal sealed class ScriptDelegateSignatures : IDelegateSignatureLookup
         Func<TypeKey, (ImmutableArray<TypeConstraint> Parameters, TypeConstraint? Return)?>? metadata = null)
     {
         ArgumentNullException.ThrowIfNull(methods);
-        _invokes = methods
-            .Where(method => SimpleOwner(method.Name) is not null)
-            .ToLookup(method => SimpleOwner(method.Name)!, StringComparer.Ordinal);
+        var entries = methods
+            .Select(method => (Method: method, Owner: QualifiedOwner(method.Name)))
+            .Where(entry => entry.Owner is not null)
+            .ToArray();
+        _qualifiedInvokes = entries.ToLookup(entry => entry.Owner!, entry => entry.Method, StringComparer.Ordinal);
+        _invokes = entries.ToLookup(entry => SimpleOwnerFromQualified(entry.Owner!), entry => entry.Method, StringComparer.Ordinal);
         _metadata = metadata;
     }
 
@@ -62,10 +66,9 @@ internal sealed class ScriptDelegateSignatures : IDelegateSignatureLookup
     /// </summary>
     private ImmutableArray<TypeConstraint>? Parameters(TypeKey delegateType)
     {
-        if (!_cache.TryGetValue(delegateType.Name, out var resolved))
+        if (!_cache.TryGetValue(delegateType, out var resolved))
         {
-            resolved = Resolve(delegateType.Name);
-            _cache[delegateType.Name] = resolved;
+            resolved = _cache.GetOrAdd(delegateType, static (key, self) => self.Resolve(key), this);
         }
 
         return Metadata(delegateType)?.Parameters is { } declared && (declared.Length > 0 || resolved is null) ? declared : resolved;
@@ -80,43 +83,85 @@ internal sealed class ScriptDelegateSignatures : IDelegateSignatureLookup
 
         if (!_metadataCache.TryGetValue(delegateType, out var signature))
         {
-            signature = _metadata(delegateType);
-            _metadataCache[delegateType] = signature;
+            signature = _metadataCache.GetOrAdd(delegateType, static (key, metadata) => metadata(key), _metadata);
         }
 
         return signature;
     }
 
-    private ImmutableArray<TypeConstraint>? Resolve(string name)
+    private ImmutableArray<TypeConstraint>? Resolve(TypeKey delegateType)
     {
-        var candidates = _invokes[name].ToArray();
-        if (candidates.Length != 1
-            || !ScriptSignatureTypeModel.TryParse(candidates[0], Evidence(), out var signature))
+        var normalizedName = delegateType.Name.Replace('+', '.').Replace('/', '.');
+        var qualifiedName = string.IsNullOrEmpty(delegateType.Namespace)
+            ? normalizedName
+            : delegateType.Namespace + "." + normalizedName;
+        var qualifiedCandidates = _qualifiedInvokes[qualifiedName].ToArray();
+        if (qualifiedCandidates.Length == 1)
+        {
+            return ParseInvokeSignature(qualifiedCandidates[0]);
+        }
+
+        if (qualifiedCandidates.Length > 1)
         {
             return null;
         }
 
-        return [.. signature.Parameters.Select(parameter => parameter.Type)];
+        var simpleName = SimpleOwnerFromQualified(normalizedName);
+        var simpleCandidates = _invokes[simpleName].ToArray();
+        if (!string.IsNullOrEmpty(delegateType.Namespace))
+        {
+            var nsPrefix = delegateType.Namespace + ".";
+            var scoped = simpleCandidates
+                .Where(candidate => QualifiedOwner(candidate.Name) is { } owner
+                    && owner.StartsWith(nsPrefix, StringComparison.Ordinal))
+                .ToArray();
+            return scoped.Length == 1 ? ParseInvokeSignature(scoped[0]) : null;
+        }
+
+        if (normalizedName.Contains('.', StringComparison.Ordinal))
+        {
+            var suffix = "." + normalizedName;
+            var nested = simpleCandidates
+                .Where(candidate => QualifiedOwner(candidate.Name) is { } owner
+                    && (string.Equals(owner, normalizedName, StringComparison.Ordinal)
+                        || owner.EndsWith(suffix, StringComparison.Ordinal)))
+                .ToArray();
+            if (nested.Length == 1)
+            {
+                return ParseInvokeSignature(nested[0]);
+            }
+
+            if (nested.Length > 1)
+            {
+                return null;
+            }
+        }
+
+        return simpleCandidates.Length == 1 ? ParseInvokeSignature(simpleCandidates[0]) : null;
     }
 
+    private static ImmutableArray<TypeConstraint>? ParseInvokeSignature(ScriptMethodRecord record) =>
+        ScriptSignatureTypeModel.TryParse(record, Evidence(), out var signature)
+            ? [.. signature.Parameters.Select(parameter => parameter.Type)]
+            : null;
+
     /// <summary>
-    /// <c>外层.委托名$$Invoke</c> 里那个委托名。不是 <c>Invoke</c> 就返回
-    /// <see langword="null"/>。
+    /// <c>外层.委托名$$Invoke</c> 里完整的限定委托名。不是 <c>Invoke</c> 就返回 <see langword="null"/>。
     /// </summary>
-    private static string? SimpleOwner(string name)
+    private static string? QualifiedOwner(string name)
     {
-        const string separator = "$$";
-        var at = name.LastIndexOf(separator, StringComparison.Ordinal);
-        if (at <= 0
-            || !string.Equals(
-                name[(at + separator.Length)..],
-                "Invoke",
-                StringComparison.Ordinal))
+        if (!ScriptMethodNames.TrySplitTypeAndMethod(name, out var ownerPart, out var methodPart)
+            || ownerPart.Length == 0
+            || !string.Equals(methodPart, "Invoke", StringComparison.Ordinal))
         {
             return null;
         }
 
-        var owner = name[..at];
+        return ownerPart.Replace('+', '.').Replace('/', '.');
+    }
+
+    private static string SimpleOwnerFromQualified(string owner)
+    {
         var dot = owner.LastIndexOf('.');
         return dot >= 0 ? owner[(dot + 1)..] : owner;
     }

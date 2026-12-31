@@ -96,8 +96,7 @@ public sealed class UnitySourceCatalog
         var referenceVersions = ReadReferenceVersions();
         var versions = new List<UnitySourceVersion>();
 
-        foreach (var family in Directory.EnumerateDirectories(
-                     LibraryRoot, "Unity_*", SearchOption.TopDirectoryOnly))
+        foreach (var family in SourceFamilies(LibraryRoot))
         {
             var roots = SourceRoots(family);
             var resolved = roots
@@ -211,19 +210,53 @@ public sealed class UnitySourceCatalog
         || Directory.EnumerateFiles(path, "il2cpp-*.h", SearchOption.TopDirectoryOnly).Any();
 
     /// <summary>
-    /// 源码根对应的 Unity 版本号。目录名本身像版本号就用它，否则回退到家族目录名——
-    /// 多包了一层时，版本号写在家族目录上（<c>Unity_6000.3.13f1/il2cpp/libil2cpp</c>）。
+    /// 解压目录可能是一个版本，也可能是一个发布线下的多个版本。
+    /// 从源码根往上找，保留中间层的版本号，例如 Unity_6000.3/6000.3.25/il2cpp/libil2cpp。
     /// </summary>
     private static string ReadUnityVersion(string leaf, string family)
     {
-        var name = Path.GetFileName(leaf)!;
-        if (UnityVersionComparer.IsVersion(name))
+        for (var current = new DirectoryInfo(leaf); current is not null; current = current.Parent)
         {
-            return name;
+            var name = current.Name;
+            if (name.StartsWith("Unity_", StringComparison.Ordinal))
+            {
+                name = name["Unity_".Length..];
+            }
+
+            if (UnityVersionComparer.IsVersion(name))
+            {
+                return name;
+            }
+
+            if (current.FullName == family)
+            {
+                break;
+            }
         }
 
-        var stripped = Path.GetFileName(family)!["Unity_".Length..];
-        return UnityVersionComparer.IsVersion(stripped) ? stripped : name;
+        return Path.GetFileName(leaf);
+    }
+
+    private static IEnumerable<string> SourceFamilies(string root)
+    {
+        // BepInEx 的归档解压后通常只有三段版本号，没有 Unity_ 前缀。
+        var rootName = new DirectoryInfo(root).Name;
+        if ((rootName.StartsWith("Unity_", StringComparison.Ordinal) || UnityVersionComparer.IsVersion(rootName))
+            && SourceRoots(root).Count > 0)
+        {
+            yield return root;
+            yield break;
+        }
+
+        foreach (var directory in Directory.EnumerateDirectories(root))
+        {
+            var name = Path.GetFileName(directory);
+            if (name.StartsWith("Unity_", StringComparison.Ordinal)
+                || UnityVersionComparer.IsVersion(name) && SourceRoots(directory).Count > 0)
+            {
+                yield return directory;
+            }
+        }
     }
 
     private static IEnumerable<string> VersionAssertCandidates(string leaf) =>
@@ -259,15 +292,14 @@ public sealed class UnitySourceCatalog
 
         foreach (var candidate in candidates.Where(Directory.Exists))
         {
-            if (Directory.EnumerateDirectories(
-                    candidate, "Unity_*", SearchOption.TopDirectoryOnly).Any())
+            if (SourceFamilies(candidate).Any())
             {
                 return candidate;
             }
         }
 
         throw new DirectoryNotFoundException(
-            $"在 {sourceRoot} 下未找到 libil2cpp/Unity_* 目录。");
+            $"在 {sourceRoot} 下未找到 Unity_* 或按 Unity 版本命名的 libil2cpp 源码目录。");
     }
 
     private static string? FindVersionReference(string sourceRoot, string libraryRoot)
@@ -324,7 +356,8 @@ public sealed class UnityVersionComparer : IComparer<string>
         }
 
         long distance = 0;
-        long weight = 1_000_000_000;
+        // 第五项为发布构建号（f1、f2 等）。最后一项的权重必须仍为 1。
+        long weight = 1_000_000_000_000;
         for (var index = 0; index < leftParts.Length; index++)
         {
             distance += Math.Abs((long)leftParts[index] - rightParts[index]) * weight;

@@ -41,6 +41,35 @@ public static class ManagedArrayType
     /// </summary>
     public const int BoundsStride = 16;
 
+    /// <summary>按 ABI 指针宽度参数化的托管数组头部与维度表布局。</summary>
+    public readonly record struct ManagedArrayLayout(
+        int BoundsOffset,
+        int LengthOffset,
+        int VectorOffset,
+        int BoundsStride)
+    {
+        public static readonly ManagedArrayLayout Ilp32 = new(8, 12, 16, 8);
+
+        public static readonly ManagedArrayLayout Lp64 = new(16, 24, 32, 16);
+    }
+
+    public static ManagedArrayLayout LayoutFor(int pointerSize = 8) =>
+        pointerSize == 4 ? ManagedArrayLayout.Ilp32 : ManagedArrayLayout.Lp64;
+
+    public static ManagedArrayLayout LayoutFor(TargetAbi? abi) =>
+        LayoutFor(abi?.PointerSize ?? 8);
+
+    public static ManagedArrayLayout LayoutFor(TargetAbiSpec? spec) =>
+        LayoutFor(spec?.PointerSize ?? 8);
+
+    public static int BoundsOffsetFor(int pointerSize = 8) => LayoutFor(pointerSize).BoundsOffset;
+
+    public static int LengthOffsetFor(int pointerSize = 8) => LayoutFor(pointerSize).LengthOffset;
+
+    public static int VectorOffsetFor(int pointerSize = 8) => LayoutFor(pointerSize).VectorOffset;
+
+    public static int BoundsStrideFor(int pointerSize = 8) => LayoutFor(pointerSize).BoundsStride;
+
     public static bool TryCreate(TypeConstraint element, out TypeKey array) =>
         TryCreate(element, 1, out array);
 
@@ -208,6 +237,8 @@ public static class ManagedArrayType
         TypeConstraint.ManagedReference { Type: { } key } => key,
         TypeConstraint.ManagedValue value => value.Type,
         TypeConstraint.Enum value => value.Type,
+        TypeConstraint.Integer { IsNativeInteger: true } native =>
+            new TypeKey(CoreLib, "System", native.Signedness == Signedness.Unsigned ? "UIntPtr" : "IntPtr"),
         TypeConstraint.Integer integer => new TypeKey(
             CoreLib,
             "System",

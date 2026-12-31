@@ -21,23 +21,26 @@ namespace Khymics.Decompiler.Emit.Hir;
 /// </summary>
 public static class HirLegalizer
 {
-    private const long AllocaAlignmentMask = 0x1FFFFFFF0L; // 8589934576L = ((long)(uint)x + 15) & 0x1FFFFFFF0
-
     public static StructuredMethod Legalize(
         StructuredMethod method,
         IEnumMemberNamer? enumMembers = null,
-        IParameterNameLookup? parameterNames = null)
+        IParameterNameLookup? parameterNames = null,
+        TargetAbi? targetAbi = null,
+        IInstanceFieldLookup? instanceFields = null,
+        IMethodSignatureLookup? signatures = null,
+        Func<TypeKey, bool?>? isValueType = null,
+        Func<MethodKey, int, string, bool>? ctorParamMapsDirectlyToField = null,
+        TargetAbiSpec? targetAbiSpec = null)
     {
         ArgumentNullException.ThrowIfNull(method);
+        var abiSpec = targetAbiSpec ?? (targetAbi ?? TargetAbi.Aapcs64).ToSpec();
+        var effectiveIsValueType = isValueType ?? CSharpCoercion.IsValueType;
         var localTypes = new Dictionary<int, TypeConstraint>(DeclaredMemberCollector.LocalTypes(method.Body, method.Locals));
         var body = method.Body;
 
-        // 1. 完整 BCL List<T>.Clear() 还原（双分支 IsReferenceOrContainsReferences 与顺序特化单分支）
-        body = FoldListClearBlock(body);
-
         // 2. FGS 泛型值类型 InitBlockUnaligned / CopyBlockUnaligned 链折叠 + 局部类型细化 + 死动态栈槽清理
         var refinedTypes = new Dictionary<int, TypeConstraint>();
-        body = FoldFgsCopyChains(body, localTypes, refinedTypes);
+        body = FoldFgsCopyChains(body, localTypes, refinedTypes, enumMembers, abiSpec, instanceFields, signatures, effectiveIsValueType);
         if (refinedTypes.Count > 0)
         {
             foreach (var (id, refined) in refinedTypes)
@@ -49,10 +52,10 @@ public static class HirLegalizer
         }
 
         // 3. 构造器后紧邻的值类型字段/自动属性冗余写与占位实参回填（防止 CS1612 / CS8341 并恢复真实构造参数）
-        body = FoldPostCtorStructWrites(body, parameterNames);
+        body = FoldPostCtorStructWrites(body, localTypes, parameterNames, ctorParamMapsDirectlyToField);
 
         // 4. 表达式级合法化：ARM64 位或空引用判等、(long)ref != 0、new Enum { value__ = k } 等
-        body = RewriteAllExpressions(body, expr => LegalizeExpression(expr, localTypes, enumMembers));
+        body = RewriteAllExpressions(body, expr => LegalizeExpression(expr, localTypes, enumMembers, effectiveIsValueType));
 
         // 5. 若局部类型被 FGS 细化，同步更新 method.Locals（权威局部符号表）
         var locals = method.Locals;
@@ -76,563 +79,43 @@ public static class HirLegalizer
             : method with { Body = body, Locals = locals };
     }
 
-    // ═══════════════════════════════════════════════════════════════════════════
-    // 1. Complete BCL List<T>.Clear() Refolding
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    private static StructuredStatement.Block FoldListClearBlock(StructuredStatement.Block block)
-    {
-        var changed = false;
-        var stmts = new List<StructuredStatement>(block.Statements.Length);
-        foreach (var raw in block.Statements)
-        {
-            var mapped = MapChildBlocks(raw, FoldListClearBlock);
-            if (!ReferenceEquals(mapped, raw))
-            {
-                changed = true;
-            }
-
-            // 形态 A：if (RuntimeHelpers.IsReferenceOrContainsReferences<T>()) { ... list.Clear() ... } else { list.Clear(); }
-            if (mapped is StructuredStatement.If { Else: { } elseBlock } cond
-                && IsRuntimeHelpersRefCheck(cond.Condition, out var negated))
-            {
-                var refBranch = negated ? elseBlock : cond.Then;
-                var valBranch = negated ? cond.Then : elseBlock;
-                if ((TryMatchRefListClearBranch(refBranch, out var listReceiver, out var listType, out var refEvidence)
-                        || TryMatchSingleListClearBranch(refBranch, out listReceiver, out listType, out refEvidence))
-                    && TryMatchSimpleListClearBranch(valBranch, listReceiver))
-                {
-                    stmts.Add(MakeListClearStatement(listType, listReceiver, refEvidence));
-                    changed = true;
-                    continue;
-                }
-            }
-
-            stmts.Add(mapped);
-        }
-
-        // 形态 B：顺序特化形态（RuntimeHelpers.IsReferenceOrContainsReferences<ConcreteRef>() 已常量折叠为 true）：
-        // [int count = list.Count / list._size;]
-        // list.Clear() / list._size = 0;
-        // if (count >= 1 / count > 0 / count != 0) { Array.Clear(list._items, 0, count); }
-        var foldedSequential = FoldSequentialListClear(stmts, out var seqChanged);
-        if (seqChanged)
-        {
-            changed = true;
-            stmts = foldedSequential;
-        }
-
-        return changed ? block with { Statements = [.. stmts] } : block;
-    }
-
-    private static List<StructuredStatement> FoldSequentialListClear(List<StructuredStatement> input, out bool changed)
-    {
-        changed = false;
-        if (input.Count < 2)
-        {
-            return input;
-        }
-
-        var output = new List<StructuredStatement>(input.Count);
-        var i = 0;
-        while (i < input.Count)
-        {
-            // 模式 B1：3 条语句：count = list.Count/_size; list.Clear()/_size=0; if (count > 0) Array.Clear(list._items, 0, count);
-            if (i + 2 < input.Count
-                && TryMatchListCountCapture(input[i], out var countLocal, out var capList)
-                && TryMatchListClearOrSizeZero(input[i + 1], out var clrList, out var clrType, out var clrEv)
-                && SameExpression(capList, clrList)
-                && TryMatchArrayClearGuard(input[i + 2], clrList, countLocal))
-            {
-                // 确保 countLocal 在后续语句里不再被读（否则仍保留 count 捕获）
-                if (!LocalUsedInRange(input, i + 3, countLocal.Id))
-                {
-                    output.Add(MakeListClearStatement(clrType, clrList, clrEv));
-                    changed = true;
-                    i += 3;
-                    continue;
-                }
-
-                output.Add(input[i]);
-                output.Add(MakeListClearStatement(clrType, clrList, clrEv));
-                changed = true;
-                i += 3;
-                continue;
-            }
-
-            // 模式 B2：2 条语句：list.Clear(); if (count >= 1) Array.Clear(list._items, 0, count);
-            if (i + 1 < input.Count
-                && TryMatchListClearOrSizeZero(input[i], out var clrList2, out var clrType2, out var clrEv2)
-                && TryMatchArrayClearGuard(input[i + 1], clrList2, expectedCountLocal: null))
-            {
-                output.Add(MakeListClearStatement(clrType2, clrList2, clrEv2));
-                changed = true;
-                i += 2;
-                continue;
-            }
-
-            // 模式 B3：2 条语句：int count = list.Count; if (count >= 1) { list.Clear(); Array.Clear(list._items, 0, count); }
-            if (i + 1 < input.Count
-                && TryMatchListCountCapture(input[i], out var countLocal3, out var capList3)
-                && input[i + 1] is StructuredStatement.If { Else: null } guard3
-                && IsPositiveCountCondition(guard3.Condition, countLocal3)
-                && TryMatchClearAndArrayClearPair(guard3.Then, capList3, countLocal3, out var clrType3, out var clrEv3))
-            {
-                if (LocalUsedInRange(input, i + 2, countLocal3.Id))
-                {
-                    output.Add(input[i]);
-                }
-
-                output.Add(MakeListClearStatement(clrType3, capList3, clrEv3));
-                changed = true;
-                i += 2;
-                continue;
-            }
-
-            // 模式 B4：单条 if (list.Count >= 1) { list.Clear(); Array.Clear(list._items, 0, ...); }
-            if (input[i] is StructuredStatement.If { Else: null } guard4
-                && TryMatchDirectArrayClearBlock(guard4.Then, out var clrList4, out var clrType4, out var clrEv4)
-                && MentionsReceiver(guard4.Condition, clrList4))
-            {
-                output.Add(MakeListClearStatement(clrType4, clrList4, clrEv4));
-                changed = true;
-                i++;
-                continue;
-            }
-
-            // 模式 B5：早退形态：if ([!]RuntimeHelpers.IsReferenceOrContainsReferences<T>()) { list.Clear(); return; } list.Clear();
-            if (i + 1 < input.Count
-                && input[i] is StructuredStatement.If { Else: null } earlyGuard
-                && IsRuntimeHelpersRefCheck(earlyGuard.Condition, out _)
-                && TryMatchListClearAndReturn(earlyGuard.Then, out var earlyList, out var earlyType, out var earlyEv)
-                && TryMatchListClearOrSizeZero(input[i + 1], out var tailList, out _, out _)
-                && SameExpression(earlyList, tailList)
-                && i + 2 == input.Count)
-            {
-                output.Add(MakeListClearStatement(earlyType, earlyList, earlyEv));
-                changed = true;
-                i += 2;
-                continue;
-            }
-
-            output.Add(input[i]);
-            i++;
-        }
-
-        return output;
-    }
-
-    private static bool IsRuntimeHelpersRefCheck(SemanticExpression condition, out bool negated)
-    {
-        negated = false;
-        var current = condition;
-        while (current is SemanticExpression.Unary { Operator: "!" } unary)
-        {
-            negated = !negated;
-            current = unary.Operand;
-        }
-
-        if (current is SemanticExpression.Binary { Operator: "==" or "!=" } bin)
-        {
-            if (SemanticConstants.TryInt64(bin.Right, out var rv) && rv == 0)
-            {
-                negated = bin.Operator == "==" ? !negated : negated;
-                current = bin.Left;
-            }
-            else if (SemanticConstants.TryInt64(bin.Left, out var lv) && lv == 0)
-            {
-                negated = bin.Operator == "==" ? !negated : negated;
-                current = bin.Right;
-            }
-        }
-
-        return current is SemanticExpression.Call
-        {
-            DisplayName: "IsReferenceOrContainsReferences"
-                or "System.Runtime.CompilerServices.RuntimeHelpers.IsReferenceOrContainsReferences"
-        } call
-            || (current is SemanticExpression.Call { Method.Name: "IsReferenceOrContainsReferences" });
-    }
-
-    private static bool TryMatchRefListClearBranch(
-        StructuredStatement.Block branch,
-        out SemanticExpression receiver,
-        out TypeKey listType,
-        out EvidenceSet evidence)
-    {
-        receiver = null!;
-        listType = default;
-        evidence = EvidenceSet.Empty;
-
-        // 跳过可能残留的 _version 写
-        var core = branch.Statements.Where(s => !IsListVersionWrite(s)).ToList();
-        if (core.Count == 3
-            && TryMatchListCountCapture(core[0], out var countLocal, out var capList)
-            && TryMatchListClearOrSizeZero(core[1], out var clrList, out var clrType, out var clrEv)
-            && SameExpression(capList, clrList)
-            && TryMatchArrayClearGuard(core[2], clrList, countLocal))
-        {
-            receiver = clrList;
-            listType = clrType;
-            evidence = clrEv;
-            return true;
-        }
-
-        if (core.Count == 2
-            && TryMatchListClearOrSizeZero(core[0], out var clrList2, out var clrType2, out var clrEv2)
-            && TryMatchArrayClearGuard(core[1], clrList2, expectedCountLocal: null))
-        {
-            receiver = clrList2;
-            listType = clrType2;
-            evidence = clrEv2;
-            return true;
-        }
-
-        if (core.Count == 2
-            && TryMatchListCountCapture(core[0], out var countLocal3, out var capList3)
-            && core[1] is StructuredStatement.If { Else: null } guard3
-            && IsPositiveCountCondition(guard3.Condition, countLocal3)
-            && TryMatchClearAndArrayClearPair(guard3.Then, capList3, countLocal3, out var clrType3, out var clrEv3))
-        {
-            receiver = capList3;
-            listType = clrType3;
-            evidence = clrEv3;
-            return true;
-        }
-
-        return false;
-    }
-
-    private static bool TryMatchListClearAndReturn(
-        StructuredStatement.Block block,
-        out SemanticExpression receiver,
-        out TypeKey listType,
-        out EvidenceSet evidence)
-    {
-        receiver = null!;
-        listType = default;
-        evidence = EvidenceSet.Empty;
-        var core = block.Statements.Where(s => !IsListVersionWrite(s)).ToList();
-        return core.Count == 2
-            && TryMatchListClearOrSizeZero(core[0], out receiver, out listType, out evidence)
-            && core[1] is StructuredStatement.Semantic { Statement: SemanticStatement.Return { Value: null } };
-    }
-
-    private static bool TryMatchSingleListClearBranch(
-        StructuredStatement.Block branch,
-        out SemanticExpression receiver,
-        out TypeKey listType,
-        out EvidenceSet evidence)
-    {
-        receiver = null!;
-        listType = default;
-        evidence = EvidenceSet.Empty;
-        var core = branch.Statements.Where(s => !IsListVersionWrite(s)).ToList();
-        return core.Count == 1
-            && TryMatchListClearOrSizeZero(core[0], out receiver, out listType, out evidence);
-    }
-
-    private static bool TryMatchSimpleListClearBranch(StructuredStatement.Block branch, SemanticExpression expectedReceiver)
-    {
-        var core = branch.Statements.Where(s => !IsListVersionWrite(s)).ToList();
-        return core.Count == 1
-            && TryMatchListClearOrSizeZero(core[0], out var actualReceiver, out _, out _)
-            && SameExpression(actualReceiver, expectedReceiver);
-    }
-
-    private static bool IsListVersionWrite(StructuredStatement statement) =>
-        statement is StructuredStatement.Semantic
-        {
-            Statement: SemanticStatement.Assign
-            {
-                Target: SemanticExpression.Field { Key.Name: "_version", Key.DeclaringType: var owner }
-            }
-        } && CollectionAddFolding.IsList(owner);
-
-    private static bool TryMatchListCountCapture(
-        StructuredStatement statement,
-        out SemanticExpression.Local countLocal,
-        out SemanticExpression listReceiver)
-    {
-        countLocal = null!;
-        listReceiver = null!;
-        if (statement is not StructuredStatement.Semantic
-            {
-                Statement: SemanticStatement.Assign { Target: SemanticExpression.Local target, Value: var value }
-            })
-        {
-            return false;
-        }
-
-        if (value is SemanticExpression.Field { Key.Name: "_size", Key.DeclaringType: var owner, Receiver: { } fieldRecv }
-            && CollectionAddFolding.IsList(owner))
-        {
-            countLocal = target;
-            listReceiver = fieldRecv;
-            return true;
-        }
-
-        if (value is SemanticExpression.Call
-            {
-                DisplayName: "get_Count" or "Count",
-                Receiver: { } callRecv,
-                Arguments.IsEmpty: true
-            } call
-            && ((call.Method is { DeclaringType: var mOwner } && CollectionAddFolding.IsList(mOwner))
-                || (callRecv.Type is TypeConstraint.ManagedReference { Type: { } rType } && CollectionAddFolding.IsList(rType))))
-        {
-            countLocal = target;
-            listReceiver = callRecv;
-            return true;
-        }
-
-        return false;
-    }
-
-    private static bool TryMatchListClearOrSizeZero(
-        StructuredStatement statement,
-        out SemanticExpression receiver,
-        out TypeKey listType,
-        out EvidenceSet evidence)
-    {
-        receiver = null!;
-        listType = default;
-        evidence = EvidenceSet.Empty;
-
-        if (statement is StructuredStatement.Semantic
-            {
-                Statement: SemanticStatement.Expression
-                {
-                    Value: SemanticExpression.Call
-                    {
-                        DisplayName: "Clear",
-                        Receiver: { } callRecv,
-                        Arguments.IsEmpty: true
-                    } call
-                }
-            } s1)
-        {
-            if (call.Method is { DeclaringType: var mOwner } && CollectionAddFolding.IsList(mOwner))
-            {
-                receiver = callRecv;
-                listType = mOwner;
-                evidence = s1.Evidence;
-                return true;
-            }
-
-            if (callRecv.Type is TypeConstraint.ManagedReference { Type: { } rType } && CollectionAddFolding.IsList(rType))
-            {
-                receiver = callRecv;
-                listType = rType;
-                evidence = s1.Evidence;
-                return true;
-            }
-        }
-
-        if (statement is StructuredStatement.Semantic
-            {
-                Statement: SemanticStatement.Assign
-                {
-                    Target: SemanticExpression.Field { Key.Name: "_size", Key.DeclaringType: var owner, Receiver: { } fieldRecv },
-                    Value: var val
-                }
-            } s2
-            && CollectionAddFolding.IsList(owner)
-            && SemanticConstants.TryInt64(val, out var zero)
-            && zero == 0)
-        {
-            receiver = fieldRecv;
-            listType = owner;
-            evidence = s2.Evidence;
-            return true;
-        }
-
-        return false;
-    }
-
-    private static bool TryMatchArrayClearGuard(
-        StructuredStatement statement,
-        SemanticExpression listReceiver,
-        SemanticExpression.Local? expectedCountLocal)
-    {
-        if (statement is not StructuredStatement.If { Else: null } guard)
-        {
-            return false;
-        }
-
-        if (expectedCountLocal is not null && !IsPositiveCountCondition(guard.Condition, expectedCountLocal))
-        {
-            return false;
-        }
-
-        var inner = guard.Then.Statements.Where(s => !IsListVersionWrite(s)).ToList();
-        return inner.Count == 1 && IsArrayClearListItems(inner[0], listReceiver, expectedCountLocal);
-    }
-
-    private static bool TryMatchClearAndArrayClearPair(
-        StructuredStatement.Block block,
-        SemanticExpression listReceiver,
-        SemanticExpression.Local countLocal,
-        out TypeKey listType,
-        out EvidenceSet evidence)
-    {
-        listType = default;
-        evidence = EvidenceSet.Empty;
-        var inner = block.Statements.Where(s => !IsListVersionWrite(s)).ToList();
-        if (inner.Count == 2
-            && TryMatchListClearOrSizeZero(inner[0], out var r1, out var lt1, out var ev1)
-            && SameExpression(r1, listReceiver)
-            && IsArrayClearListItems(inner[1], listReceiver, countLocal))
-        {
-            listType = lt1;
-            evidence = ev1;
-            return true;
-        }
-
-        if (inner.Count == 2
-            && IsArrayClearListItems(inner[0], listReceiver, countLocal)
-            && TryMatchListClearOrSizeZero(inner[1], out var r2, out var lt2, out var ev2)
-            && SameExpression(r2, listReceiver))
-        {
-            listType = lt2;
-            evidence = ev2;
-            return true;
-        }
-
-        return false;
-    }
-
-    private static bool TryMatchDirectArrayClearBlock(
-        StructuredStatement.Block block,
-        out SemanticExpression listReceiver,
-        out TypeKey listType,
-        out EvidenceSet evidence)
-    {
-        listReceiver = null!;
-        listType = default;
-        evidence = EvidenceSet.Empty;
-        var inner = block.Statements.Where(s => !IsListVersionWrite(s)).ToList();
-        if (inner.Count == 2
-            && TryMatchListClearOrSizeZero(inner[0], out var r1, out var lt1, out var ev1)
-            && IsArrayClearListItems(inner[1], r1, expectedCountLocal: null))
-        {
-            listReceiver = r1;
-            listType = lt1;
-            evidence = ev1;
-            return true;
-        }
-
-        return false;
-    }
-
-    private static bool IsArrayClearListItems(
-        StructuredStatement statement,
-        SemanticExpression listReceiver,
-        SemanticExpression.Local? expectedCountLocal)
-    {
-        if (statement is not StructuredStatement.Semantic
-            {
-                Statement: SemanticStatement.Expression
-                {
-                    Value: SemanticExpression.Call { Arguments.Length: 3 } call
-                }
-            })
-        {
-            return false;
-        }
-
-        var isArrayClear = (call.Method is { Name: "Clear", DeclaringType: { Namespace: "System", Name: "Array" } })
-            || call.DisplayName is "Clear" or "Array.Clear" or "System.Array.Clear";
-        if (!isArrayClear)
-        {
-            return false;
-        }
-
-        if (call.Arguments[0] is not SemanticExpression.Field
-            {
-                Key.Name: "_items",
-                Key.DeclaringType: var owner,
-                Receiver: { } itemsRecv
-            }
-            || !CollectionAddFolding.IsList(owner)
-            || !SameExpression(itemsRecv, listReceiver))
-        {
-            return false;
-        }
-
-        if (!SemanticConstants.TryInt64(call.Arguments[1], out var startIdx) || startIdx != 0)
-        {
-            return false;
-        }
-
-        if (expectedCountLocal is not null)
-        {
-            var lenExpr = UnwrapTrivialCast(call.Arguments[2]);
-            return lenExpr is SemanticExpression.Local lenLocal && lenLocal.Id == expectedCountLocal.Id;
-        }
-
-        return true;
-    }
-
-    private static bool IsPositiveCountCondition(SemanticExpression condition, SemanticExpression.Local countLocal)
-    {
-        if (condition is not SemanticExpression.Binary bin)
-        {
-            return false;
-        }
-
-        var left = UnwrapTrivialCast(bin.Left);
-        var right = UnwrapTrivialCast(bin.Right);
-        if (left is SemanticExpression.Local l && l.Id == countLocal.Id && SemanticConstants.TryInt64(right, out var rv))
-        {
-            return (bin.Operator is ">=" or ">=u" && rv == 1)
-                || (bin.Operator is ">" or ">u" or "!=" && rv == 0);
-        }
-
-        if (right is SemanticExpression.Local r && r.Id == countLocal.Id && SemanticConstants.TryInt64(left, out var lv))
-        {
-            return (bin.Operator is "<=" or "<=u" && lv == 1)
-                || (bin.Operator is "<" or "<u" or "!=" && lv == 0);
-        }
-
-        return false;
-    }
-
-    private static StructuredStatement.Semantic MakeListClearStatement(
-        TypeKey listType,
-        SemanticExpression receiver,
-        EvidenceSet evidence)
-    {
-        var voidType = new TypeConstraint.ManagedValue(new TypeKey(string.Empty, "System", "Void"), evidence);
-        var call = new SemanticExpression.Call(
-            new MethodKey(listType, "Clear"),
-            "Clear",
-            receiver,
-            [],
-            CallDispatch.Direct,
-            voidType,
-            evidence,
-            []);
-        return new StructuredStatement.Semantic(new SemanticStatement.Expression(call, evidence), evidence);
-    }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // 2. FGS Generic Value-Type Block-Init & Copy-Through-Buffer Folding
+    // 1. FGS Generic Value-Type Block-Init & Copy-Through-Buffer Folding
     // ═══════════════════════════════════════════════════════════════════════════
 
     private static StructuredStatement.Block FoldFgsCopyChains(
         StructuredStatement.Block root,
         Dictionary<int, TypeConstraint> localTypes,
-        Dictionary<int, TypeConstraint> refinedTypes)
+        Dictionary<int, TypeConstraint> refinedTypes,
+        IEnumMemberNamer? enumMembers,
+        TargetAbiSpec abiSpec,
+        IInstanceFieldLookup? instanceFields,
+        IMethodSignatureLookup? signatures,
+        Func<TypeKey, bool?>? isValueType)
     {
+        var sizeofLocals = CollectSingleDefSizeOfLocals(root);
+        var forEachItems = CollectForEachItemCollections(root);
+
         // Step 2a: 递归折叠 InitBlockUnaligned / CopyBlockUnaligned 链为标准值赋值
-        var rewritten = FoldFgsCopyBlockRecursive(root, localTypes, refinedTypes, out var changed);
+        var rewritten = FoldFgsCopyBlockRecursive(
+            root,
+            localTypes,
+            refinedTypes,
+            enumMembers,
+            instanceFields,
+            signatures,
+            isValueType,
+            sizeofLocals,
+            forEachItems,
+            out _);
+
         // Step 2b: 若 foreach 体内第一句把循环变量直接拷给某个仅在循环内读的 FGS 临时结构体局部（如 kv = item;），
-        // 且原 foreach 变量被 FGS 标为指针/整数，直接把循环体内对该临时局部的读替换为循环变量，消除 FromPointer 与多余副本。
-        rewritten = EliminateForEachFgsCopyLocal(rewritten, localTypes, refinedTypes);
+        // 且原 foreach 变量被 FGS 标为指针/整数，在集合元素类型与目标类型兼容时把读替换为循环变量，消除 FromPointer 与多余副本。
+        rewritten = EliminateForEachFgsCopyLocal(rewritten, localTypes, refinedTypes, enumMembers, signatures, isValueType);
 
         // Step 2c: 清理因 CopyBlock / InitBlock（本趟或前序语义趟）折回后悬空的 FGS 动态 alloca 指针算术局部与死栈槽写
-        rewritten = CleanupDeadFgsAllocaLocals(rewritten, localTypes);
+        rewritten = CleanupDeadFgsAllocaLocals(rewritten, localTypes, abiSpec);
 
         return rewritten;
     }
@@ -640,7 +123,10 @@ public static class HirLegalizer
     private static StructuredStatement.Block EliminateForEachFgsCopyLocal(
         StructuredStatement.Block root,
         Dictionary<int, TypeConstraint> localTypes,
-        Dictionary<int, TypeConstraint> refinedTypes)
+        Dictionary<int, TypeConstraint> refinedTypes,
+        IEnumMemberNamer? enumMembers,
+        IMethodSignatureLookup? signatures,
+        Func<TypeKey, bool?>? isValueType)
     {
         // 收集所有 foreach 体中 `tmpLocal = fe.Item` 且 tmpLocal 在 foreach 外只有 `tmpLocal = default`（无读/无其他写）的局部
         var candidates = new Dictionary<int, (int ForEachItemId, SemanticExpression.Local ForEachItem)>();
@@ -658,7 +144,8 @@ public static class HirLegalizer
                 }
                 && copySource.Id == feItem.Id
                 && copyTarget.Id != feItem.Id
-                && IsManagedValueLocal(copyTarget, localTypes))
+                && IsManagedValueLocal(copyTarget, localTypes, enumMembers, out var copyKey)
+                && IsForEachCollectionCompatibleWithCopyTarget(fe, copyKey, localTypes, signatures, isValueType))
             {
                 candidates.TryAdd(copyTarget.Id, (feItem.Id, feItem));
             }
@@ -869,6 +356,12 @@ public static class HirLegalizer
         StructuredStatement.Block block,
         Dictionary<int, TypeConstraint> localTypes,
         Dictionary<int, TypeConstraint> refinedTypes,
+        IEnumMemberNamer? enumMembers,
+        IInstanceFieldLookup? instanceFields,
+        IMethodSignatureLookup? signatures,
+        Func<TypeKey, bool?>? isValueType,
+        IReadOnlyDictionary<int, TypeKey> sizeofLocals,
+        IReadOnlyDictionary<int, SemanticExpression> forEachItems,
         out bool changed)
     {
         var anyChanged = false;
@@ -877,7 +370,17 @@ public static class HirLegalizer
         {
             var mapped = MapChildBlocks(raw, child =>
             {
-                var sub = FoldFgsCopyBlockRecursive(child, localTypes, refinedTypes, out var subChanged);
+                var sub = FoldFgsCopyBlockRecursive(
+                    child,
+                    localTypes,
+                    refinedTypes,
+                    enumMembers,
+                    instanceFields,
+                    signatures,
+                    isValueType,
+                    sizeofLocals,
+                    forEachItems,
+                    out var subChanged);
                 if (subChanged)
                 {
                     anyChanged = true;
@@ -897,49 +400,44 @@ public static class HirLegalizer
             // 模式 1：CopyBlockUnaligned(tmpBuf, src, size1); CopyBlockUnaligned(dstLocal, tmpBuf, size2);
             // 其中 dstLocal 是托管值类型局部（如 KeyValuePair<TKey, TValue>），tmpBuf 是临时动态栈地址局部
             if (i + 1 < stmts.Count
-                && TryMatchCopyBlock(stmts[i], out var dst1, out var src1, out var ev1)
-                && TryMatchCopyBlock(stmts[i + 1], out var dst2, out var src2, out var ev2)
-                && UnwrapPointerCast(dst1) is SemanticExpression.Local tmpBuf1
-                && UnwrapPointerCast(src2) is SemanticExpression.Local tmpBuf2
+                && TryMatchCopyBlock(stmts[i], out var dst1, out var src1, out var size1, out var ev1)
+                && TryMatchCopyBlock(stmts[i + 1], out var dst2, out var src2, out var size2, out var ev2)
+                && UnwrapSingleCastOrAddressOf(dst1) is SemanticExpression.Local tmpBuf1
+                && UnwrapSingleCastOrAddressOf(src2) is SemanticExpression.Local tmpBuf2
                 && tmpBuf1.Id == tmpBuf2.Id
-                && UnwrapPointerCast(dst2) is SemanticExpression.Local targetLocal
-                && IsManagedValueLocal(targetLocal, localTypes))
+                && TryExtractCopyTarget(dst2, localTypes, enumMembers, out var targetLocal, out var targetKey)
+                && MatchesTargetByteSize(size1, targetKey, sizeofLocals, instanceFields)
+                && MatchesTargetByteSize(size2, targetKey, sizeofLocals, instanceFields)
+                && TryExtractCompatibleCopySource(src1, targetKey, localTypes, forEachItems, signatures, isValueType, out var unwrappedSrc))
             {
-                var unwrappedSrc = UnwrapPointerCast(src1);
-                if (IsManagedValueSource(unwrappedSrc, localTypes))
-                {
-                    TryRecordRefinedType(targetLocal, unwrappedSrc, localTypes, refinedTypes);
-                    output.Add(new StructuredStatement.Semantic(
-                        new SemanticStatement.Assign(targetLocal, unwrappedSrc, ev2),
-                        ev2));
-                    changed = true;
-                    i += 2;
-                    continue;
-                }
+                TryRecordRefinedType(targetLocal, unwrappedSrc, localTypes, refinedTypes);
+                output.Add(new StructuredStatement.Semantic(
+                    new SemanticStatement.Assign(targetLocal, unwrappedSrc, ev2),
+                    ev2));
+                changed = true;
+                i += 2;
+                continue;
             }
 
             // 模式 2：单条 CopyBlockUnaligned(dstLocal, src, size)
-            if (TryMatchCopyBlock(stmts[i], out var sDst, out var sSrc, out var sEv)
-                && UnwrapPointerCast(sDst) is SemanticExpression.Local directTarget
-                && IsManagedValueLocal(directTarget, localTypes))
+            if (TryMatchCopyBlock(stmts[i], out var sDst, out var sSrc, out var sSize, out var sEv)
+                && TryExtractCopyTarget(sDst, localTypes, enumMembers, out var directTarget, out var directKey)
+                && MatchesTargetByteSize(sSize, directKey, sizeofLocals, instanceFields)
+                && TryExtractCompatibleCopySource(sSrc, directKey, localTypes, forEachItems, signatures, isValueType, out var directSrc))
             {
-                var unwrappedSrc = UnwrapPointerCast(sSrc);
-                if (IsManagedValueSource(unwrappedSrc, localTypes))
-                {
-                    TryRecordRefinedType(directTarget, unwrappedSrc, localTypes, refinedTypes);
-                    output.Add(new StructuredStatement.Semantic(
-                        new SemanticStatement.Assign(directTarget, unwrappedSrc, sEv),
-                        sEv));
-                    changed = true;
-                    i++;
-                    continue;
-                }
+                TryRecordRefinedType(directTarget, directSrc, localTypes, refinedTypes);
+                output.Add(new StructuredStatement.Semantic(
+                    new SemanticStatement.Assign(directTarget, directSrc, sEv),
+                    sEv));
+                changed = true;
+                i++;
+                continue;
             }
 
             // 模式 3：InitBlockUnaligned(dstLocal, 0, size) → dstLocal = default;
-            if (TryMatchInitBlockZero(stmts[i], out var zDst, out var zEv)
-                && UnwrapPointerCast(zDst) is SemanticExpression.Local zeroTarget
-                && IsManagedValueLocal(zeroTarget, localTypes))
+            if (TryMatchInitBlockZero(stmts[i], out var zDst, out var zSize, out var zEv)
+                && TryExtractCopyTarget(zDst, localTypes, enumMembers, out var zeroTarget, out var zeroKey)
+                && MatchesTargetByteSize(zSize, zeroKey, sizeofLocals, instanceFields))
             {
                 var defaultExpr = new SemanticExpression.RuntimeIntrinsic("Default", [], zeroTarget.Type, zEv);
                 output.Add(new StructuredStatement.Semantic(
@@ -970,7 +468,7 @@ public static class HirLegalizer
                     }
                 }
                 && IsPointerOffsetExpression(ptrVal)
-                && IsManagedValueLocal(ptrTarget, localTypes)
+                && IsManagedValueLocal(ptrTarget, localTypes, enumMembers, out _)
                 && output[k + 1] is StructuredStatement.Semantic
                 {
                     Statement: SemanticStatement.Assign
@@ -993,15 +491,16 @@ public static class HirLegalizer
 
     private static StructuredStatement.Block CleanupDeadFgsAllocaLocals(
         StructuredStatement.Block root,
-        Dictionary<int, TypeConstraint> localTypes)
+        Dictionary<int, TypeConstraint> localTypes,
+        TargetAbiSpec abiSpec)
     {
-        // 仅在方法内实际存在 FGS 动态 alloca 标志（sizeof 或 16 字节对齐掩码 0x1FFFFFFF0）时启用，防止误触普通代码。
-        if (!HasFgsAllocaMarker(root))
+        // 仅在方法内实际存在 FGS 动态 alloca 标志（sizeof 或目标 ABI 栈对齐掩码）时启用，防止误触普通代码。
+        if (!HasFgsAllocaMarker(root, abiSpec))
         {
             return root;
         }
 
-        // 识别动态 alloca 算术局部（sizeof(...)、0 - N、sp - N、((long)(uint)x + 15) & 0x1FFFFFFF0、alloca - alignedSize）
+        // 识别动态 alloca 算术局部（sizeof(...)、0 - N、sp - N、((long)(uint)x + align-1) & mask、alloca - alignedSize）
         // 仅当整个方法内该局部只被其它死 alloca 局部或死 store.unknown/store.compound 引用（无任何读/调用/返回）时，迭代删除。
         var current = root;
         for (var round = 0; round < 8; round++)
@@ -1013,7 +512,7 @@ public static class HirLegalizer
                 if (stmt is SemanticStatement.Assign { Target: SemanticExpression.Local target, Value: var val })
                 {
                     allDefCounts[target.Id] = allDefCounts.GetValueOrDefault(target.Id) + 1;
-                    if (IsFgsAllocaArithmetic(val, allocaDefs))
+                    if (IsFgsAllocaArithmetic(val, allocaDefs, abiSpec))
                     {
                         allocaDefs.Add(target.Id);
                     }
@@ -1030,7 +529,7 @@ public static class HirLegalizer
                     if (stmt is SemanticStatement.Assign { Target: SemanticExpression.Local target, Value: var val }
                         && allDefCounts.GetValueOrDefault(target.Id) == 1
                         && !allocaDefs.Contains(target.Id)
-                        && IsFgsAllocaArithmetic(val, allocaDefs))
+                        && IsFgsAllocaArithmetic(val, allocaDefs, abiSpec))
                     {
                         allocaDefs.Add(target.Id);
                         grew = true;
@@ -1054,7 +553,7 @@ public static class HirLegalizer
                 }
 
                 if (stmt is SemanticStatement.StoreIntrinsic { Name: "store.unknown" or "store.compound" } store
-                    && IsStoreSolelyOverAllocaLocals(store, allocaDefs))
+                    && IsStoreSolelyOverAllocaLocals(store, allocaDefs, abiSpec))
                 {
                     continue;
                 }
@@ -1098,7 +597,7 @@ public static class HirLegalizer
                 break;
             }
 
-            var next = RemoveDeadAllocaStatements(current, deadAllocas, out var removedAny);
+            var next = RemoveDeadAllocaStatements(current, deadAllocas, abiSpec, out var removedAny);
             if (!removedAny)
             {
                 break;
@@ -1110,7 +609,53 @@ public static class HirLegalizer
         return current;
     }
 
-    private static bool HasFgsAllocaMarker(StructuredStatement.Block root)
+    private static bool IsStackAlignmentMask(long mask, TargetAbiSpec abiSpec)
+    {
+        if (MatchesAlignmentMask(mask, abiSpec.StackAlignmentBytes, abiSpec.PointerSize))
+        {
+            return true;
+        }
+
+        // Windows x86 / ILP32 使用 4 字节栈对齐（-4L / 0xFFFFFFFCL）；当管线只传 TargetAbi.X86_Cdecl/X86_Stdcall
+        // 而未带 isWindowsX86 时，StackAlignmentBytes 默认为 16，仍需识别 4 字节 x86 栈对齐掩码。
+        return abiSpec.Abi.Architecture == TargetArchitecture.X86
+            && abiSpec.PointerSize == 4
+            && abiSpec.StackAlignmentBytes != 4
+            && MatchesAlignmentMask(mask, 4, abiSpec.PointerSize);
+    }
+
+    private static bool MatchesAlignmentMask(long mask, int stackAlignmentBytes, int pointerSize)
+    {
+        var align = (ulong)Math.Max(1, stackAlignmentBytes);
+        if ((align & (align - 1)) != 0)
+        {
+            return false;
+        }
+
+        if (mask == -(long)align)
+        {
+            return true;
+        }
+
+        var low32Mask = (long)(0xFFFF_FFFFUL & ~(align - 1));
+        if (mask == low32Mask)
+        {
+            return true;
+        }
+
+        if (pointerSize == 8)
+        {
+            var arm64Mask = (long)(0x1_FFFF_FFFFUL & ~(align - 1));
+            if (mask == arm64Mask)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasFgsAllocaMarker(StructuredStatement.Block root, TargetAbiSpec abiSpec)
     {
         foreach (var stmt in StructuredExpressionWalk.Semantics(root))
         {
@@ -1122,8 +667,8 @@ public static class HirLegalizer
                 }
 
                 if (expr is SemanticExpression.Binary { Operator: "&" } andExpr
-                    && ((SemanticConstants.TryInt64(andExpr.Right, out var rMask) && rMask == AllocaAlignmentMask)
-                        || (SemanticConstants.TryInt64(andExpr.Left, out var lMask) && lMask == AllocaAlignmentMask)))
+                    && ((SemanticConstants.TryInt64(andExpr.Right, out var rMask) && IsStackAlignmentMask(rMask, abiSpec))
+                        || (SemanticConstants.TryInt64(andExpr.Left, out var lMask) && IsStackAlignmentMask(lMask, abiSpec))))
                 {
                     return true;
                 }
@@ -1141,7 +686,7 @@ public static class HirLegalizer
         UnwrapTrivialCast(expr) is SemanticExpression.Binary { Operator: "-" or "+" }
             or SemanticExpression.RuntimeIntrinsic { Name: "ptr.add" or "ptr.subtract" };
 
-    private static bool IsFgsAllocaArithmetic(SemanticExpression expr, HashSet<int> knownAllocaLocals)
+    private static bool IsFgsAllocaArithmetic(SemanticExpression expr, HashSet<int> knownAllocaLocals, TargetAbiSpec abiSpec)
     {
         switch (expr)
         {
@@ -1154,20 +699,20 @@ public static class HirLegalizer
                     return true;
                 }
 
-                return IsAllocaAtom(ptrOp.Arguments[0], knownAllocaLocals)
-                    && IsAllocaAtom(ptrOp.Arguments[1], knownAllocaLocals);
+                return IsAllocaAtom(ptrOp.Arguments[0], knownAllocaLocals, abiSpec)
+                    && IsAllocaAtom(ptrOp.Arguments[1], knownAllocaLocals, abiSpec);
             case SemanticExpression.Unary { Operator: "cast" or "zero_extend" or "sign_extend" or "truncate" or "zext" or "sext" or "trunc" } u:
-                return IsFgsAllocaArithmetic(u.Operand, knownAllocaLocals);
+                return IsFgsAllocaArithmetic(u.Operand, knownAllocaLocals, abiSpec);
             case SemanticExpression.Binary { Operator: "&" } andExpr
-                when (SemanticConstants.TryInt64(andExpr.Right, out var rMask) && (rMask == AllocaAlignmentMask || rMask == -16L))
-                     || (SemanticConstants.TryInt64(andExpr.Left, out var lMask) && (lMask == AllocaAlignmentMask || lMask == -16L)):
+                when (SemanticConstants.TryInt64(andExpr.Right, out var rMask) && IsStackAlignmentMask(rMask, abiSpec))
+                     || (SemanticConstants.TryInt64(andExpr.Left, out var lMask) && IsStackAlignmentMask(lMask, abiSpec)):
                 return true;
             case SemanticExpression.Binary { Operator: "-" or "+" } sub
                 when IsZeroOrDefaultBase(sub.Left)
                      && SemanticConstants.TryInt64(sub.Right, out _):
                 return true;
             case SemanticExpression.Binary { Operator: "-" or "+" } bin:
-                return IsAllocaAtom(bin.Left, knownAllocaLocals) && IsAllocaAtom(bin.Right, knownAllocaLocals);
+                return IsAllocaAtom(bin.Left, knownAllocaLocals, abiSpec) && IsAllocaAtom(bin.Right, knownAllocaLocals, abiSpec);
             case SemanticExpression.Local l:
                 return knownAllocaLocals.Contains(l.Id);
             default:
@@ -1175,14 +720,15 @@ public static class HirLegalizer
         }
     }
 
-    private static bool IsAllocaAtom(SemanticExpression expr, HashSet<int> knownAllocaLocals) =>
+    private static bool IsAllocaAtom(SemanticExpression expr, HashSet<int> knownAllocaLocals, TargetAbiSpec abiSpec) =>
         expr is SemanticExpression.Constant
         || (expr is SemanticExpression.Local l && knownAllocaLocals.Contains(l.Id))
-        || IsFgsAllocaArithmetic(expr, knownAllocaLocals);
+        || IsFgsAllocaArithmetic(expr, knownAllocaLocals, abiSpec);
 
     private static bool IsStoreSolelyOverAllocaLocals(
         SemanticStatement.StoreIntrinsic store,
-        HashSet<int> allocaDefs)
+        HashSet<int> allocaDefs,
+        TargetAbiSpec abiSpec)
     {
         var sawAlloca = false;
         foreach (var arg in store.Arguments)
@@ -1198,7 +744,7 @@ public static class HirLegalizer
                 continue;
             }
 
-            if (IsFgsAllocaArithmetic(arg, allocaDefs))
+            if (IsFgsAllocaArithmetic(arg, allocaDefs, abiSpec))
             {
                 sawAlloca = true;
                 continue;
@@ -1379,6 +925,7 @@ public static class HirLegalizer
     private static StructuredStatement.Block RemoveDeadAllocaStatements(
         StructuredStatement.Block block,
         HashSet<int> deadAllocas,
+        TargetAbiSpec abiSpec,
         out bool removedAny)
     {
         removedAny = false;
@@ -1399,7 +946,7 @@ public static class HirLegalizer
                 {
                     Statement: SemanticStatement.StoreIntrinsic { Name: "store.unknown" or "store.compound" } store
                 }
-                && IsStoreSolelyOverAllocaLocals(store, deadAllocas))
+                && IsStoreSolelyOverAllocaLocals(store, deadAllocas, abiSpec))
             {
                 removedAny = true;
                 continue;
@@ -1408,7 +955,7 @@ public static class HirLegalizer
             var subRemoved = false;
             var mapped = MapChildBlocks(stmt, child =>
             {
-                var nextChild = RemoveDeadAllocaStatements(child, deadAllocas, out var r);
+                var nextChild = RemoveDeadAllocaStatements(child, deadAllocas, abiSpec, out var r);
                 subRemoved |= r;
                 return nextChild;
             });
@@ -1423,10 +970,12 @@ public static class HirLegalizer
         StructuredStatement stmt,
         out SemanticExpression dest,
         out SemanticExpression src,
+        out SemanticExpression size,
         out EvidenceSet evidence)
     {
         dest = null!;
         src = null!;
+        size = null!;
         evidence = EvidenceSet.Empty;
         if (stmt is StructuredStatement.Semantic
             {
@@ -1442,6 +991,7 @@ public static class HirLegalizer
         {
             dest = call.Arguments[0];
             src = call.Arguments[1];
+            size = call.Arguments[2];
             evidence = s.Evidence;
             return true;
         }
@@ -1452,9 +1002,11 @@ public static class HirLegalizer
     private static bool TryMatchInitBlockZero(
         StructuredStatement stmt,
         out SemanticExpression dest,
+        out SemanticExpression size,
         out EvidenceSet evidence)
     {
         dest = null!;
+        size = null!;
         evidence = EvidenceSet.Empty;
         if (stmt is StructuredStatement.Semantic
             {
@@ -1471,6 +1023,7 @@ public static class HirLegalizer
             && fill == 0)
         {
             dest = call.Arguments[0];
+            size = call.Arguments[2];
             evidence = s.Evidence;
             return true;
         }
@@ -1478,20 +1031,403 @@ public static class HirLegalizer
         return false;
     }
 
-    private static bool IsManagedValueLocal(SemanticExpression.Local local, Dictionary<int, TypeConstraint> localTypes)
+    private static Dictionary<int, TypeKey> CollectSingleDefSizeOfLocals(StructuredStatement.Block root)
     {
-        var type = localTypes.TryGetValue(local.Id, out var unified) ? unified : local.Type;
-        return type is TypeConstraint.ManagedValue or TypeConstraint.ManagedReference { Type: not null };
+        var counts = new Dictionary<int, int>();
+        var sizes = new Dictionary<int, TypeKey>();
+        foreach (var stmt in StructuredExpressionWalk.Semantics(root))
+        {
+            if (stmt is SemanticStatement.Assign { Target: SemanticExpression.Local target, Value: var val })
+            {
+                counts[target.Id] = counts.GetValueOrDefault(target.Id) + 1;
+                if (TryExtractSizeOfTypeKey(val, out var sizeKey))
+                {
+                    sizes[target.Id] = sizeKey;
+                }
+            }
+        }
+
+        return sizes
+            .Where(kv => counts.GetValueOrDefault(kv.Key) == 1)
+            .ToDictionary(kv => kv.Key, kv => kv.Value);
     }
 
-    private static bool IsManagedValueSource(SemanticExpression expr, Dictionary<int, TypeConstraint> localTypes)
+    private static Dictionary<int, SemanticExpression> CollectForEachItemCollections(StructuredStatement root)
     {
-        // foreach 项局部（有时标注为 NativePointer / Unknown）或 enumerator.Current 调用都是有效托管值源
-        return expr is SemanticExpression.Local
-            or SemanticExpression.Call
-            or SemanticExpression.Field
-            or SemanticExpression.Parameter
-            or SemanticExpression.ArrayElement;
+        var result = new Dictionary<int, SemanticExpression>();
+        void Scan(StructuredStatement stmt)
+        {
+            if (stmt is StructuredStatement.ForEach { Item: { } feItem } fe)
+            {
+                result.TryAdd(feItem.Id, fe.Collection);
+            }
+
+            foreach (var child in ChildBlocksOf(stmt))
+            {
+                foreach (var s in child.Statements)
+                {
+                    Scan(s);
+                }
+            }
+        }
+
+        Scan(root);
+        return result;
+    }
+
+    private static bool TryExtractSizeOfTypeKey(SemanticExpression expr, out TypeKey key)
+    {
+        key = default;
+        if (UnwrapTrivialCast(expr) is not SemanticExpression.RuntimeIntrinsic
+            {
+                Name: "sizeof" or "SizeOf" or "runtime.sizeof",
+                Arguments: [var arg]
+            })
+        {
+            return false;
+        }
+
+        if (arg is SemanticExpression.Constant { Value: TypeKey constantKey })
+        {
+            key = constantKey;
+            return true;
+        }
+
+        if (arg is SemanticExpression.RuntimeIntrinsic { Name: var name } intr)
+        {
+            if (intr.Type is TypeConstraint.ManagedValue { Type: { } vt })
+            {
+                key = vt;
+                return true;
+            }
+
+            if (intr.Type is TypeConstraint.ManagedReference { Type: { } rt } && rt.Name != "Type")
+            {
+                key = rt;
+                return true;
+            }
+
+            var prefix = name.StartsWith("metadata.type:", StringComparison.Ordinal)
+                ? "metadata.type:"
+                : name.StartsWith("typeof:", StringComparison.Ordinal)
+                    ? "typeof:"
+                    : null;
+            if (prefix is not null)
+            {
+                var raw = name[prefix.Length..];
+                var colon = raw.IndexOf(':');
+                var asm = colon > 0 ? raw[..colon] : "";
+                var fullName = colon > 0 && colon + 1 < raw.Length ? raw[(colon + 1)..] : raw;
+                if (fullName.Length > 0)
+                {
+                    var dot = fullName.LastIndexOf('.');
+                    var ns = dot > 0 ? fullName[..dot] : "";
+                    var typeName = dot > 0 ? fullName[(dot + 1)..] : fullName;
+                    key = new TypeKey(asm, ns, typeName);
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool MatchesTargetByteSize(
+        SemanticExpression sizeExpr,
+        TypeKey targetKey,
+        IReadOnlyDictionary<int, TypeKey> sizeofLocals,
+        IInstanceFieldLookup? instanceFields)
+    {
+        if (TryExtractSizeOfTypeKey(sizeExpr, out var intrinsicSizeKey))
+        {
+            return IsCompatibleManagedValueKey(targetKey, intrinsicSizeKey);
+        }
+
+        var unwrapped = UnwrapTrivialCast(sizeExpr);
+
+        if (unwrapped is SemanticExpression.Local szLocal
+            && sizeofLocals.TryGetValue(szLocal.Id, out var localSizeKey))
+        {
+            return IsCompatibleManagedValueKey(targetKey, localSizeKey);
+        }
+
+        if (SemanticConstants.TryInt64(unwrapped, out var bytes) && bytes > 0)
+        {
+            if (instanceFields?.UnboxedInstanceSize(targetKey) is { } expectedSize and > 0)
+            {
+                return bytes == expectedSize;
+            }
+
+            if (TryKnownPrimitiveSize(targetKey, out var primitiveSize))
+            {
+                return bytes == primitiveSize;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryKnownPrimitiveSize(TypeKey key, out int size)
+    {
+        if (key.Namespace == "System" && !key.IsConstructed)
+        {
+            size = key.Name switch
+            {
+                "Boolean" or "Byte" or "SByte" => 1,
+                "Int16" or "UInt16" or "Char" => 2,
+                "Int32" or "UInt32" or "Single" => 4,
+                "Int64" or "UInt64" or "Double" => 8,
+                "Decimal" or "Guid" => 16,
+                _ => 0
+            };
+            return size > 0;
+        }
+
+        size = 0;
+        return false;
+    }
+
+    private static bool IsManagedValueLocal(
+        SemanticExpression.Local local,
+        Dictionary<int, TypeConstraint> localTypes,
+        IEnumMemberNamer? enumMembers,
+        out TypeKey typeKey)
+    {
+        var type = localTypes.TryGetValue(local.Id, out var unified) ? unified : local.Type;
+        if (type is TypeConstraint.ManagedValue { Type: var tk }
+            && tk.FullName != "System.Void"
+            && enumMembers?.IsEnum(tk) != true)
+        {
+            typeKey = tk;
+            return true;
+        }
+
+        typeKey = default;
+        return false;
+    }
+
+    private static SemanticExpression UnwrapSingleCastOrAddressOf(SemanticExpression expr) =>
+        expr switch
+        {
+            SemanticExpression.AddressOf addr => addr.Target,
+            SemanticExpression.Unary { Operator: "cast" or "bitcast", Operand: var op } => op,
+            _ => expr
+        };
+
+    private static bool TryExtractCopyTarget(
+        SemanticExpression rawDst,
+        Dictionary<int, TypeConstraint> localTypes,
+        IEnumMemberNamer? enumMembers,
+        out SemanticExpression.Local targetLocal,
+        out TypeKey targetKey)
+    {
+        var inner = UnwrapSingleCastOrAddressOf(rawDst);
+        if (inner is SemanticExpression.Local local
+            && IsManagedValueLocal(local, localTypes, enumMembers, out targetKey))
+        {
+            targetLocal = local;
+            return true;
+        }
+
+        targetLocal = null!;
+        targetKey = default;
+        return false;
+    }
+
+    private static bool TryExtractCompatibleCopySource(
+        SemanticExpression rawSrc,
+        TypeKey targetKey,
+        Dictionary<int, TypeConstraint> localTypes,
+        IReadOnlyDictionary<int, SemanticExpression> forEachItems,
+        IMethodSignatureLookup? signatures,
+        Func<TypeKey, bool?>? isValueType,
+        out SemanticExpression unwrappedSrc)
+    {
+        var inner = UnwrapSingleCastOrAddressOf(rawSrc);
+        if (inner is SemanticExpression.Local sl && forEachItems.TryGetValue(sl.Id, out var collection))
+        {
+            if (TryResolveCollectionElementType(collection, localTypes, signatures, isValueType) is { } elemType)
+            {
+                if (TryExtractManagedValueKey(elemType, out var elemKey)
+                    && IsCompatibleManagedValueKey(targetKey, elemKey))
+                {
+                    unwrappedSrc = inner;
+                    return true;
+                }
+
+                unwrappedSrc = null!;
+                return false;
+            }
+
+            // 无法解析集合元素类型：仅当循环变量自身已确认是兼容的 ManagedValue 时才放行
+            var itemType = localTypes.TryGetValue(sl.Id, out var uItem) ? uItem : sl.Type;
+            if (TryExtractManagedValueKey(itemType, out var itemKey)
+                && IsCompatibleManagedValueKey(targetKey, itemKey))
+            {
+                unwrappedSrc = inner;
+                return true;
+            }
+
+            unwrappedSrc = null!;
+            return false;
+        }
+
+        var innerType = inner is SemanticExpression.Local localSrc && localTypes.TryGetValue(localSrc.Id, out var resolved)
+            ? resolved
+            : inner.Type;
+
+        if (innerType is TypeConstraint.ManagedValue { Type: var valKey }
+            && IsCompatibleManagedValueKey(targetKey, valKey)
+            && inner is SemanticExpression.Local or SemanticExpression.Call or SemanticExpression.Field or SemanticExpression.Parameter or SemanticExpression.ArrayElement)
+        {
+            unwrappedSrc = inner;
+            return true;
+        }
+
+        if (innerType is TypeConstraint.ManagedByRef { Type: { } byRefKey }
+            && IsCompatibleManagedValueKey(targetKey, byRefKey)
+            && inner is SemanticExpression.Local or SemanticExpression.Call or SemanticExpression.Field or SemanticExpression.Parameter or SemanticExpression.ArrayElement)
+        {
+            unwrappedSrc = inner;
+            return true;
+        }
+
+        unwrappedSrc = null!;
+        return false;
+    }
+
+    private static bool TryExtractManagedValueKey(TypeConstraint type, out TypeKey key)
+    {
+        if (type is TypeConstraint.ManagedValue { Type: var vk })
+        {
+            key = vk;
+            return true;
+        }
+
+        key = default;
+        return false;
+    }
+
+    private static bool IsCompatibleManagedValueKey(TypeKey targetKey, TypeKey sourceKey)
+    {
+        if (!TypeKey.SameDefinition(targetKey, sourceKey))
+        {
+            return false;
+        }
+
+        if (targetKey.IsConstructed && sourceKey.IsConstructed && targetKey.Arguments.Length == sourceKey.Arguments.Length)
+        {
+            for (var i = 0; i < targetKey.Arguments.Length; i++)
+            {
+                var tArg = targetKey.Arguments[i];
+                var sArg = sourceKey.Arguments[i];
+                if (IsErasedOrGenericArg(tArg) || IsErasedOrGenericArg(sArg))
+                {
+                    continue;
+                }
+
+                if (!IsCompatibleManagedValueKey(tArg, sArg))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsErasedOrGenericArg(TypeKey arg) =>
+        arg is { Namespace: "System", Name: "Object" }
+        || arg.Name is FullySharedGenericAbi.AnyTypeName or FullySharedGenericAbi.StructTypeName
+        || (string.IsNullOrEmpty(arg.Namespace) && string.IsNullOrEmpty(arg.Assembly) && arg.Arguments.IsDefaultOrEmpty);
+
+    private static bool IsForEachCollectionCompatibleWithCopyTarget(
+        StructuredStatement.ForEach fe,
+        TypeKey copyKey,
+        Dictionary<int, TypeConstraint> localTypes,
+        IMethodSignatureLookup? signatures,
+        Func<TypeKey, bool?>? isValueType)
+    {
+        var elemType = TryResolveCollectionElementType(fe.Collection, localTypes, signatures, isValueType);
+        if (elemType is not null)
+        {
+            return TryExtractManagedValueKey(elemType, out var elemKey)
+                && IsCompatibleManagedValueKey(copyKey, elemKey);
+        }
+
+        var itemType = fe.Item is { } item && localTypes.TryGetValue(item.Id, out var uItem) ? uItem : fe.Item?.Type;
+        return itemType is not null
+            && TryExtractManagedValueKey(itemType, out var itemKey)
+            && IsCompatibleManagedValueKey(copyKey, itemKey);
+    }
+
+    private static TypeConstraint? TryResolveCollectionElementType(
+        SemanticExpression collection,
+        IReadOnlyDictionary<int, TypeConstraint> localTypes,
+        IMethodSignatureLookup? signatures,
+        Func<TypeKey, bool?>? isValueType)
+    {
+        var collectionType = collection is SemanticExpression.Local collLocal
+            && localTypes.TryGetValue(collLocal.Id, out var unified)
+                ? unified
+                : collection.Type;
+        var evidence = collection.Evidence;
+
+        if (ManagedArrayType.TryElement(collectionType, isValueType, out var arrayElem))
+        {
+            return arrayElem;
+        }
+
+        TypeKey? colKey = collectionType switch
+        {
+            TypeConstraint.ManagedReference { Type: { } rk } => rk,
+            TypeConstraint.ManagedValue { Type: var vk } => vk,
+            _ => null
+        };
+        if (colKey is not { } key)
+        {
+            return null;
+        }
+
+        if (key.FullName == "System.String")
+        {
+            return new TypeConstraint.Integer(16, Signedness.Unsigned, evidence, IsCharacter: true);
+        }
+
+        if (key.Arguments.Length == 1
+            && key.Name is "List`1" or "IList`1" or "IEnumerable`1" or "ICollection`1"
+                or "IReadOnlyList`1" or "IReadOnlyCollection`1" or "HashSet`1" or "Queue`1" or "Stack`1" or "LinkedList`1"
+                or "Span`1" or "ReadOnlySpan`1" or "Memory`1" or "ReadOnlyMemory`1" or "ArraySegment`1"
+                or "ImmutableArray`1" or "ImmutableList`1" or "SortedSet`1" or "ConcurrentBag`1" or "ConcurrentQueue`1" or "ConcurrentStack`1")
+        {
+            return ManagedArrayType.ConstraintOf(key.Arguments[0], evidence, isValueType);
+        }
+
+        if (key.Arguments.Length == 2
+            && key.Name is "Dictionary`2" or "IDictionary`2" or "IReadOnlyDictionary`2"
+                or "SortedDictionary`2" or "SortedList`2" or "ConcurrentDictionary`2")
+        {
+            return new TypeConstraint.ManagedValue(
+                new TypeKey("mscorlib.dll", "System.Collections.Generic", "KeyValuePair`2", key.Arguments),
+                evidence);
+        }
+
+        if (signatures is not null
+            && signatures.TryGetReturnType(new MethodKey(key, "GetEnumerator"), 0, out var enumeratorTypeName)
+            && !string.IsNullOrEmpty(enumeratorTypeName))
+        {
+            var enumKey = CSharpTypeRenderer.FromPrintedName(key.Assembly, enumeratorTypeName);
+            if (signatures.TryGetReturnType(new MethodKey(enumKey, "get_Current"), 0, out var currentTypeName)
+                && !string.IsNullOrEmpty(currentTypeName))
+            {
+                return ManagedArrayType.ConstraintOf(
+                    CSharpTypeRenderer.FromPrintedName(enumKey.Assembly, currentTypeName),
+                    evidence,
+                    isValueType);
+            }
+        }
+
+        return null;
     }
 
     private static void TryRecordRefinedType(
@@ -1609,13 +1545,15 @@ public static class HirLegalizer
 
     private static StructuredStatement.Block FoldPostCtorStructWrites(
         StructuredStatement.Block block,
-        IParameterNameLookup? parameterNames)
+        IReadOnlyDictionary<int, TypeConstraint> localTypes,
+        IParameterNameLookup? parameterNames,
+        Func<MethodKey, int, string, bool>? ctorParamMapsDirectlyToField)
     {
         var changed = false;
         var mapped = new List<StructuredStatement>(block.Statements.Length);
         foreach (var stmt in block.Statements)
         {
-            var next = MapChildBlocks(stmt, child => FoldPostCtorStructWrites(child, parameterNames));
+            var next = MapChildBlocks(stmt, child => FoldPostCtorStructWrites(child, localTypes, parameterNames, ctorParamMapsDirectlyToField));
             if (!ReferenceEquals(next, stmt))
             {
                 changed = true;
@@ -1666,9 +1604,16 @@ public static class HirLegalizer
                         && nestedLocal.Id == structLocal.Id
                         && writeVal is SemanticExpression.Field rhsField
                         && string.Equals(rhsField.Key.Name, targetField.Key.Name, StringComparison.Ordinal)
-                        && rhsField.Receiver is { } rhsOwner)
+                        && rhsField.Receiver is { } rhsOwner
+                        && !MentionsLocal(rhsOwner, structLocal.Id)
+                        && IsSafeStructFoldExpression(rhsOwner, newObj, localTypes))
                     {
-                        var paramIndex = MatchCtorParameterIndex(outerField.Key.Name, newObj, hasParamNames ? paramNames : default, rhsOwner);
+                        var paramIndex = MatchCtorParameterIndex(
+                            ctorKey,
+                            outerField.Key.Name,
+                            newObj,
+                            hasParamNames ? paramNames : default,
+                            ctorParamMapsDirectlyToField);
                         if (paramIndex >= 0 && SameExpression(argsBuilder[paramIndex], rhsOwner))
                         {
                             consumed++;
@@ -1680,9 +1625,15 @@ public static class HirLegalizer
                     // 情况 2：直接字段/自动属性写，例如 `r.HasLandingPoint = true;`
                     if (targetField.Receiver is SemanticExpression.Local directLocal
                         && directLocal.Id == structLocal.Id
-                        && !MentionsLocal(writeVal, structLocal.Id))
+                        && !MentionsLocal(writeVal, structLocal.Id)
+                        && IsSafeStructFoldExpression(writeVal, newObj, localTypes))
                     {
-                        var paramIndex = MatchCtorParameterIndex(targetField.Key.Name, newObj, hasParamNames ? paramNames : default, writeVal);
+                        var paramIndex = MatchCtorParameterIndex(
+                            ctorKey,
+                            targetField.Key.Name,
+                            newObj,
+                            hasParamNames ? paramNames : default,
+                            ctorParamMapsDirectlyToField);
                         if (paramIndex >= 0)
                         {
                             // 子情况 2a：与已传入的构造实参完全等价 → 冗余写直接移除
@@ -1730,31 +1681,26 @@ public static class HirLegalizer
     }
 
     private static int MatchCtorParameterIndex(
+        MethodKey ctorKey,
         string fieldName,
         SemanticExpression.NewObject newObj,
         ImmutableArray<string> paramNames,
-        SemanticExpression candidateValue)
+        Func<MethodKey, int, string, bool>? ctorParamMapsDirectlyToField)
     {
-        var logicalName = NormalizeMemberName(fieldName);
-        if (!paramNames.IsDefaultOrEmpty && paramNames.Length == newObj.Arguments.Length)
+        if (paramNames.IsDefaultOrEmpty || paramNames.Length != newObj.Arguments.Length)
         {
-            for (var p = 0; p < paramNames.Length; p++)
-            {
-                if (string.Equals(NormalizeMemberName(paramNames[p]), logicalName, StringComparison.OrdinalIgnoreCase))
-                {
-                    return p;
-                }
-            }
+            return -1;
         }
 
-        // 无形参名元数据时的保守回退：仅当某实参与 candidateValue 完全一致，且类型唯一匹配时命中
+        var logicalName = NormalizeMemberName(fieldName);
         var matchIndex = -1;
-        for (var p = 0; p < newObj.Arguments.Length; p++)
+        for (var p = 0; p < paramNames.Length; p++)
         {
-            if (SameExpression(newObj.Arguments[p], candidateValue))
+            if (string.Equals(NormalizeMemberName(paramNames[p]), logicalName, StringComparison.OrdinalIgnoreCase))
             {
                 if (matchIndex >= 0)
                 {
+                    // 同名或归一化后重名形参存在歧义，拒绝猜测
                     return -1;
                 }
 
@@ -1762,7 +1708,83 @@ public static class HirLegalizer
             }
         }
 
+        if (matchIndex < 0)
+        {
+            return -1;
+        }
+
+        if (ctorParamMapsDirectlyToField is not null
+            && !ctorParamMapsDirectlyToField(ctorKey, matchIndex, fieldName))
+        {
+            return -1;
+        }
+
         return matchIndex;
+    }
+
+    private static bool IsSafeStructFoldExpression(
+        SemanticExpression expr,
+        SemanticExpression.NewObject newObj,
+        IReadOnlyDictionary<int, TypeConstraint> localTypes)
+    {
+        switch (expr)
+        {
+            case SemanticExpression.Constant:
+                return true;
+            case SemanticExpression.RuntimeIntrinsic ri:
+                return (ri.Name is "Default" or "default" or "sizeof" or "SizeOf" or "runtime.sizeof"
+                        || ri.Name.StartsWith("metadata.type:", StringComparison.Ordinal))
+                    && ri.Arguments.All(a => a is SemanticExpression.Constant || IsSafeStructFoldExpression(a, newObj, localTypes));
+            case SemanticExpression.Local l:
+                return !IsPotentiallyMutatedByCtor(l, newObj);
+            case SemanticExpression.Parameter p:
+                return p.Index >= 0
+                    && p.Type is not TypeConstraint.ManagedByRef
+                    && !IsPotentiallyMutatedByCtor(p, newObj);
+            case SemanticExpression.Field f:
+                if (f.IsStatic || f.Receiver is null)
+                {
+                    return false;
+                }
+
+                var receiverType = f.Receiver is SemanticExpression.Local rl && localTypes.TryGetValue(rl.Id, out var lt)
+                    ? lt
+                    : f.Receiver.Type;
+                return receiverType is TypeConstraint.ManagedValue
+                    && IsSafeStructFoldExpression(f.Receiver, newObj, localTypes);
+            case SemanticExpression.Unary u:
+                return u.Operator is not ("throw" or "await" or "deref" or "*" or "box")
+                    && IsSafeStructFoldExpression(u.Operand, newObj, localTypes);
+            case SemanticExpression.Binary b:
+                return (b.Operator is not ("/" or "%")
+                        || (SemanticConstants.TryInt64(b.Right, out var divisor) && divisor != 0))
+                    && IsSafeStructFoldExpression(b.Left, newObj, localTypes)
+                    && IsSafeStructFoldExpression(b.Right, newObj, localTypes);
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsPotentiallyMutatedByCtor(SemanticExpression target, SemanticExpression.NewObject newObj)
+    {
+        for (var idx = 0; idx < newObj.Arguments.Length; idx++)
+        {
+            var arg = newObj.Arguments[idx];
+            if (arg is SemanticExpression.AddressOf addr && MentionsReceiver(addr.Target, target))
+            {
+                return true;
+            }
+
+            if (!newObj.ParameterTypes.IsDefaultOrEmpty
+                && idx < newObj.ParameterTypes.Length
+                && newObj.ParameterTypes[idx] is TypeConstraint.ManagedByRef { Direction: ByRefDirection.Ref or ByRefDirection.Out }
+                && MentionsReceiver(UnwrapSingleCastOrAddressOf(arg), target))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static string NormalizeMemberName(string name)
@@ -1795,7 +1817,8 @@ public static class HirLegalizer
     private static SemanticExpression LegalizeExpression(
         SemanticExpression expr,
         Dictionary<int, TypeConstraint> localTypes,
-        IEnumMemberNamer? enumMembers)
+        IEnumMemberNamer? enumMembers,
+        Func<TypeKey, bool?>? isValueType)
     {
         System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
         // 规则 4a：ARM64/LLVM 位或空引用判等
@@ -1821,8 +1844,8 @@ public static class HirLegalizer
                 {
                     var leftOp = UnwrapTrivialCast(bitOr.Left);
                     var rightOp = UnwrapTrivialCast(bitOr.Right);
-                    if (IsManagedReferenceLike(leftOp, localTypes, enumMembers)
-                        && IsManagedReferenceLike(rightOp, localTypes, enumMembers))
+                    if (IsManagedReferenceLike(leftOp, localTypes, enumMembers, isValueType)
+                        && IsManagedReferenceLike(rightOp, localTypes, enumMembers, isValueType))
                     {
                         var boolType = new TypeConstraint.Integer(1, Signedness.Unsigned, cmp.Evidence);
                         var nullConst = new SemanticExpression.Constant(null, new TypeConstraint.ManagedReference(null, cmp.Evidence), cmp.Evidence);
@@ -1834,8 +1857,8 @@ public static class HirLegalizer
                     }
                 }
 
-                // `(long)refExpr == 0` / `refExpr == 0` / `genericT == 0` → `refExpr == null`
-                if (IsManagedReferenceLike(unwrappedSubject, localTypes, enumMembers))
+                // `(long)refExpr == 0` / `refExpr == 0` → `refExpr == null`
+                if (IsManagedReferenceLike(unwrappedSubject, localTypes, enumMembers, isValueType))
                 {
                     var nullConst = new SemanticExpression.Constant(null, new TypeConstraint.ManagedReference(null, cmp.Evidence), cmp.Evidence);
                     return cmp with { Left = unwrappedSubject, Right = nullConst };
@@ -1843,12 +1866,13 @@ public static class HirLegalizer
             }
         }
 
-        // 规则 4c：位级恒等化简 `truncate_32(zero_extend_64(cast_u32(inner_32)))` → `inner_32`
-        // 32 位截断只读低 32 位，外层由 ARM64 隐式零扩展引入的 `(ulong)(uint)` 在截回 32 位时完全抵消。
+        // 规则 4c：位级恒等化简 `truncate_32(zero_extend_64([cast_32](inner_32)))` → `inner_32`
+        // 仅当目标宽度、内层（及可选中间强转）均严格为 32 位且符号性完全一致（非 char）时可抵消；
+        // 绝不可丢弃 <32 位（sbyte/byte/short/ushort/bool/char）或 signed <-> unsigned 之间的截断/零扩展！
         if (expr is SemanticExpression.Unary
             {
                 Operator: "truncate" or "trunc",
-                Type: TypeConstraint.Integer { Width: 32 },
+                Type: TypeConstraint.Integer { Width: 32, Signedness: var targetSigned, IsCharacter: false },
                 Operand: SemanticExpression.Unary
                 {
                     Operator: "zero_extend" or "zext",
@@ -1856,10 +1880,24 @@ public static class HirLegalizer
                 }
             })
         {
-            var inner = zextOperand is SemanticExpression.Unary { Operator: "cast", Operand: var castInner }
-                ? castInner
-                : zextOperand;
-            if (inner.Type is TypeConstraint.Integer { Width: <= 32 })
+            SemanticExpression? inner = null;
+            if (zextOperand is SemanticExpression.Unary
+                {
+                    Operator: "cast",
+                    Type: TypeConstraint.Integer { Width: 32, Signedness: var castSigned, IsCharacter: false },
+                    Operand: var castInner
+                }
+                && castSigned == targetSigned)
+            {
+                inner = castInner;
+            }
+            else if (zextOperand is not SemanticExpression.Unary { Operator: "cast" })
+            {
+                inner = zextOperand;
+            }
+
+            if (inner?.Type is TypeConstraint.Integer { Width: 32, Signedness: var innerSigned, IsCharacter: false }
+                && innerSigned == targetSigned)
             {
                 return inner;
             }
@@ -1883,27 +1921,20 @@ public static class HirLegalizer
     private static bool IsManagedReferenceLike(
         SemanticExpression expr,
         Dictionary<int, TypeConstraint> localTypes,
-        IEnumMemberNamer? enumMembers)
+        IEnumMemberNamer? enumMembers,
+        Func<TypeKey, bool?>? isValueType)
     {
         var type = expr is SemanticExpression.Local l && localTypes.TryGetValue(l.Id, out var u) ? u : expr.Type;
         if (type is TypeConstraint.ManagedReference mr)
         {
-            return mr.Type is not { } key || enumMembers?.IsEnum(key) != true;
+            return mr.Type is not { } key
+                || (enumMembers?.IsEnum(key) != true
+                    && (isValueType?.Invoke(key) != true || CSharpTypeRenderer.IsNullable(key)));
         }
 
-        // 裸泛型形参（如 `ref T` 解引用后的 `ManagedValue(T)`）在 C# 中同样绝不能做位运算或与整数 0 比较，
-        // 按标准引用/泛型判空重写为 `== null` / `!= null`（完全合法且还原源码语义）。
-        if (type is TypeConstraint.ManagedValue { Type: var valKey }
-            && string.IsNullOrEmpty(valKey.Namespace)
-            && !string.IsNullOrEmpty(valKey.Name)
-            && !valKey.Name.Contains('.')
-            && !valKey.Name.Contains('`')
-            && !valKey.Name.Contains('[')
-            && !valKey.Name.Contains('+')
-            && valKey.Name != "Void"
-            && enumMembers?.IsEnum(valKey) != true)
+        if (type is TypeConstraint.ManagedValue { Type: var valKey })
         {
-            return true;
+            return CSharpTypeRenderer.IsNullable(valKey);
         }
 
         return false;

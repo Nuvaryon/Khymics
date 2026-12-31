@@ -37,7 +37,7 @@ internal sealed class AccessPathFacts
     public static bool IsLoosePure(SemanticExpression expression, int depth = 0) => depth <= 32 && expression switch
     {
         SemanticExpression.Constant or SemanticExpression.Local or SemanticExpression.Parameter => true,
-        SemanticExpression.Binary { Operator: "+" or "-" or "<<" or ">>" or "*" } binary =>
+        SemanticExpression.Binary { Operator: "+" or "-" or "<<" or ">>" or "*" or "|" or "or" } binary =>
             IsLoosePure(binary.Left, depth + 1) && IsLoosePure(binary.Right, depth + 1),
         SemanticExpression.Unary { Operator: "sign_extend" or "zero_extend" or "int_convert" or "uint_convert" } unary =>
             IsLoosePure(unary.Operand, depth + 1),
@@ -56,47 +56,32 @@ internal sealed class AccessPathFacts
     public bool IsCovered(int local) => !_uncovered.Contains(local);
 
     private readonly IInstanceFieldLookup? _layout;
+    private readonly int _pointerBytes;
+    private readonly ManagedArrayType.ManagedArrayLayout _arrayLayout;
+
+    internal int PointerBytes => _pointerBytes;
+    internal ManagedArrayType.ManagedArrayLayout ArrayLayout => _arrayLayout;
+
+    public AccessPathFacts(
+        SemanticMethod method,
+        IReadOnlyDictionary<int, SemanticExpression>? outerDefinitions = null)
+        : this(method, null, outerDefinitions)
+    {
+    }
 
     public AccessPathFacts(
         SemanticMethod method,
         IInstanceFieldLookup? layout,
-        IReadOnlyDictionary<int, SemanticExpression>? outerDefinitions = null)
-        : this(method, outerDefinitions)
-    {
-        _layout = layout;
-    }
-
-    /// <summary>
-    /// 这个值类型按 AAPCS64 B.4 按引用传：大于 16 字节、不是 HFA 的复合类型由调用方拷进内存、传那份拷贝的地址，
-    /// 形参寄存器里是地址（被调方按位移读字段）。布局说不清（体积查不到、类型还带类型形参）时不认。
-    /// </summary>
-    public bool PassedByReference(Model.TypeKey type) =>
-        _layout is { } layout
-        && AbiTypeKeys.IsFullyBound(type)
-        && layout.IsValueType(type) == true
-        && layout.UnboxedInstanceSize(type) is > 16
-        && (layout as IAbiLayoutClassifier)?.Classify(new TypeConstraint.ManagedValue(type, Evidence.EvidenceSet.Empty)) is not { IsHomogeneousFloatingAggregate: true };
-
-    /// <summary>值类型体积 ≤ 16 字节（或布局未知），AAPCS64 下可经通用寄存器按值传参；&gt;16B 的 HFA（如 double[3]/double[4]）走浮点寄存器，绝非内存基址。</summary>
-    public bool IsSmallValueParam(Model.TypeKey type) =>
-        !(_layout is { } layout
-            && AbiTypeKeys.IsFullyBound(type)
-            && layout.UnboxedInstanceSize(type) is > 16);
-
-    /// <summary>按 metadata 字段图判断值类型布局是否随开放/完全共享泛型参数变化。</summary>
-    public bool LayoutVariesWithShared(Model.TypeKey type) =>
-        FullySharedGenericAbi.LayoutVariesWithShared(type, _layout, _method.Method.DeclaringType);
-
-    public bool IsUncovered(int localId) => _uncovered.Contains(localId);
-
-    public AccessPathFacts(
-        SemanticMethod method,
-        IReadOnlyDictionary<int, SemanticExpression>? outerDefinitions = null)
+        IReadOnlyDictionary<int, SemanticExpression>? outerDefinitions = null,
+        int? pointerSize = null)
     {
         _method = method;
+        _layout = layout;
         _outerDefinitions = outerDefinitions;
+        _pointerBytes = SemanticLayoutHelper.ResolvePointerSize(method, layout, pointerSize: pointerSize);
+        _arrayLayout = ManagedArrayType.LayoutFor(_pointerBytes);
         _uncovered = DefinitionCoverage.Uncovered(method);
-        foreach (var statement in method.Blocks.SelectMany(block => block.Statements))
+        foreach (var statement in SemanticMethodWalk.AllStatements(method))
         {
             if (statement is not SemanticStatement.Assign assign)
             {
@@ -130,12 +115,43 @@ internal sealed class AccessPathFacts
             _assignCounts[written] = _assignCounts.GetValueOrDefault(written) + 1;
         }
 
+        foreach (var id in _single.Keys.ToArray())
+        {
+            if (_assignCounts.GetValueOrDefault(id) != 1 || _uncovered.Contains(id))
+            {
+                _single.Remove(id);
+            }
+        }
+
         var assignsByLocal = CollectAssignmentsByLocal(method);
         CollectPinnedArrayBases(assignsByLocal, byRefLocals);
         CollectInteriorArrayDataLocals(assignsByLocal, byRefLocals);
         CollectAgreedPureDefinitions(assignsByLocal, byRefLocals);
         CollectZeroLow32Locals(assignsByLocal, byRefLocals, _uncovered, _zeroLow32Locals);
     }
+
+    /// <summary>
+    /// 这个值类型按 AAPCS64 B.4 按引用传：大于 16 字节、不是 HFA 的复合类型由调用方拷进内存、传那份拷贝的地址，
+    /// 形参寄存器里是地址（被调方按位移读字段）。布局说不清（体积查不到、类型还带类型形参）时不认。
+    /// </summary>
+    public bool PassedByReference(Model.TypeKey type) =>
+        _layout is { } layout
+        && AbiTypeKeys.IsFullyBound(type)
+        && layout.IsValueType(type) == true
+        && layout.UnboxedInstanceSize(type) is > 16
+        && (layout as IAbiLayoutClassifier)?.Classify(new TypeConstraint.ManagedValue(type, Evidence.EvidenceSet.Empty)) is not { IsHomogeneousFloatingAggregate: true };
+
+    /// <summary>值类型体积 ≤ 16 字节（或布局未知），AAPCS64 下可经通用寄存器按值传参；&gt;16B 的 HFA（如 double[3]/double[4]）走浮点寄存器，绝非内存基址。</summary>
+    public bool IsSmallValueParam(Model.TypeKey type) =>
+        !(_layout is { } layout
+            && AbiTypeKeys.IsFullyBound(type)
+            && layout.UnboxedInstanceSize(type) is > 16);
+
+    /// <summary>按 metadata 字段图判断值类型布局是否随开放/完全共享泛型参数变化。</summary>
+    public bool LayoutVariesWithShared(Model.TypeKey type) =>
+        FullySharedGenericAbi.LayoutVariesWithShared(type, _layout, _method.Method.DeclaringType);
+
+    public bool IsUncovered(int localId) => _uncovered.Contains(localId);
 
     /// <summary>表达式在所有运行路径上低 32 位恒为 0（如 Clang LSR 左移 32 位维护的 64 位归纳变量）。</summary>
     public bool HasZeroLow32(SemanticExpression expression) =>
@@ -226,7 +242,7 @@ internal sealed class AccessPathFacts
     private static bool ReadsLocal(SemanticExpression expression, int id) =>
         SemanticExpressionWalk.All(expression).OfType<SemanticExpression.Local>().Any(local => local.Id == id);
 
-    private static Dictionary<int, List<(int Block, int Index, SemanticExpression Value)>> CollectAssignmentsByLocal(SemanticMethod method)
+    internal static Dictionary<int, List<(int Block, int Index, SemanticExpression Value)>> CollectAssignmentsByLocal(SemanticMethod method)
     {
         var assignsByLocal = new Dictionary<int, List<(int Block, int Index, SemanticExpression Value)>>();
         foreach (var block in method.Blocks)
@@ -242,6 +258,32 @@ internal sealed class AccessPathFacts
                     }
 
                     list.Add((block.Id, index, value));
+                }
+            }
+        }
+
+        // lambda / 局部函数体内的赋值也必须计入局部赋值集合（与构造器里的 _assignCounts 保持一致）。
+        foreach (var statement in SemanticMethodWalk.AllStatements(method))
+        {
+            foreach (var expr in SemanticExpressionWalk.All(statement))
+            {
+                if (expr is not SemanticExpression.Lambda lambda)
+                {
+                    continue;
+                }
+
+                foreach (var inner in lambda.BodyStatements)
+                {
+                    if (inner is SemanticStatement.Assign { Target: SemanticExpression.Local captured, Value: var written })
+                    {
+                        if (!assignsByLocal.TryGetValue(captured.Id, out var list))
+                        {
+                            list = [];
+                            assignsByLocal[captured.Id] = list;
+                        }
+
+                        list.Add((-1, -1, written));
+                    }
                 }
             }
         }
@@ -489,7 +531,7 @@ internal sealed class AccessPathFacts
                     continue;
                 }
 
-                if (TryPinnedArrayOffset(value, out var arrayBase, out var isSelect)
+                if (TryPinnedArrayOffset(value, out var arrayBase, out var isSelect, _arrayLayout.VectorOffset)
                     && arrayBase is SemanticExpression.Local or SemanticExpression.Parameter)
                 {
                     hasNonNull = true;
@@ -533,15 +575,22 @@ internal sealed class AccessPathFacts
                     continue;
                 }
 
-                var pointerSites = defs.Select(item => (item.Block, item.Index)).ToHashSet();
-                if (!snapDefs.All(snap => pointerSites.Contains((snap.Block, snap.Index + 1))))
+                if (!IsPairedArraySnapshot(snapDefs, defs))
                 {
                     continue;
                 }
             }
 
-            _pinnedArrayBases[localId] = (commonBase, ManagedArrayType.VectorOffset);
+            _pinnedArrayBases[localId] = (commonBase, _arrayLayout.VectorOffset);
         }
+    }
+
+    internal static bool IsPairedArraySnapshot(
+        List<(int Block, int Index, SemanticExpression Value)> snapshots,
+        List<(int Block, int Index, SemanticExpression Value)> pointers)
+    {
+        var pointerSites = pointers.Select(item => (item.Block, item.Index)).ToHashSet();
+        return snapshots.All(snap => snap.Index >= 0 && pointerSites.Contains((snap.Block, snap.Index + 1)));
     }
 
     /// <summary>
@@ -598,7 +647,7 @@ internal sealed class AccessPathFacts
                 return true;
             }
 
-            if (TryPinnedArrayOffset(expr, out _, out _))
+            if (TryPinnedArrayOffset(expr, out _, out _, _arrayLayout.VectorOffset))
             {
                 isInterior = true;
                 return true;
@@ -626,7 +675,11 @@ internal sealed class AccessPathFacts
         }
     }
 
-    internal static bool TryPinnedArrayOffset(SemanticExpression expression, out SemanticExpression arrayBase, out bool isSelect)
+    internal static bool TryPinnedArrayOffset(
+        SemanticExpression expression,
+        out SemanticExpression arrayBase,
+        out bool isSelect,
+        int vectorOffset = ManagedArrayType.VectorOffset)
     {
         arrayBase = null!;
         isSelect = false;
@@ -638,13 +691,13 @@ internal sealed class AccessPathFacts
         {
             isSelect = true;
             if (TryInteger(whenTrue, out var zeroTrue) && zeroTrue == 0
-                && TryArrayDataPointer(whenFalse, out arrayBase))
+                && TryArrayDataPointer(whenFalse, out arrayBase, vectorOffset))
             {
                 return true;
             }
 
             if (TryInteger(whenFalse, out var zeroFalse) && zeroFalse == 0
-                && TryArrayDataPointer(whenTrue, out arrayBase))
+                && TryArrayDataPointer(whenTrue, out arrayBase, vectorOffset))
             {
                 return true;
             }
@@ -652,10 +705,13 @@ internal sealed class AccessPathFacts
             return false;
         }
 
-        return TryArrayDataPointer(expression, out arrayBase);
+        return TryArrayDataPointer(expression, out arrayBase, vectorOffset);
     }
 
-    internal static bool TryArrayDataPointer(SemanticExpression expression, out SemanticExpression arrayBase)
+    internal static bool TryArrayDataPointer(
+        SemanticExpression expression,
+        out SemanticExpression arrayBase,
+        int vectorOffset = ManagedArrayType.VectorOffset)
     {
         arrayBase = null!;
         SemanticExpression? left;
@@ -672,14 +728,14 @@ internal sealed class AccessPathFacts
                 return false;
         }
 
-        if (TryInteger(right, out var rightOff) && rightOff == ManagedArrayType.VectorOffset
+        if (TryInteger(right, out var rightOff) && rightOff == vectorOffset
             && ManagedArrayType.IsSingleDimensional(left.Type))
         {
             arrayBase = left;
             return true;
         }
 
-        if (TryInteger(left, out var leftOff) && leftOff == ManagedArrayType.VectorOffset
+        if (TryInteger(left, out var leftOff) && leftOff == vectorOffset
             && ManagedArrayType.IsSingleDimensional(right.Type))
         {
             arrayBase = right;
@@ -752,7 +808,7 @@ internal sealed class AccessPathFacts
     private Dictionary<int, int> CollectArrayRankWitnesses()
     {
         var ranks = new Dictionary<int, int>();
-        foreach (var statement in _method.Blocks.SelectMany(block => block.Statements))
+        foreach (var statement in SemanticMethodWalk.AllStatements(_method))
         {
             foreach (var expression in SemanticExpressionWalk.All(statement))
             {
@@ -774,8 +830,8 @@ internal sealed class AccessPathFacts
                         Arguments: [var boundsCandidate, var offsetExpr, ..]
                     }
                     && TryInteger(offsetExpr, out var offset)
-                    && offset >= ManagedArrayType.BoundsStride
-                    && offset % ManagedArrayType.BoundsStride == 0)
+                    && offset >= _arrayLayout.BoundsStride
+                    && offset % _arrayLayout.BoundsStride == 0)
                 {
                     var deref = boundsCandidate is SemanticExpression.Local l && SingleDefinition(l.Id) is { } d ? d : boundsCandidate;
                     if (deref is SemanticExpression.RuntimeIntrinsic
@@ -784,11 +840,11 @@ internal sealed class AccessPathFacts
                             Arguments: [var array, var disp, ..]
                         }
                         && TryInteger(disp, out var boundsOffset)
-                        && boundsOffset == ManagedArrayType.BoundsOffset
+                        && boundsOffset == _arrayLayout.BoundsOffset
                         && (ManagedArrayType.RankOf(array.Type) >= 1
                             || array is SemanticExpression.Local al && SingleDefinition(al.Id) is { } ad && ManagedArrayType.RankOf(ad.Type) >= 1))
                     {
-                        WitnessArrayRank(ranks, array, (int)(offset / ManagedArrayType.BoundsStride) + 1);
+                        WitnessArrayRank(ranks, array, (int)(offset / _arrayLayout.BoundsStride) + 1);
                     }
                 }
             }
@@ -839,7 +895,7 @@ internal sealed class AccessPathFacts
         if (IsArithmeticWithFields(value, 0))
         {
             _stability ??= new SemanticValueStability(_method);
-            if (_stability.IsStableAt(local, value, use.Block, use.Index))
+            if (_stability.CanInlineAt(local, value, use.Block, use.Index))
             {
                 definition = value;
                 return true;
@@ -861,7 +917,7 @@ internal sealed class AccessPathFacts
     private static bool IsArithmeticOverRegisters(SemanticExpression expression, int depth) => depth <= 32 && expression switch
     {
         SemanticExpression.Constant or SemanticExpression.Local or SemanticExpression.Parameter => true,
-        SemanticExpression.Binary { Operator: "+" or "-" or "<<" or ">>" or "*" } binary =>
+        SemanticExpression.Binary { Operator: "+" or "-" or "<<" or ">>" or "*" or "|" or "or" } binary =>
             IsArithmeticOverRegisters(binary.Left, depth + 1) && IsArithmeticOverRegisters(binary.Right, depth + 1),
         SemanticExpression.Binary { Operator: "&" } mask
             when TryInteger(mask.Left, out var leftMask) && leftMask == 0xFFFFFFFFL
@@ -882,7 +938,7 @@ internal sealed class AccessPathFacts
     {
         SemanticExpression.Constant or SemanticExpression.Local or SemanticExpression.Parameter => true,
         SemanticExpression.Field field => field.Receiver is null || IsArithmeticWithFields(field.Receiver, depth + 1),
-        SemanticExpression.Binary { Operator: "+" or "-" or "<<" or ">>" or "*" } binary =>
+        SemanticExpression.Binary { Operator: "+" or "-" or "<<" or ">>" or "*" or "|" or "or" } binary =>
             IsArithmeticWithFields(binary.Left, depth + 1) && IsArithmeticWithFields(binary.Right, depth + 1),
         SemanticExpression.Binary { Operator: "&" } mask
             when TryInteger(mask.Left, out var leftMask) && leftMask == 0xFFFFFFFFL
@@ -904,7 +960,7 @@ internal sealed class AccessPathFacts
         SemanticExpression.Constant => true,
         SemanticExpression.Local local => IsStable(local) || _agreedPure.ContainsKey(local.Id),
         SemanticExpression.Parameter => IsStable(expression),
-        SemanticExpression.Binary { Operator: "+" or "-" or "<<" or ">>" or "*" } binary =>
+        SemanticExpression.Binary { Operator: "+" or "-" or "<<" or ">>" or "*" or "|" or "or" } binary =>
             IsPureArithmetic(binary.Left, depth + 1) && IsPureArithmetic(binary.Right, depth + 1),
         SemanticExpression.Binary { Operator: "&" } mask
             when TryInteger(mask.Left, out var leftMask) && leftMask == 0xFFFFFFFFL
@@ -994,7 +1050,7 @@ internal sealed class AccessPathFacts
             return left is null && right is null;
         }
 
-        return string.Equals(a.Assembly, b.Assembly, StringComparison.Ordinal)
+        return Model.TypeKey.SameAssemblyOrCoreLib(a.Assembly, b.Assembly)
             && string.Equals(a.Namespace, b.Namespace, StringComparison.Ordinal)
             && string.Equals(a.Name, b.Name, StringComparison.Ordinal)
             && a.Arguments.Length == b.Arguments.Length

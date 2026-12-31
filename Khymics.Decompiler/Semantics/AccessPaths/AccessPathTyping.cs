@@ -8,25 +8,28 @@ namespace Khymics.Decompiler.Semantics;
 /// </summary>
 internal static class AccessPathTyping
 {
-    public static bool Fits(TypeConstraint slot, TypeConstraint access) => slot switch
+    public static bool Fits(TypeConstraint slot, TypeConstraint access, int pointerSize = 8) => slot switch
     {
-        TypeConstraint.ManagedReference or TypeConstraint.NativePointer => access switch
+        TypeConstraint.ManagedReference or TypeConstraint.NativePointer or TypeConstraint.FunctionPointer => access switch
         {
             TypeConstraint.Unknown => true,
-            TypeConstraint.ManagedReference or TypeConstraint.NativePointer => true,
-            TypeConstraint.Integer { Width: 64 } => true,
+            TypeConstraint.ManagedReference or TypeConstraint.NativePointer or TypeConstraint.FunctionPointer => true,
+            TypeConstraint.Integer { Width: var bits } when bits == (pointerSize > 0 ? pointerSize : 8) * 8 => true,
             _ => false
         },
         TypeConstraint.Integer integer => IntegerFits(integer.Width, access),
-        TypeConstraint.Enum { Underlying: var underlying } => IntegerFits(underlying.Width, access),
+        TypeConstraint.Enum { Type: var enumKey, Underlying: var underlying } =>
+            (access is TypeConstraint.ManagedValue { Type: var accessedVal } && AccessPathFacts.SameType(accessedVal, enumKey))
+            || IntegerFits(underlying.Width, access),
         TypeConstraint.Float { Width: var width } => access switch
         {
             TypeConstraint.Unknown => true,
             TypeConstraint.Float { Width: var accessed } => accessed == width,
             _ => false
         },
-        TypeConstraint.ManagedValue { Type: var key } => access is TypeConstraint.ManagedValue { Type: var accessed }
-            && AccessPathFacts.SameType(accessed, key),
+        TypeConstraint.ManagedValue { Type: var key } =>
+            access is TypeConstraint.ManagedValue { Type: var accessed } && AccessPathFacts.SameType(accessed, key)
+            || access is TypeConstraint.Enum { Type: var accessedEnum } && AccessPathFacts.SameType(accessedEnum, key),
         _ => false
     };
 

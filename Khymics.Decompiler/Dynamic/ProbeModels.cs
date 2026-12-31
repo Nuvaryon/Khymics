@@ -128,7 +128,7 @@ public sealed record SentinelSlot(
     bool Writable = true)
 {
     public bool Contains(ulong value) =>
-        value >= Address && value - Address < checked((ulong)Size);
+        Size > 0 && value >= Address && value - Address < (ulong)Size;
 }
 
 public sealed record ProbeRegisterValue(string Name, ulong Value);
@@ -142,7 +142,8 @@ public sealed record ProbeRequest(
     ImmutableArray<ProbeRegisterValue> Registers,
     string ImageHash,
     string ProfileHash,
-    bool Arm32Thumb = false)
+    bool Arm32Thumb = false,
+    bool ExpectsReturnValue = true)
 {
     public static ProbeRequest Create(
         ulong entryAddress,
@@ -153,7 +154,8 @@ public sealed record ProbeRequest(
         IEnumerable<ProbeRegisterValue>? registers,
         string imageHash,
         string profileHash,
-        bool arm32Thumb = false) =>
+        bool arm32Thumb = false,
+        bool expectsReturnValue = true) =>
         new(
             entryAddress,
             abi,
@@ -163,7 +165,8 @@ public sealed record ProbeRequest(
             registers?.ToImmutableArray() ?? [],
             imageHash,
             profileHash,
-            arm32Thumb);
+            arm32Thumb,
+            expectsReturnValue);
 }
 
 public sealed record MemoryAccess(

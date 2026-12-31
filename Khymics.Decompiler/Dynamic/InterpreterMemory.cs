@@ -5,6 +5,7 @@ namespace Khymics.Decompiler.Dynamic;
 internal sealed class InterpreterMemory
 {
     private const ulong PageSize = 4096;
+    private const ulong MinAllocationAddress = 0x10000;
     private readonly ProbeBudgetGuard _budget;
     private readonly ProbeConfig _config;
     private readonly TargetEndianness _endianness;
@@ -41,7 +42,8 @@ internal sealed class InterpreterMemory
         var preferred = request.Abi.PointerSize == 8
             ? 0x0000_0070_0000_0000UL
             : 0x7000_0000UL;
-        var stackBase = FindFree(preferred, stackSize);
+        var addressLimit = request.Abi.PointerSize == 4 ? (1UL << 32) : ulong.MaxValue;
+        var stackBase = FindFree(preferred, stackSize, addressLimit);
         StackTop = checked(stackBase + stackSize - 16);
         AddRange(stackBase, stackSize, writable: true, []);
     }
@@ -53,6 +55,11 @@ internal sealed class InterpreterMemory
     public bool TryRead(ulong address, int size, out ulong value)
     {
         value = 0;
+        if (size is <= 0 or > 8)
+        {
+            return _budget.Fail(StopReason.InterpreterUnsupported);
+        }
+
         if (!EnsureMapped(address, size, write: false))
         {
             return false;
@@ -69,8 +76,33 @@ internal sealed class InterpreterMemory
         return true;
     }
 
+    public bool TryReadBytes(ulong address, Span<byte> destination)
+    {
+        if (destination.Length is <= 0 or > 16)
+        {
+            return _budget.Fail(StopReason.InterpreterUnsupported);
+        }
+
+        if (!EnsureMapped(address, destination.Length, write: false))
+        {
+            return false;
+        }
+
+        for (var index = 0; index < destination.Length; index++)
+        {
+            destination[index] = _bytes.GetValueOrDefault(address + (ulong)index);
+        }
+
+        return true;
+    }
+
     public bool TryWrite(ulong address, int size, ulong value)
     {
+        if (size is <= 0 or > 8)
+        {
+            return _budget.Fail(StopReason.InterpreterUnsupported);
+        }
+
         if (!EnsureMapped(address, size, write: true))
         {
             return false;
@@ -82,6 +114,26 @@ internal sealed class InterpreterMemory
                 ? index * 8
                 : (size - index - 1) * 8;
             _bytes[address + (ulong)index] = (byte)(value >> shift);
+        }
+
+        return true;
+    }
+
+    public bool TryWriteBytes(ulong address, ReadOnlySpan<byte> source)
+    {
+        if (source.Length is <= 0 or > 16)
+        {
+            return _budget.Fail(StopReason.InterpreterUnsupported);
+        }
+
+        if (!EnsureMapped(address, source.Length, write: true))
+        {
+            return false;
+        }
+
+        for (var index = 0; index < source.Length; index++)
+        {
+            _bytes[address + (ulong)index] = source[index];
         }
 
         return true;
@@ -108,7 +160,7 @@ internal sealed class InterpreterMemory
 
     private bool EnsureMapped(ulong address, int size, bool write)
     {
-        if (size is <= 0 or > 8)
+        if (size is <= 0 or > 16)
         {
             return _budget.Fail(StopReason.InterpreterUnsupported);
         }
@@ -122,15 +174,33 @@ internal sealed class InterpreterMemory
         var cursor = address;
         while (cursor < end)
         {
-            var range = _ranges.LastOrDefault(item => cursor >= item.Start && cursor < item.End);
-            if (range is not null)
+            MemoryRange? matched = null;
+            var protectedHit = false;
+            foreach (var item in _ranges)
             {
-                if (write && !range.Writable)
+                if (cursor >= item.Start && cursor < item.End)
                 {
-                    return _budget.Fail(StopReason.ProtectedMemory);
-                }
+                    if (write && !item.Writable)
+                    {
+                        protectedHit = true;
+                        break;
+                    }
 
-                cursor = Math.Min(end, range.End);
+                    if (matched is null || item.End < matched.End)
+                    {
+                        matched = item;
+                    }
+                }
+            }
+
+            if (protectedHit)
+            {
+                return _budget.Fail(StopReason.ProtectedMemory);
+            }
+
+            if (matched is not null)
+            {
+                cursor = Math.Min(end, matched.End);
                 continue;
             }
 
@@ -158,18 +228,43 @@ internal sealed class InterpreterMemory
         return true;
     }
 
-    private ulong FindFree(ulong preferred, ulong size)
+    private ulong FindFree(ulong preferred, ulong size, ulong addressLimit)
     {
+        if (size == 0 || size > addressLimit - MinAllocationAddress)
+        {
+            throw new ArgumentException("无法为解释器分配隔离栈。");
+        }
+
         var candidate = preferred & ~(PageSize - 1);
+        if (candidate < MinAllocationAddress || candidate > addressLimit - size)
+        {
+            candidate = MinAllocationAddress;
+        }
+
+        var wrapped = false;
         for (var attempt = 0; attempt < 4096; attempt++)
         {
-            var end = checked(candidate + size);
-            if (_ranges.All(range => candidate >= range.End || range.Start >= end))
+            if (SafeNumerics.TryAddUInt64(candidate, size, out var end) && end <= addressLimit)
             {
-                return candidate;
+                if (_ranges.All(range => candidate >= range.End || range.Start >= end))
+                {
+                    return candidate;
+                }
+
+                if (SafeNumerics.TryAddUInt64(end, PageSize, out var next) && next <= addressLimit - size)
+                {
+                    candidate = next;
+                    continue;
+                }
             }
 
-            candidate = checked(candidate + size + PageSize);
+            if (wrapped)
+            {
+                break;
+            }
+
+            wrapped = true;
+            candidate = MinAllocationAddress;
         }
 
         throw new ArgumentException("无法为解释器分配隔离栈。");

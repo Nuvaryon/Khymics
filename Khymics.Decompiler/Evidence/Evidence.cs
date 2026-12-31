@@ -30,6 +30,9 @@ public sealed record EvidenceRef(
     string? ImageHash = null,
     string? UnityProfile = null)
 {
+    // Zero for unknown widths, discarded outputs and exclusive reads.
+    internal int PairElementBytes { get; init; }
+
     public static EvidenceRef Instruction(
         ulong address,
         int size,
@@ -61,6 +64,7 @@ public sealed record EvidenceSet
             .ThenBy(item => item.ImageHash, StringComparer.Ordinal)
             .ThenBy(item => item.UnityProfile, StringComparer.Ordinal)
             .ThenBy(item => item.Note, StringComparer.Ordinal)
+            .ThenBy(item => item.PairElementBytes)
             .ToImmutableArray();
         var confidence = Items.Length == 0 ? EvidenceConfidence.Unknown : EvidenceConfidence.Fact;
         foreach (var item in Items)

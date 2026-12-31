@@ -378,16 +378,22 @@ public readonly record struct FieldKey(
     uint? Token = null)
 {
     /// <summary>
-    /// 当前阶段仍有 92 处构造点混用带 token 与不带 token 的 <see cref="FieldKey"/>，在 Phase 2 全面替换为规范 <c>FieldId</c> 前，
-    /// 保持既有契约：同名同声明类型且 token 任一为空或相等即视为同一字段，哈希只取 <c>(DeclaringType, Name)</c>；
-    /// 两个不同非空 token 不相等。
+    /// 严格结构相等（含 <see cref="Token"/>），保证传递性与哈希契约一致；
+    /// 允许任意一侧缺失 <see cref="Token"/> 的成对匹配请显式调用 <see cref="TokenCompatibleEquals"/> 或 <see cref="SameDefinition"/>，
+    /// 忽略 <see cref="Token"/> 的集合比较请使用 <see cref="ByDeclaringAndName"/>。
     /// </summary>
     public bool Equals(FieldKey other) =>
         DeclaringType == other.DeclaringType
         && string.Equals(Name, other.Name, StringComparison.Ordinal)
-        && (Token is null || other.Token is null || Token == other.Token);
+        && Token == other.Token;
 
-    public override int GetHashCode() => HashCode.Combine(DeclaringType, Name);
+    public override int GetHashCode() => HashCode.Combine(DeclaringType, Name, Token);
+
+    /// <summary>按 <c>(DeclaringType, Name)</c> 匹配且在任一侧缺失 <see cref="Token"/> 时视为兼容的成对比较（非传递，不可用于哈希集合）。</summary>
+    public static bool TokenCompatibleEquals(FieldKey left, FieldKey right) =>
+        left.DeclaringType == right.DeclaringType
+        && string.Equals(left.Name, right.Name, StringComparison.Ordinal)
+        && (left.Token is null || right.Token is null || left.Token == right.Token);
 
     /// <summary>按 <c>(DeclaringType, Name)</c> 忽略 <see cref="Token"/> 的传递相等比较器。</summary>
     public static IEqualityComparer<FieldKey> ByDeclaringAndName { get; } = new DeclaringAndNameEqualityComparer();

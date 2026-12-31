@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Khymics.Decompiler.Dynamic;
 
@@ -17,6 +18,10 @@ public sealed record NormalizedCall(
     string Target,
     CallKind Kind,
     int Depth);
+
+public sealed record NormalizedRegisterInput(
+    string Name,
+    string ValueExpression);
 
 public sealed record BehaviorDigest(
     ProbeCase Case,
@@ -38,6 +43,8 @@ public sealed record BehaviorDigest(
     string StabilityFingerprint,
     string DigestHash)
 {
+    public ImmutableArray<NormalizedRegisterInput> InputRegisters { get; init; } = [];
+
     public bool IsPromotionEligible =>
         StopReason.IsSuccessful()
         && !UsedSyntheticZeroPage
@@ -45,7 +52,7 @@ public sealed record BehaviorDigest(
         && !BudgetExceeded;
 }
 
-public static class BehaviorDigestBuilder
+public static partial class BehaviorDigestBuilder
 {
     public const string Schema = "il2cpp-dynamic-digest/2";
 
@@ -86,6 +93,11 @@ public static class BehaviorDigestBuilder
         var budgetExceeded = trace.StopReason.IsBudgetExceeded()
             || trace.InstructionCount > config.InstructionBudget
             || trace.PeakMappedBytes > config.MemoryBudgetBytes;
+        var inputRegisters = request.Registers
+            .Select(reg => new NormalizedRegisterInput(
+                reg.Name.Trim(),
+                NormalizeValue(request, reg.Value)))
+            .ToImmutableArray();
 
         var stableText = CanonicalBehavior(
             reads,
@@ -102,7 +114,8 @@ public static class BehaviorDigestBuilder
             trace.StopReason,
             trace.UsedSyntheticZeroPage,
             trace.HitPltReturnStub,
-            budgetExceeded);
+            budgetExceeded,
+            inputRegisters);
         var stabilityFingerprint = Hash(stableText);
         var digestHash = Hash($"{Schema}\ncase={request.Case}\n{stableText}");
         return new(
@@ -123,7 +136,10 @@ public static class BehaviorDigestBuilder
             trace.HitPltReturnStub,
             budgetExceeded,
             stabilityFingerprint,
-            digestHash);
+            digestHash)
+        {
+            InputRegisters = inputRegisters
+        };
     }
 
     public static string ComputeConfigHash(ProbeConfig config)
@@ -141,6 +157,11 @@ public static class BehaviorDigestBuilder
             || digest.Writes.IsDefault
             || digest.DirectCalls.IsDefault
             || digest.IndirectCalls.IsDefault
+            || (!digest.InputRegisters.IsDefault
+                && digest.InputRegisters.Any(item =>
+                    item is null
+                    || string.IsNullOrWhiteSpace(item.Name)
+                    || string.IsNullOrWhiteSpace(item.ValueExpression)))
             || string.IsNullOrWhiteSpace(digest.EntryPoint)
             || string.IsNullOrWhiteSpace(digest.ReturnExpression)
             || string.IsNullOrWhiteSpace(digest.PathHash)
@@ -168,7 +189,8 @@ public static class BehaviorDigestBuilder
             digest.StopReason,
             digest.UsedSyntheticZeroPage,
             digest.HitPltReturnStub,
-            digest.BudgetExceeded);
+            digest.BudgetExceeded,
+            digest.InputRegisters);
         return string.Equals(
                 digest.StabilityFingerprint,
                 Hash(canonical),
@@ -181,7 +203,9 @@ public static class BehaviorDigestBuilder
 
     public static string NormalizeAddress(ProbeRequest request, ulong value)
     {
-        foreach (var slot in request.Sentinels.OrderBy(item => item.Name, StringComparer.Ordinal))
+        foreach (var slot in request.Sentinels
+                     .OrderBy(item => item.Address)
+                     .ThenBy(item => item.Name, StringComparer.Ordinal))
         {
             if (slot.Contains(value))
             {
@@ -199,18 +223,65 @@ public static class BehaviorDigestBuilder
             return "void";
         }
 
-        foreach (var register in request.Registers)
-        {
-            if (register.Value == value.Value)
-            {
-                return $"reg:{register.Name.ToLowerInvariant()}";
-            }
-        }
-
         var address = NormalizeAddress(request, value.Value);
         return address.StartsWith("slot:", StringComparison.Ordinal)
             ? address
             : $"const:0x{value.Value:x}";
+    }
+
+    public static string ComputeStructuralFingerprint(BehaviorDigest digest)
+    {
+        ArgumentNullException.ThrowIfNull(digest);
+        static string AccessText(IEnumerable<NormalizedMemoryAccess> values) =>
+            string.Join(
+                ";",
+                values.Select(value =>
+                    $"{value.Instruction}|{value.Location}|{value.Size}|" +
+                    $"{NormalizeStructuralExpression(value.ValueExpression)}|{value.Kind}"));
+        static string CallText(IEnumerable<NormalizedCall> values) =>
+            string.Join(
+                ";",
+                values.Select(value =>
+                    $"{value.Instruction}|{NormalizeStructuralCallTarget(value.Target, value.Kind)}|{value.Kind}|{value.Depth}"));
+
+        var reads = digest.Reads.IsDefault ? [] : digest.Reads;
+        var writes = digest.Writes.IsDefault ? [] : digest.Writes;
+        var direct = digest.DirectCalls.IsDefault ? [] : digest.DirectCalls;
+        var indirect = digest.IndirectCalls.IsDefault ? [] : digest.IndirectCalls;
+        var canonical = $"reads={AccessText(reads)}\nwrites={AccessText(writes)}" +
+            $"\nreturn={NormalizeStructuralExpression(digest.ReturnExpression)}\ndirect={CallText(direct)}" +
+            $"\nindirect={CallText(indirect)}\npath={digest.PathHash}" +
+            $"\nconfig={digest.ConfigHash}\nprofile={NormalizeHash(digest.ProfileHash)}\nimage={NormalizeHash(digest.ImageHash)}" +
+            $"\nentry={digest.EntryPoint}\nentry-va=0x{digest.EntryAddress:x}" +
+            $"\nstop={digest.StopReason}\nzero={digest.UsedSyntheticZeroPage}\nplt={digest.HitPltReturnStub}" +
+            $"\nbudget={digest.BudgetExceeded}";
+        return Hash(canonical);
+    }
+
+    internal static string NormalizeStructuralCallTarget(string? target, CallKind kind)
+    {
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            return string.Empty;
+        }
+
+        if (kind == CallKind.Indirect)
+        {
+            return NormalizeStructuralExpression(target);
+        }
+
+        return target;
+    }
+
+    internal static string NormalizeStructuralExpression(string? expression)
+    {
+        if (string.IsNullOrWhiteSpace(expression))
+        {
+            return string.Empty;
+        }
+
+        var normalized = ConstLiteralRegex().Replace(expression, "const");
+        return AbsLiteralRegex().Replace(normalized, "abs");
     }
 
     internal static string Hash(string text)
@@ -244,7 +315,9 @@ public static class BehaviorDigestBuilder
 
     private static string NormalizeCodeAddress(ProbeRequest request, ulong value)
     {
-        foreach (var segment in request.Segments.OrderBy(item => item.Name, StringComparer.Ordinal))
+        foreach (var segment in request.Segments
+                     .OrderBy(item => item.Address)
+                     .ThenBy(item => item.Name, StringComparer.Ordinal))
         {
             if (value >= segment.Address && value - segment.Address < segment.EffectiveSize)
             {
@@ -270,7 +343,8 @@ public static class BehaviorDigestBuilder
         StopReason reason,
         bool usedZeroPage,
         bool hitPlt,
-        bool budgetExceeded)
+        bool budgetExceeded,
+        ImmutableArray<NormalizedRegisterInput> inputRegisters = default)
     {
         static string AccessText(IEnumerable<NormalizedMemoryAccess> values) =>
             string.Join(
@@ -284,15 +358,24 @@ public static class BehaviorDigestBuilder
                 values.Select(value =>
                     $"{value.Instruction}|{value.Target}|{value.Kind}|{value.Depth}"));
 
+        var inputsLine = inputRegisters.IsDefaultOrEmpty
+            ? string.Empty
+            : $"\ninputs={string.Join(";", inputRegisters.Select(r => $"{r.Name}={r.ValueExpression}"))}";
         return $"reads={AccessText(reads)}\nwrites={AccessText(writes)}" +
             $"\nreturn={result}\ndirect={CallText(direct)}" +
             $"\nindirect={CallText(indirect)}\npath={pathHash}" +
             $"\nconfig={configHash}\nprofile={profileHash}\nimage={imageHash}" +
             $"\nentry={entryPoint}\nentry-va=0x{entryAddress:x}" +
             $"\nstop={reason}\nzero={usedZeroPage}\nplt={hitPlt}" +
-            $"\nbudget={budgetExceeded}";
+            $"\nbudget={budgetExceeded}{inputsLine}";
     }
 
-    private static string NormalizeHash(string value) =>
+    internal static string NormalizeHash(string value) =>
         string.IsNullOrWhiteSpace(value) ? "none" : value.Trim().ToLowerInvariant();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9_])const:0x[0-9a-fA-F]+\b")]
+    private static partial Regex ConstLiteralRegex();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9_])abs:0x[0-9a-fA-F]+\b")]
+    private static partial Regex AbsLiteralRegex();
 }

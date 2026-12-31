@@ -26,11 +26,23 @@ public sealed class CppStructParser
         string sourcePath) =>
         Parse(File.ReadAllText(filePath), sourcePath);
 
+    public IReadOnlyList<CppStructProfile> ParseFile(
+        string filePath,
+        string sourcePath,
+        IReadOnlyDictionary<string, long>? targetMacros) =>
+        Parse(File.ReadAllText(filePath), sourcePath, targetMacros);
+
     public IReadOnlyList<CppStructProfile> Parse(
         string source,
-        string sourcePath)
+        string sourcePath) =>
+        Parse(source, sourcePath, targetMacros: null);
+
+    public IReadOnlyList<CppStructProfile> Parse(
+        string source,
+        string sourcePath,
+        IReadOnlyDictionary<string, long>? targetMacros)
     {
-        var clean = CppText.SelectCplusplusBranches(CppText.RemoveComments(source));
+        var clean = CppText.SelectCplusplusBranches(CppText.RemoveComments(source), targetMacros);
         var result = new List<CppStructProfile>();
         var position = 0;
 
@@ -277,7 +289,6 @@ public sealed class CppStructParser
         var declaration = SourceProfileJson.NormalizeSpace(raw).Trim();
         declaration = TrimAccessSpecifier(declaration);
         if (declaration.Length == 0 ||
-            declaration.Contains('{') ||
             declaration.StartsWith("typedef ", StringComparison.Ordinal) ||
             declaration.StartsWith("using ", StringComparison.Ordinal) ||
             declaration.StartsWith("friend ", StringComparison.Ordinal) ||
@@ -288,20 +299,27 @@ public sealed class CppStructParser
             return null;
         }
 
+        var valueFree = RemoveInitializer(declaration);
+        if (valueFree.Contains('{'))
+        {
+            return null;
+        }
+
         var functionPointer = FunctionPointerName.Match(declaration);
         if (functionPointer.Success)
         {
-            var pointerName = functionPointer.Groups["name"].Value;
+            var nameGroup = functionPointer.Groups["name"];
+            var pointerName = nameGroup.Value;
+            var pointerType = declaration.Remove(nameGroup.Index, nameGroup.Length).Trim();
             return new(
                 ordinal,
                 pointerName,
-                declaration.Replace(pointerName, string.Empty, StringComparison.Ordinal).Trim(),
+                pointerType,
                 declaration,
                 null,
                 null);
         }
 
-        var valueFree = RemoveInitializer(declaration);
         var fieldMatch = FieldEnd.Match(valueFree);
         if (!fieldMatch.Success)
         {
@@ -338,8 +356,115 @@ public sealed class CppStructParser
 
     private static string RemoveInitializer(string declaration)
     {
-        var equals = declaration.IndexOf('=');
-        return equals < 0 ? declaration : declaration[..equals].TrimEnd();
+        var inString = false;
+        var inChar = false;
+        var parenDepth = 0;
+        var bracketDepth = 0;
+        var braceDepth = 0;
+        var angleDepth = 0;
+
+        for (var i = 0; i < declaration.Length; i++)
+        {
+            var current = declaration[i];
+            var next = i + 1 < declaration.Length ? declaration[i + 1] : '\0';
+            if (inString)
+            {
+                if (current == '\\' && next != '\0')
+                {
+                    i++;
+                }
+                else if (current == '"')
+                {
+                    inString = false;
+                }
+
+                continue;
+            }
+
+            if (inChar)
+            {
+                if (current == '\\' && next != '\0')
+                {
+                    i++;
+                }
+                else if (current == '\'')
+                {
+                    inChar = false;
+                }
+
+                continue;
+            }
+
+            switch (current)
+            {
+                case '"':
+                    inString = true;
+                    break;
+                case '\'':
+                    inChar = true;
+                    break;
+                case '(':
+                    parenDepth++;
+                    break;
+                case ')':
+                    if (parenDepth > 0) parenDepth--;
+                    break;
+                case '[':
+                    bracketDepth++;
+                    break;
+                case ']':
+                    if (bracketDepth > 0) bracketDepth--;
+                    break;
+                case '{':
+                    braceDepth++;
+                    break;
+                case '}':
+                    if (braceDepth > 0) braceDepth--;
+                    break;
+                case '-' when next == '>':
+                    i++;
+                    break;
+                case '<' when next is '<' or '=':
+                    i++;
+                    break;
+                case '>' when next == '=':
+                    i++;
+                    break;
+                case '<':
+                    if (parenDepth == 0 && bracketDepth == 0 && braceDepth == 0)
+                    {
+                        angleDepth++;
+                    }
+                    break;
+                case '>':
+                    if (parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 && angleDepth > 0)
+                    {
+                        angleDepth--;
+                    }
+                    break;
+                case '=':
+                    if (next == '=')
+                    {
+                        i++;
+                        break;
+                    }
+
+                    var prev = i > 0 ? declaration[i - 1] : '\0';
+                    if (prev is '!' or '<' or '>' or '=')
+                    {
+                        break;
+                    }
+
+                    if (parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 && angleDepth == 0)
+                    {
+                        return declaration[..i].TrimEnd();
+                    }
+
+                    break;
+            }
+        }
+
+        return declaration;
     }
 
     private static string TrimAccessSpecifier(string declaration)
